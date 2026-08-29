@@ -18,19 +18,6 @@ from globaleaks.utils.objectdict import ObjectDict
 from globaleaks.utils.tempdict import TempDict
 from globaleaks.utils.utility import uuid4
 
-user_permissions = [
-    'can_edit_general_settings',
-    'can_delete_submission',
-    'can_postpone_expiration',
-    'can_grant_access_to_reports',
-    'can_redact_information',
-    'can_mask_information',
-    'can_transfer_access_to_reports',
-    'can_reopen_reports',
-    'can_request_forward',
-    'can_forward_reports',
-]
-
 
 # The files of the keys of the reports opened by the sessions (see SessionsFactory.load_tip_keys)
 TIP_KEYS_PREFIX = 'tipkeys-'
@@ -134,6 +121,11 @@ class Session(dict):
         return self.expireCall.getTime() if self.expireCall else 0
 
     def has_permission(self, permission):
+        # The settings are delegated to recipients alone: a profile holding them keeps them out of the
+        # sessions of its other roles
+        if permission == 'can_manage_settings' and self.role not in ('admin', 'receiver'):
+            return False
+
         return self.permissions.get(permission, False)
 
     def serialize(self):

@@ -1,7 +1,7 @@
 from twisted.internet.defer import inlineCallbacks
 
 from globaleaks.handlers.base import BaseHandler
-from globaleaks.rest import requests
+from globaleaks.rest import errors, requests
 
 
 class OperationHandler(BaseHandler):
@@ -10,13 +10,9 @@ class OperationHandler(BaseHandler):
     """
     require_confirmation = []
 
-    # The operations confirmed with the password also by the users having
-    # the two factor authentication enabled
-    require_password_confirmation = []
-
-    # The operations changing nothing of what is cached, after which the
-    # cache is kept in the handlers that invalidate it
-    keep_cache = []
+    # Optional per-operation permission map: when non-empty every operation must be listed and the
+    # session must hold the mapped permission
+    operation_permissions = {}
 
     def operation_descriptors(self):
         raise NotImplementedError
@@ -24,6 +20,11 @@ class OperationHandler(BaseHandler):
     @inlineCallbacks
     def put(self, *args, **kwargs):
         request = self.validate_request(self.request.content.read(), requests.OpsDesc)
+
+        if self.operation_permissions:
+            permission = self.operation_permissions.get(request['operation'])
+            if not permission or not (self.session and self.session.has_permission(permission)):
+                raise errors.ForbiddenOperation
 
         if request['operation'] in self.require_confirmation:
             yield self.check_confirmation()

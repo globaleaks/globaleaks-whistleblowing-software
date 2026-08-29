@@ -52,7 +52,7 @@ class TestFileInstance(helpers.TestHandler):
     @inlineCallbacks
     def test_post_enable_authorized_recipients_to_upload_the_logos_and_only_them(self):
         for f in files:
-            handler = self.request({}, role='receiver', permissions={'can_edit_general_settings': True}, attachment=self.get_dummy_attachment(f['name']))
+            handler = self.request({}, role='receiver', permissions={'can_manage_settings': True}, attachment=self.get_dummy_attachment(f['name']))
             if f['handler'] in ['logo', 'logo-dark']:
                 yield handler.post(f['handler'])
             else:
@@ -145,11 +145,11 @@ class TestFileInstancePictures(helpers.TestHandlerWithPopulatedDB):
         handler = self.request({}, role='admin', permissions=permissions, attachment=self.get_dummy_attachment('file.txt'))
         custom_id = yield handler.post('custom')
 
-        yield self.post_picture(1, self.dummyReceiver_1['id'])
+        yield self.post_picture(1, self.dummy_receiver_1['id'])
 
         handler = self.request({}, role='admin')
         yield handler.delete(custom_id)
-        yield handler.delete(self.dummyReceiver_1['id'])
+        yield handler.delete(self.dummy_receiver_1['id'])
 
         response = yield file.get_files(1)
         self.assertEqual(response, [{'id': custom_id, 'name': 'file.txt'}])
