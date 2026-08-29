@@ -36,7 +36,7 @@ def _register_ifile_on_db(session, tid, internaltip_id, uploaded_file, tip_keys=
         # Encrypted in a copy: the transaction may be performed again
         uploaded_file = dict(uploaded_file)
         tip_prv_key = db_tip_key(tip_keys, itip.crypto_tip_prv_key)
-        for k in ['name', 'type', 'size']:
+        for k in ['name', 'type', 'size', 'hash_sha256', 'hash_sha512']:
             uploaded_file[k] = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, str(uploaded_file[k]), tip_prv_key)
 
     new_file = models.InternalFile()
@@ -46,6 +46,8 @@ def _register_ifile_on_db(session, tid, internaltip_id, uploaded_file, tip_keys=
     new_file.size = uploaded_file['size']
     new_file.reference_id = uploaded_file['reference_id']
     new_file.internaltip_id = internaltip_id
+    new_file.hash_sha256 = uploaded_file['hash_sha256']
+    new_file.hash_sha512 = uploaded_file['hash_sha512']
 
     if uploaded_file['submission']:
         new_file.creation_date = itip.creation_date
