@@ -14,9 +14,8 @@ from globaleaks.handlers.user.reset_password import db_generate_password_reset_t
 from globaleaks.handlers.user import get_user
 from globaleaks.handlers.user.operation import decode_password_key, disable_2fa
 from globaleaks.models import Config, InternalTip, User
-from globaleaks.models.config import db_get_protected_users, db_set_config_variable, ConfigFactory, ConfigL10NFactory
-from globaleaks.orm import allow_key_change, db_del, db_get, db_log, db_write_lock, transact, tw
-from globaleaks.rekeying import db_pq_escrow_key
+from globaleaks.models.config import db_get_protected_users, db_set_config_variable, get_default, ConfigDescriptor, ConfigFactory, ConfigL10NFactory
+from globaleaks.orm import db_del, db_get, db_log, transact, tw
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.state import State
@@ -139,6 +138,33 @@ def db_check_escrow_key_kept(session, tid, user_session, user):
                                              models.User.id != user.id,
                                              models.User.crypto_escrow_prv_key != '').count():
         raise errors.ForbiddenOperation
+
+
+@transact
+def reset_backups(session, tid, user_id):
+    """
+    Transaction to reset the backup configuration of the specified tenant
+
+    Every backup variable is restored to its default (disabling the feature),
+    so the snapshots deletion that follows starts from a clean configuration.
+
+    :param session: An ORM session
+    :param tid: A tenant ID
+    :param user_id: The id of the user resetting the backups
+    """
+    config = ConfigFactory(session, tid)
+    for var_name in ('backup_enabled', 'backup_time', 'backup_period', 'backup_retention'):
+        config.set_val(var_name, get_default(ConfigDescriptor[var_name].default))
+
+    db_log(session, tid=tid, type='reset_backups', user_id=user_id)
+
+
+def db_get_tenants_with_escrow(session):
+    """
+    Return the secondary tenants having the escrow enabled
+    """
+    return [tid for tid, in session.query(models.Tenant.id).filter(models.Tenant.id != 1)
+            if ConfigFactory(session, tid).get_val('crypto_escrow_pub_key')]
 
 
 @transact
@@ -442,7 +468,8 @@ class AdminOperationHandler(OperationHandler):
         'toggle_user_escrow',
         'enable_user_permission_file_upload',
         'reset_submissions',
-        'set_user_password'
+        'set_user_password',
+        'reset_backups'
     ]
 
     keep_cache = [
@@ -513,6 +540,28 @@ class AdminOperationHandler(OperationHandler):
         return reset_submissions(self.request.tid, self.session.user_id)
 
     @inlineCallbacks
+    def reset_backups(self, req_args, *args, **kwargs):
+        # Backup is a global (tenant 1) feature: the backups directory is owned
+        # by the root tenant only, so the reset is allowed there only.
+        if self.request.tid != 1:
+            raise errors.ForbiddenOperation
+
+        # Imported lazily: globaleaks.jobs pulls in handlers that import back into
+        # this module (admin.operation), so a top-level import here would create a
+        # circular import at startup.
+        from globaleaks.jobs.backup import reset_backups_threaded
+        from globaleaks.jobs.job import stop_job
+
+        # Stop the running job first so no backup runs against the directory
+        # while it is being cleared, then restore the default configuration
+        # (which disables the feature) and finally drop every published backup.
+        yield stop_job('Backup')
+
+        yield reset_backups(1, self.session.user_id)
+
+        yield reset_backups_threaded(State.settings.backups_snapshots_path)
+
+    @inlineCallbacks
     def set_hostname(self, req_args, *args, **kwargs):
         self.check_root_or_management_session()
 
@@ -569,6 +618,7 @@ class AdminOperationHandler(OperationHandler):
             'disable_2fa': AdminOperationHandler.disable_2fa,
             'reset_onion_private_key': AdminOperationHandler.reset_onion_private_key,
             'reset_submissions': AdminOperationHandler.reset_submissions,
+            'reset_backups': AdminOperationHandler.reset_backups,
             'set_user_password': AdminOperationHandler.set_user_password,
             'send_password_reset_email': AdminOperationHandler.send_password_reset_email,
             'set_hostname': AdminOperationHandler.set_hostname,
