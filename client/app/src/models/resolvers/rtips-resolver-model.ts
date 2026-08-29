@@ -24,8 +24,8 @@ export interface rtipResolverModel {
   updated: boolean;
   context_id: string;
   type: string;
-  allow_forward: boolean;
-  can_request_forward: boolean;
+  allow_transmission: boolean;
+  can_enter_report: boolean;
   tor: boolean;
   questionnaire: any;
   score: number;
@@ -37,8 +37,3 @@ export interface rtipResolverModel {
   receiver_ids: string[];
   receiver_names?: string;
 }
-
-export type Answers = Record<string, {
-    required_status: boolean;
-    value: string;
-  }[]>;
