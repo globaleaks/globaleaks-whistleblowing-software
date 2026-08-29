@@ -1,10 +1,11 @@
 import time
 from datetime import datetime
 from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 from sqlalchemy.orm.exc import NoResultFound
-from twisted.internet.defer import inlineCallbacks, succeed
-from nacl.encoding import Base64Encoder
+from twisted.internet import reactor, task
+from twisted.internet.defer import DeferredLock, inlineCallbacks, succeed
 from twisted.trial import unittest
 
 from globaleaks import models
@@ -12,7 +13,8 @@ from globaleaks.handlers import base, custodian
 from globaleaks.handlers.recipient import rtip
 from globaleaks.handlers.whistleblower import wbtip
 from globaleaks.jobs.delivery import Delivery
-from globaleaks.orm import allow_key_change, transact
+from globaleaks.models.config import db_set_config_variable
+from globaleaks.orm import transact
 from globaleaks.rest import errors
 from globaleaks.state import State
 from globaleaks.tests import helpers
@@ -1494,6 +1496,21 @@ class TestReportTemporaryRedaction(helpers.TestHandlerWithPopulatedDB):
 
 class TestWhistleblowerFileDownload(helpers.TestHandlerWithPopulatedDB):
     _handler = rtip.WhistleblowerFileDownload
+
+    @transact
+    def set_antivirus_enabled(self, session, enabled):
+        db_set_config_variable(session, 1, 'antivirus_enabled', enabled)
+
+    @transact
+    def set_wbfile_antivirus_state(self, session, file_id, state):
+        db_set_config_variable(session, 1, 'antivirus_enabled', True)
+        ifile = session.query(models.InternalFile) \
+                       .join(models.WhistleblowerFile,
+                             models.InternalFile.id == models.WhistleblowerFile.internalfile_id) \
+                       .filter(models.WhistleblowerFile.id == file_id).one()
+        ifile.state = state
+        ifile.verification_date = datetime_now()
+
 
     @inlineCallbacks
     def test_get(self):

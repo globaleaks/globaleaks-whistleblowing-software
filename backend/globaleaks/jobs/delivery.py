@@ -1,17 +1,20 @@
-import contextlib
+import io
 import os
 import time
-
+from datetime import datetime
 from twisted.internet import abstract
 from twisted.internet.defer import inlineCallbacks
 from twisted.internet.threads import deferToThread
 
 from globaleaks import models
 from globaleaks.jobs.job import LoopingJob
+from globaleaks.models.config import db_get_config_variable
 from globaleaks.orm import transact
 from globaleaks.settings import Settings
 from globaleaks.utils.crypto import GCE
 from globaleaks.utils.log import log
+from globaleaks.utils.antivirus import FileAnalysis
+from globaleaks.models.enums import EnumStateFile
 
 
 __all__ = ['Delivery']
@@ -47,10 +50,60 @@ def get_files_to_deliver(session):
             'key': itip.crypto_tip_pub_key,
             'src': ifile.id,
             'dst': os.path.abspath(os.path.join(Settings.attachments_path, ifile.id)),
+            'scan': db_get_config_variable(session, itip.tid, 'antivirus_enabled'),
+            'type': 'internal'
+        }
+
+        # Retrieve all receivers for this file
+        for rtip_id in receiver_map.get(ifile.internaltip_id, []):
+            whistleblowerfile = models.WhistleblowerFile()
+            whistleblowerfile.internalfile_id = ifile.id
+            whistleblowerfile.receivertip_id = rtip_id
+
+            # https://github.com/globaleaks/globaleaks-whistleblowing-software/issues/444
+            # avoid to mark the receiverfile as new if it is part of a submission
+            # this way we avoid to send unuseful messages
+            whistleblowerfile.new = not ifile.creation_date == itip.creation_date
+
+            session.add(whistleblowerfile)
+
+    for rfile, itip in session.query(models.ReceiverFile, models.InternalTip)\
+                               .filter(models.ReceiverFile.new.is_(True),
+                                       models.ReceiverFile.internaltip_id == models.InternalTip.id) \
+                               .order_by(models.ReceiverFile.creation_date) \
+                               .limit(20):
+        rfile.new = False
+
+        files_map[rfile.id] = {
+            'key': itip.crypto_tip_pub_key,
+            'src': rfile.id,
+            'dst': os.path.abspath(os.path.join(Settings.attachments_path, rfile.id)),
+            'scan': db_get_config_variable(session, itip.tid, 'antivirus_enabled'),
+            'type': 'receiver'
         }
 
     return files_map
 
+@transact
+def save_antivirus_status(session, file_id, result, file_type='internal'):
+    model = models.InternalFile if file_type == 'internal' else models.ReceiverFile
+    file_obj = session.query(model).filter_by(id=file_id).first()
+    if file_obj is None:
+        return
+
+    tid = session.query(models.InternalTip.tid).filter_by(id=file_obj.internaltip_id).scalar()
+    if tid is None or not db_get_config_variable(session, tid, 'antivirus_enabled'):
+        result = None
+
+    if result == 'unsafe':
+        file_obj.verification_date = datetime.utcnow()
+        file_obj.state = EnumStateFile.infected.name
+    elif result == 'safe':
+        file_obj.verification_date = datetime.utcnow()
+        file_obj.state = EnumStateFile.verified.name
+    else:
+        file_obj.verification_date = None
+        file_obj.state = EnumStateFile.pending.name
 
 @transact
 def file_delivery(session, ifile_id):
@@ -174,18 +227,19 @@ class Delivery(LoopingJob):
         """
         This function creates receiver files
         """
-        files_map = yield get_files_to_deliver()
+        files_map = yield file_delivery()
+        scanner = FileAnalysis()
 
-        # The failures of the files that are no longer to be delivered (e.g.
-        # deleted with their report while waiting) would otherwise be kept
-        # for good
-        for ifile_id in [x for x in self.failures if x not in files_map]:
-            del self.failures[ifile_id]
+        for file_id, file in files_map.items():
+            try:
+                sf = self._get_source_file(file['src'])
+                if sf is None:
+                    continue
 
-        for _, file in files_map.items():
-            failures, retry_time = self.failures.get(file['src'], (0, 0))
-            if retry_time > time.monotonic():
-                continue
+                if file['scan']:
+                    yield self._scan(sf, file_id, file.get('type', 'internal'), scanner)
+                else:
+                    save_antivirus_status(file_id, None, file.get('type', 'internal'))
 
             try:
                 sf = self.get_tmp_file(file['src'])
@@ -202,37 +256,26 @@ class Delivery(LoopingJob):
                     # restart: there is nothing left to write at a later run
                     log.err("Unable to deliver a receiver file: the uploaded file %s is missing", file['src'])
             except Exception as e:
-                failures += 1
+                log.err("Unable to deliver a receiver file: %s", e)
 
-                if failures < MAX_ATTEMPTS:
-                    log.err("Unable to deliver a receiver file (attempt %d of %d): %s", failures, MAX_ATTEMPTS, e)
+    def _get_source_file(self, filename):
+        # Only the sources the writers can consume are returned: they open the
+        # object themselves, so a bare file descriptor read from disk would not
+        # do. A file that is not there yet is delivered on one of the next runs.
+        return self.state.get_tmp_file_by_name(filename)
 
-                    self.failures[file['src']] = (failures, time.monotonic() + min(MAX_RETRY_DELAY, RETRY_DELAY * 2 ** (failures - 1)))
-                    continue
+    @inlineCallbacks
+    def _scan(self, sf, file_id, file_type, scanner):
+        # The scanner reads the content a chunk at a time from the start, and the file is
+        # left rewound: the writers reopen it and read it from where it was left
+        sf.open('r')
+        sf.seek(0)
+        try:
+            result = yield scanner.scan_file(sf)
+        finally:
+            sf.seek(0)
+            sf.close()
 
-                # The file is given up as the one whose upload is missing,
-                # and its upload is no longer kept from expiring
-                log.err("Unable to deliver a receiver file: the writing of the file %s is given up after %d attempts: %s",
-                        file['src'], failures, e)
+        save_antivirus_status(file_id, result, file_type)
 
-            try:
-                yield file_delivery(file['src'])
-
-                self.state.get_tmp_file_by_name(file['src'])
-
-                self.failures.pop(file['src'], None)
-            except Exception as e:
-                # A file that is written but that cannot be marked as
-                # delivered would otherwise be written again, whole, at every
-                # run: it waits as the one whose writing fails and, given up,
-                # its upload is no longer kept from expiring. The file is
-                # still to be marked, with the longest wait, as it is
-                # fetched for as long as it is not.
-                failures += 1
-
-                log.err("Unable to deliver a receiver file (attempt %d of %d): %s", failures, MAX_ATTEMPTS, e)
-
-                if failures >= MAX_ATTEMPTS:
-                    self.state.get_tmp_file_by_name(file['src'])
-
-                self.failures[file['src']] = (failures, time.monotonic() + min(MAX_RETRY_DELAY, RETRY_DELAY * 2 ** min(failures - 1, 16)))
+        return result
