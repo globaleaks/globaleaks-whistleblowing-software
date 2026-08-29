@@ -151,6 +151,7 @@ def db_update_node(session, tid, user_session, request, language):
 
     config = ConfigFactory(session, tid)
     antivirus_was_enabled = config.get_val('antivirus_enabled')
+    idp_issuer_was = config.get_val('idp_issuer')
 
     # The mode of a secondary tenant is changed only through the management
     # of the tenants and the settings of the signup are the ones of the root
@@ -159,6 +160,21 @@ def db_update_node(session, tid, user_session, request, language):
         request = {k: v for k, v in request.items() if k not in ('mode', 'enable_signup', 'rootdomain')}
 
     config.update('node', request)
+
+    # The accounts provisioned upon the first authentication of an identity are
+    # created with the profile configured by default on the tenant, that is
+    # therefore required to be configured
+    if config.get_val('idp') and config.get_val('idp_provisioning'):
+        # Imported here as the profiles import the serialization of the node
+        from globaleaks.handlers.admin.user_profile import db_resolve_default_user_profile
+
+        if not db_resolve_default_user_profile(session, tid)[0]:
+            raise errors.InputValidationError('The provisioning of the users requires a default user profile')
+
+    # The identities bound to the users are unique only within the identity
+    # provider that issued them and are therefore reset when it is changed
+    if config.get_val('idp_issuer') != idp_issuer_was:
+        session.query(models.User).filter(models.User.tid == tid).update({'idp_id': ''}, synchronize_session=False)
 
     antivirus_is_enabled = request.get('antivirus_enabled', antivirus_was_enabled)
     if antivirus_was_enabled and not antivirus_is_enabled:
