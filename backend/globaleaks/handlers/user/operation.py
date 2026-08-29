@@ -78,7 +78,7 @@ def change_password(session, tid, user_session, new_password, current_password):
     # A user may have a key also on a tenant without encryption (e.g. having the
     # escrow enabled): left encrypted with the previous password, it would not
     # be readable anymore and no login would be possible
-    if user.crypto_pub_key or config.get_val('encryption'):
+    if user.crypto_pub_key or config.get_val('encryption') or config.get_val('crypto_support_pub_key'):
         # Upgrade legacy keys (e.g. a key recovered via a password reset)
         cc = db_rekey_user(session, tid, user, cc)
 
@@ -95,6 +95,7 @@ def change_password(session, tid, user_session, new_password, current_password):
 
             user.crypto_pub_key = GCE.get_public_key(cc)
             user.crypto_bkp_key, user.crypto_rec_key = GCE.generate_recovery_key(cc)
+            user.crypto_support_prv_key = ''
 
         if not GCE.check_public_key(cc, user.crypto_pub_key):
             raise ValueError("The key of the session does not match the key of the user")
