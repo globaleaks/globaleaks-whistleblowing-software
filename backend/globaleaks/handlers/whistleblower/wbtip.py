@@ -18,7 +18,7 @@ from globaleaks.handlers.auth import db_get_receipt_key, legacy_derive_receipt_k
 from globaleaks.handlers.base import BaseHandler, db_tip_key, open_tip_file, with_tip_key
 from globaleaks.handlers.whistleblower.submission import decrypt_tip, \
     db_set_internaltip_answers, db_archive_questionnaire_schema, \
-    db_set_internaltip_data, db_validate_answers
+    db_set_internaltip_data, db_validate_answers, extract_statistical_data
 from globaleaks.handlers.user import user_serialize_user
 from globaleaks.models import serializers
 from globaleaks.orm import db_get, db_log, db_write_lock, transact
@@ -202,12 +202,17 @@ def _store_additional_questionnaire_answers(session, tid, user_id, answers, lang
     steps, _ = db_validate_answers(session, tid, context.additional_questionnaire_id, answers, True)
     questionnaire_hash = db_archive_questionnaire_schema(session, steps)
 
+    stat_data = extract_statistical_data(session, tid, answers)
     plaintext_answers = answers
-    if itip.crypto_tip_pub_key:
-        tip_prv_key = db_tip_key(tip_keys, itip.crypto_tip_prv_key)
-        answers = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, json.dumps(answers).encode(), tip_prv_key)
 
-    db_set_internaltip_answers(session, itip.id, questionnaire_hash, answers, None, plaintext_answers, itip.crypto_tip_pub_key)
+    if itip.crypto_tip_pub_key:
+        if stat_data:
+            crypto_stat_pub_key = db_get(session, models.Config.value, (models.Config.tid == tid, models.Config.var_name == 'crypto_stat_pub_key'))[0]
+            stat_data = Base64Encoder.encode(GCE.asymmetric_encrypt(crypto_stat_pub_key, json.dumps(stat_data, cls=JSONEncoder).encode())).decode()
+
+        answers = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, json.dumps(answers).encode())).decode()
+
+    db_set_internaltip_answers(session, itip.id, questionnaire_hash, answers, stat_data, None, plaintext_answers, itip.crypto_tip_pub_key)
 
     db_notify_recipients_of_tip_update(session, itip.id)
 
