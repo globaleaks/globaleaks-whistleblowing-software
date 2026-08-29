@@ -17,8 +17,8 @@ from globaleaks.models import serializers
 from globaleaks.models.config import ConfigFactory
 from globaleaks.orm import db_del, transact, tw
 from globaleaks.utils.log import log
-from globaleaks.utils.templating import Templating
-from globaleaks.utils.utility import datetime_now
+from globaleaks.utils.templating import Templating, mail_uses_smtp2
+from globaleaks.utils.utility import datetime_now, deferred_sleep
 
 
 def gen_cache_key(*args):
@@ -72,6 +72,7 @@ class MailGenerator:
             'subject': subject,
             'body': body,
             'tid': tid,
+            'secondary_smtp': mail_uses_smtp2(data['notification'], data['type']),
         }))
 
     def db_generate_emails_for_expiring_reports(self, session, tid):
@@ -121,7 +122,8 @@ class MailGenerator:
                 'tid': tid,
                 'address': user_desc['mail_address'],
                 'subject': subject,
-                'body': body
+                'body': body,
+                'secondary_smtp': mail_uses_smtp2(data['notification'], data['type'])
             }))
 
 
@@ -289,7 +291,8 @@ def get_mails_from_the_pool(session, excluded_tids=(), excluded_ids=()):
             'address': mail.address,
             'subject': mail.subject,
             'body': mail.body,
-            'tid': mail.tid
+            'tid': mail.tid,
+            'secondary_smtp': mail.secondary_smtp
         })
 
     return ret
@@ -366,11 +369,7 @@ class Notification(LoopingJob):
         failures = self.failures
 
         for mail in mails:
-            server = self.get_server(mail['tid'])
-            if server in self.paused_servers or mail['tid'] not in self.state.tenants:
-                continue
-
-            sent = yield self.state.sendmail(mail['tid'], mail['address'], mail['subject'], mail['body'])
+            sent = yield self.state.sendmail(mail['tid'], mail['address'], mail['subject'], mail['body'], use_smtp2=mail['secondary_smtp'])
             if sent:
                 self.server_works(server)
                 yield tw(db_del, models.Mail, models.Mail.id == mail['id'])
