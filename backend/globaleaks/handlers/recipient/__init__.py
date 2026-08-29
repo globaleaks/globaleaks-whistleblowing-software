@@ -147,14 +147,39 @@ def get_receivertips(session, tid, receiver_id, user_key, language, args=None, c
             if row[0] not in ret:
                 others.setdefault(row[0], row)
 
-    others = list(others.values())
+        if accessible or itip.id not in dict_ret:
+            dict_ret[itip.id] = {
+                'id': itip.id,
+                'creation_date': itip.creation_date,
+                'access_date': rtip.access_date,
+                'last_access': itip.last_access,
+                'update_date': itip.update_date,
+                'expiration_date': itip.expiration_date,
+                'reminder_date': itip.reminder_date,
+                'progressive': itip.progressive,
+                'important': itip.important,
+                'label': label,
+                'updated': rtip.last_access < itip.update_date,
+                'context_id': itip.context_id,
+                'tor': itip.tor,
+                'answers': answers,
+                'score': itip.score,
+                'status': itip.status,
+                'substatus': itip.substatus,
+                'receiver_count': 0,
+                'receiver_ids': [],
+                'subscription': subscription,
+                'accessible': accessible
+            }
 
-    # The keys of all the reports are opened, also of the ones without a
-    # label: they are kept for the search
-    keys, wraps = {}, None
-    if user_key:
-        keys, wraps = open_tip_keys(user_key, cache, [(row[4], row[3]) for row in own if row[18]],
-                                    b'updated_after' not in args and b'updated_before' not in args)
+    # Fetch the receivers who have access to each visible report: the
+    # aggregation stays scoped to the reports being listed
+    if dict_ret:
+        for itip_id, rcv_id in session.query(models.ReceiverTip.internaltip_id,
+                                             models.ReceiverTip.receiver_id) \
+                                      .filter(models.ReceiverTip.internaltip_id.in_(dict_ret.keys())):
+            dict_ret[itip_id]['receiver_ids'].append(rcv_id)
+            dict_ret[itip_id]['receiver_count'] += 1
 
     identities = {itip_id: creation_date for itip_id, creation_date in
                   session.query(models.InternalTipData.internaltip_id, models.InternalTipData.creation_date)

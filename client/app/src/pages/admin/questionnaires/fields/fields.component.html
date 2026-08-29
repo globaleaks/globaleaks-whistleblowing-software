@@ -417,32 +417,14 @@
               <i class="fa-solid fa-plus" aria-hidden="true"></i>
               <span>{{ 'Add' | translate }}</span>
             </button>
-            <input id="import-options-file-{{field().id}}" type="file" accept=".csv,text/csv" hidden #optionsInput (change)="importOptions(optionsInput, false)" />
-            <button type="button" name="importOptions" class="btn btn-sm btn-outline-secondary" (click)="optionsInput.click()">
-              <i class="fa-solid fa-upload" aria-hidden="true"></i>
-              <span>{{ 'Import' | translate }}</span>
-            </button>
-            @if (field().options.length) {
-              <input id="replace-options-file-{{field().id}}" type="file" accept=".csv,text/csv" hidden #replaceInput (change)="importOptions(replaceInput, true)" />
-              <button type="button" name="replaceOptions" class="btn btn-sm btn-outline-secondary" (click)="replaceInput.click()">
-                <i class="fa-solid fa-arrow-right-arrow-left" aria-hidden="true"></i>
-                <span>{{ 'Replace' | translate }}</span>
+            <span>
+              <input type="file" hidden #uploadInput accept=".txt,.csv" (change)="importOptions(uploadInput.files); uploadInput.value = ''" />
+              <button type="button" (click)="uploadInput.click()" [attr.data-cy]="'import-options'" class="btn btn-sm btn-outline-secondary">
+                <i class="fa-solid fa-upload" aria-hidden="true"></i>
+                <span>{{ 'Import' | translate }}</span>
               </button>
-              <button type="button" name="exportOptions" class="btn btn-sm btn-outline-secondary" (click)="exportOptions()">
-                <i class="fa-solid fa-download" aria-hidden="true"></i>
-                <span>{{ 'Export' | translate }}</span>
-              </button>
-              <button type="button" name="resetOptions" class="btn btn-sm btn-outline-danger" (click)="resetOptions()">
-                <i class="fa-solid fa-trash" aria-hidden="true"></i>
-                <span>{{ 'Reset' | translate }}</span>
-              </button>
-            }
-          </div>
-          @if (paginateOptions()) {
-            <div class="mb-2">
-              <app-search-input [(value)]="optionsSearch" (valueChange)="optionsPage = 1"></app-search-input>
-            </div>
-          }
+            </span>
+          </label>
           <div class="col-md-12">
             @for (entry of visibleOptions(); track entry.option) {
               <div class="field-option">
