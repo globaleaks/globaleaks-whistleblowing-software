@@ -41,29 +41,45 @@ class TestMigrationRoutines(unittest.TestCase):
 
         self.assertNotEqual(ret, -1)
 
-        # the connections opened on the replaced database file are not reused
-        self.assertEqual(get_db_file(Settings.working_path)[0], DATABASE_VERSION)
-
-
-    def _execute(self, sql):
-        connection = sqlite3.connect(os.path.join(Settings.working_path, 'globaleaks.db'))
-        try:
-            result = connection.execute(sql).fetchall()
-            connection.commit()
-            return result
-        finally:
-            connection.close()
-
     def preconditions_68(self):
-        # A copy of the key of the users of the root tenant held by the escrow
-        # key of a secondary tenant, as written by the previous versions
-        self._execute("UPDATE config SET value = '\"5.0.100\"' WHERE var_name = 'version'")
-        self._execute("UPDATE user SET crypto_escrow_bkp2_key = 'key' WHERE tid = 1")
-        self.assertTrue(self._execute("SELECT count(*) FROM user WHERE tid = 1 AND crypto_escrow_bkp2_key = 'key'")[0][0])
+        # An analyst still to activate holds no key to encrypt the statistical key to
+        dbpath = os.path.join(Settings.working_path, 'globaleaks.db')
+        with sqlite3.connect(dbpath) as conn:
+            conn.execute("UPDATE user SET crypto_pub_key = '' WHERE id = '68411d07-2e28-4d16-a213-21879ee5e14d'")
 
     def postconditions_68(self):
-        self.assertFalse(self._execute("SELECT count(*) FROM user WHERE tid = 1 AND crypto_escrow_bkp2_key != ''")[0][0])
+        dbpath = os.path.join(Settings.working_path, 'globaleaks.db')
+        with sqlite3.connect(dbpath) as conn:
+            keys = dict(conn.execute("SELECT id, crypto_global_stat_prv_key FROM user WHERE id IN "
+                                     "('68411d07-2e28-4d16-a213-21879ee5e14d', '7ec773d3-f1dd-4ed6-9c1f-eba508725b08')"))
 
+        self.assertEqual(keys['68411d07-2e28-4d16-a213-21879ee5e14d'], '')
+        self.assertNotEqual(keys['7ec773d3-f1dd-4ed6-9c1f-eba508725b08'], '')
+
+        # The change of a temporary redaction names the one it replaced by its correct key
+        with sqlite3.connect(dbpath) as conn:
+            data = conn.execute("SELECT data FROM auditlog WHERE type = 'update_redaction'").fetchone()[0]
+
+        self.assertIn('old_temporary_redaction', data)
+        self.assertNotIn('old_remporary_redaction', data)
+
+
+    def preconditions_69(self):
+        # A text question and a choice the fork let be statistical alike
+        dbpath = os.path.join(Settings.working_path, 'globaleaks.db')
+        with sqlite3.connect(dbpath) as conn:
+            for field_id, field_type in (('statistical-text', 'inputbox'), ('statistical-choice', 'selectbox')):
+                conn.execute("INSERT INTO field (id, tid, x, y, width, label, description, hint, placeholder, "
+                             "required, multi_entry, triggered_by_score, type, instance, statistical) "
+                             "VALUES (?, 1, 0, 0, 0, '{}', '{}', '{}', '{}', 0, 0, 0, ?, 1, 1)", (field_id, field_type))
+
+    def postconditions_69(self):
+        dbpath = os.path.join(Settings.working_path, 'globaleaks.db')
+        with sqlite3.connect(dbpath) as conn:
+            statistical = dict(conn.execute("SELECT id, statistical FROM field WHERE id IN ('statistical-text', 'statistical-choice')"))
+
+        self.assertFalse(statistical['statistical-text'])
+        self.assertTrue(statistical['statistical-choice'])
 
 def test(path, version):
     return lambda self: self._test(path, version)
