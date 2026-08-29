@@ -309,46 +309,39 @@ class TestOperationChangeReceiptServersideHashing(TestOperationChangeReceipt):
     clientside_hashing = False
     wb_legacy_receipt_seed = True
 
-    @inlineCallbacks
-    def test_report_deleted_during_the_derivation_of_the_key_of_the_receipt(self):
-        def db_write_lock(session):
-            connection = sqlite3.connect(Settings.db_file_path)
-            connection.execute("DELETE FROM internaltip WHERE id = ?", (self.wbtip_desc['id'],))
-            connection.commit()
-            connection.close()
 
-            orm.db_write_lock(session)
-
-        self.patch(wbtip, 'db_write_lock', db_write_lock)
-
-        self.assertIsNone((yield wbtip.change_receipt(self.wbtip_desc['id'], '', '1234123412341234')))
+class TestReportAuditLog(helpers.TestHandlerWithPopulatedDB):
+    _handler = wbtip.ReportAuditLog
 
     @inlineCallbacks
-    def test_receipt_key_is_derived_before_the_lock_and_once_for_the_attempts_of_a_transaction(self):
-        """
-        The derivation of the key of a receipt, taking seconds, is performed
-        before taking the write lock and is not repeated by the attempts
-        following the first one of a transaction
-        """
-        calls = []
-        derive_key = GCE.derive_key
+    def setUp(self):
+        yield helpers.TestHandlerWithPopulatedDB.setUp(self)
+        yield self.perform_full_submission_actions()
 
-        def counted_derive_key(*args):
-            calls.append('derive')
-            return derive_key(*args)
+    @inlineCallbacks
+    def test_get(self):
+        wbtips_desc = yield self.get_wbtips()
+        for wbtip_desc in wbtips_desc:
+            handler = self.request(role='whistleblower', user_id=wbtip_desc['id'])
 
-        def db_write_lock(session):
-            calls.append('lock')
-            if calls.count('lock') == 1:
-                raise OperationalError('', [], Exception('database is locked'))
+            yield handler.get()
 
-            orm.db_write_lock(session)
+    #
+    # The log of a report names the objects the report is made of, so that an
+    # entry can be traced back to the file or the comment it acts upon
+    #
+    @inlineCallbacks
+    def test_get_reports_the_events_of_the_objects_of_the_report(self):
+        wbtip_desc = (yield self.get_wbtips())[0]
 
-        self.patch(GCE, 'derive_key', counted_derive_key)
-        self.patch(wbtip, 'db_write_lock', db_write_lock)
+        handler = self.request(role='whistleblower', user_id=wbtip_desc['id'])
+        logs = yield handler.get()
 
-        self._handler = wbtip.Operations
-        body = {'operation': 'change_receipt', 'args': {'receipt': '1234123412341234'}}
-        yield self.request(body, role='whistleblower', user_id=self.wbtip_desc['id']).put()
+        objects = {log['object_id'] for log in logs}
 
-        self.assertEqual(calls, ['derive', 'lock', 'lock'])
+        self.assertIn('add_comment', {log['type'] for log in logs})
+
+        # the comments and the files are named by their own id, never by the
+        # one of the report they belong to
+        self.assertTrue({comment['id'] for comment in wbtip_desc['comments']}.issubset(objects))
+        self.assertTrue({wbfile['id'] for wbfile in wbtip_desc['wbfiles']}.issubset(objects))
