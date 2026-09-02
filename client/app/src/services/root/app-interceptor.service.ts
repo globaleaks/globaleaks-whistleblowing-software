@@ -181,15 +181,9 @@ export class ErrorCatchingInterceptor implements HttpInterceptor {
       .pipe(
         catchError((error: HttpErrorResponse) => {
           if(error.error){
+            // A resource not found is answered to the caller, which knows what its absence means
             if (error.error["error_code"] === 10) {
               this.authenticationService.deleteSession();
-            } else if (error.error["error_code"] === 6 && this.authenticationService.session) {
-              if (this.authenticationService.session.role !== "whistleblower") {
-                // Navigate within the application: assigning the path reloaded the page,
-                // on a path that with the hash based routing is not even the homepage,
-                // losing the session that is kept in memory only.
-                this.router.navigate([this.authenticationService.session.homepage]).then();
-              }
             }
             if (!request.context.get(BACKGROUND_REQUEST)) {
               this.appDataService.errorCodes = new ErrorCodes(error.error["error_message"], error.error["error_code"], error.error["arguments"]);
