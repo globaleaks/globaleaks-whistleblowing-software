@@ -1,4 +1,5 @@
-import random
+import secrets
+import time
 
 from datetime import timedelta
 
@@ -74,27 +75,32 @@ class CertificateCheck(DailyJob):
         return tls_config
 
     @inlineCallbacks
-    def check_certificate(self, tid):
-        https_cert = self.state.tenants[tid].cache['https_cert']
-        cert = load_certificate(FILETYPE_PEM, https_cert)
-        not_before = letsencrypt.convert_asn1_date(cert.get_notBefore())
-        expiration_date = letsencrypt.convert_asn1_date(cert.get_notAfter())
+    def operation(self):
+        # Randomize the execution of certificates checks and renewals
+        # https://letsencrypt.org/docs/faq/#why-should-my-let-s-encrypt-acme-client-run-at-a-random-time
+        yield deferred_sleep((1 + secrets.randbelow(3)) * 3600 + 900 + secrets.randbelow(1801))
 
         if self.state.tenants[tid].cache['acme']:
             window = yield self.renewal_window(tid, https_cert)
 
-            if letsencrypt.renewal_due(datetime_now(), not_before, expiration_date, window,
-                                       https_cert, timedelta(seconds=self.interval)):
+        now = datetime.now()
+
+        for tid in self.state.tenants:
+            if not self.state.tenants[tid].cache['https_enabled']:
+                continue
+
+            cert = load_certificate(FILETYPE_PEM, self.state.tenants[tid].cache['https_cert'])
+            expiration_date = letsencrypt.convert_asn1_date(cert.get_notAfter())
+            if self.state.tenants[tid].cache['acme'] and now > expiration_date - timedelta(self.acme_try_renewal):
                 tls_config = yield self.renew_certificate(tid)
 
                 if tls_config:
                     self.state.snimap.unload(tid)
                     self.state.snimap.load(tid, tls_config)
-                else:
-                    # Send an email to the admin cause this requires user intervention
-                    backstop = letsencrypt.renewal_backstop(not_before, expiration_date)
-                    if datetime_now() > expiration_date - (expiration_date - backstop) / 2:
-                        yield self.certificate_mail_creation('https_certificate_renewal_failure', tid, expiration_date)
+                # Send an email to the admin cause this requires user intervention
+                elif now > expiration_date - timedelta(self.notify_expr_within) and \
+                    not self.state.tenants[tid].cache.notification.enable_notification_emails_admin:
+                    yield self.certificate_mail_creation('https_certificate_renewal_failure', tid, expiration_date)
 
         # Regular certificates expiration checks
         elif datetime_now() > expiration_date - timedelta(self.notify_expr_within):

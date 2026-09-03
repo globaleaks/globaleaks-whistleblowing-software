@@ -1,8 +1,5 @@
-import contextlib
-import functools
-import inspect
-import json
-import random
+import secrets
+import time
 import sqlite3
 import sys
 import threading
@@ -19,9 +16,12 @@ from twisted.internet.threads import deferToThreadPool
 from globaleaks.models import AuditLog
 
 
-_ORM_DEBUG = False
-_ORM_DB_URI = "sqlite:///:memory:"
-_ORM_THREAD_POOL = None
+_ORM = {
+    'debug': False,
+    'db_uri': "sqlite:///:memory:",
+    'thread_pool': None
+}
+
 _ORM_TRANSACTION_RETRIES = 20
 
 # The engines of get_session, one per database: their connections are reused
@@ -336,12 +336,11 @@ def make_db_uri(db_file):
 
 
 def set_db_uri(db_uri):
-    global _ORM_DB_URI
-    _ORM_DB_URI = db_uri
+    _ORM['db_uri'] = db_uri
 
 
 def get_db_uri():
-    return _ORM_DB_URI
+    return _ORM['db_uri']
 
 
 def get_engine(db_uri=None, foreign_keys=True, orm_lockdown=True, pooled=False):
@@ -351,14 +350,22 @@ def get_engine(db_uri=None, foreign_keys=True, orm_lockdown=True, pooled=False):
     if db_uri is None:
         db_uri = get_db_uri()
 
-    kwargs = {}
-    connect_args = {'timeout': 30}
-    if pooled and ':memory:' not in db_uri:
-        if sqlite3.threadsafety != 0:
-            # A connection is used by a thread at a time; when returned to
-            # the pool its transaction is rolled back, releasing its locks
-            connect_args['check_same_thread'] = False
-            kwargs = {'poolclass': QueuePool, 'pool_size': _POOL_SIZE, 'max_overflow': -1}
+    engine = create_engine(db_uri, connect_args={'timeout': 30}, echo=_ORM['debug'])
+
+    def authorizer_callback(action, table, column, sql_location, ignore):
+        if action in [SQLITE_DELETE,
+                      SQLITE_INSERT,
+                      SQLITE_READ,
+                      SQLITE_SELECT,
+                      SQLITE_TRANSACTION,
+                      SQLITE_UPDATE] or \
+           (action == SQLITE_FUNCTION and column in ['count',
+                                                     'length',
+                                                     'lower',
+                                                     'min',
+                                                     'max',
+                                                     'substr']):
+            return sqlite3.SQLITE_OK
         else:
             kwargs = {'poolclass': NullPool}
 
@@ -482,17 +489,15 @@ def get_session(db_uri=None, foreign_keys=True):
 
 
 def enable_orm_debug():
-    global _ORM_DEBUG
-    _ORM_DEBUG = True
+    _ORM['debug'] = True
 
 
 def set_thread_pool(thread_pool):
-    global _ORM_THREAD_POOL
-    _ORM_THREAD_POOL = thread_pool
+    _ORM['thread_pool'] = thread_pool
 
 
 def get_thread_pool():
-    return _ORM_THREAD_POOL
+    return _ORM['thread_pool']
 
 
 def db_add(session, model_class, model_fields):
@@ -612,7 +617,7 @@ class transact:
                     if retries >= _ORM_TRANSACTION_RETRIES:
                         raise Exception("Transaction failed with too many retries")
 
-                    time.sleep(0.2 * random.uniform(1, 2 ** retries))  # noqa: S311 - non-crypto backoff jitter
+                    time.sleep(0.2 * secrets.SystemRandom().uniform(1, 2 ** retries))
                 except Exception:
                     session.rollback()
                     raise

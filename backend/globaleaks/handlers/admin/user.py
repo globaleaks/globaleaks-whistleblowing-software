@@ -16,7 +16,7 @@ from globaleaks.handlers.user import db_reconcile_statistical_key, \
                                      serialize_user, \
                                      user_permissions
 from globaleaks.handlers.user.reset_password import db_generate_password_reset_token
-from globaleaks.models import config, Config, UserProfile, fill_localized_keys
+from globaleaks.models import fill_localized_keys
 from globaleaks.models.config import db_get_protected_users
 from globaleaks.orm import db_del, db_get, db_log, db_write_lock, transact, tw
 from globaleaks.rekeying import db_pq_user_key

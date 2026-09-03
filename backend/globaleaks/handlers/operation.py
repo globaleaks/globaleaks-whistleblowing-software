@@ -14,6 +14,14 @@ class OperationHandler(BaseHandler):
     # session must hold the mapped permission
     operation_permissions = {}
 
+    # The operations confirmed with the password also by the users having
+    # the two factor authentication enabled
+    require_password_confirmation = []
+
+    # The operations changing nothing of what is cached, after which the
+    # cache is kept in the handlers that invalidate it
+    keep_cache = []
+
     def operation_descriptors(self):
         raise NotImplementedError
 
@@ -38,3 +46,5 @@ class OperationHandler(BaseHandler):
         if func:
             ret = yield func(self, request['args'], *args, **kwargs)
             return ret
+
+        return None

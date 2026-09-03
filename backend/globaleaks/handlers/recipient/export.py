@@ -25,6 +25,7 @@ from globaleaks.utils.fs import directory_traversal_check
 from globaleaks.utils.templating import Templating
 from globaleaks.utils.utility import datetime_now, datetime_null, msdos_encode
 from globaleaks.utils.zipstream import ZipInfo, ZipStream, ZipStreamProducer
+from globaleaks.handlers.exchange import db_get_presented_context_id
 
 
 try:
@@ -39,7 +40,7 @@ try:
         report_margin = 10
 
         def __init__(self, *args, **kwargs):
-            super(REPORTPDF, self).__init__(*args, **kwargs)
+            super().__init__(*args, **kwargs)
 
             fontspath = os.path.join(Settings.client_path, "fonts")
             self.add_font(family="GoNotoKurrent-Regular.ttf", style='', fname=os.path.join(fontspath, "GoNotoKurrent-Regular.ttf"))
@@ -117,7 +118,6 @@ def get_tip_export(session, tid, user_id, itip_id, language):
     user, context, itip, rtip = row
 
     # The export carries the channel the reader's site knows the report by
-    from globaleaks.handlers.exchange import db_get_presented_context_id
 
     context = db_get(session,
                      models.Context,

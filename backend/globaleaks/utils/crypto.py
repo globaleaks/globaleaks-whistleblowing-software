@@ -24,9 +24,7 @@ from nacl.public import SealedBox, PrivateKey, PublicKey
 from nacl.secret import SecretBox
 from nacl.utils import random as nacl_random
 
-from typing import Any, Callable, Optional, Tuple, Union
-
-from globaleaks.utils import mlkem_openssl
+from typing import Any
 
 # --- Optional SecretStream bindings (libsodium >= 1.0.14) ---
 try:
@@ -793,8 +791,8 @@ class _StreamingEncryptionObject:
     def encrypt_chunk(self, chunk: bytes, last: int = 0) -> None:
         self._encrypt_chunk_v4(_convert_to_bytes(chunk), last)
 
-    def _decrypt_chunk_v1(self) -> Tuple[int, bytes]:
-        last_flag = self._read(1)
+    def _decrypt_chunk_v1(self) -> tuple[int, bytes]:
+        last_flag = self.fd.read(1)
         if not last_flag:
             self.EOF = True
             return 1, b''
@@ -809,8 +807,8 @@ class _StreamingEncryptionObject:
             raise ValueError("Corrupted v1 stream: truncated ciphertext")
         return last, self.box.decrypt(ct, self.getNextNonce(last))
 
-    def _decrypt_chunk_v2(self) -> Tuple[int, bytes]:
-        sz = self._read(4)
+    def _decrypt_chunk_v2(self) -> tuple[int, bytes]:
+        sz = self.fd.read(4)
         if not sz:
             self.EOF = True
             return 1, b''
@@ -825,35 +823,7 @@ class _StreamingEncryptionObject:
         self.EOF = bool(last)
         return last, self._strip_padded_bytes(msg)
 
-    def _decrypt_chunk_v4(self) -> Tuple[int, bytes]:
-        if self.last_seen:
-            self.EOF = True
-            return 1, b''
-        hdr = self._read(5)
-        if len(hdr) < 5:
-            raise ValueError("Corrupted v4 stream: truncated")
-        flag, frame_len = struct.unpack('>BI', hdr)
-        if flag not in (0, 1):
-            raise ValueError("Corrupted v4 stream: invalid frame")
-        if frame_len > V4_MAX_CHUNK_SIZE + self.PADDING_MAX + 2 + AESGCM_TAG_SIZE:
-            raise ValueError("Corrupted v4 stream: invalid frame size")
-        frame = self._read(frame_len)
-        if len(frame) < frame_len:
-            raise ValueError("Corrupted v4 stream: truncated frame")
-        try:
-            msg = self.aead.decrypt(self._v4_nonce(flag), frame, V4_AAD)
-        except InvalidTag:
-            raise ValueError("Corrupted v4 stream: authentication failed")
-        if flag:
-            remains = self.data_end - self.fd.tell()
-            if remains > 0 and not (self.v4_remains and remains <= STREAM_TRAILER_SIZE):
-                raise ValueError("Corrupted v4 stream: data after the last frame")
-            self.last_seen = self.EOF = True
-        return flag, self._strip_padded_bytes(msg)
-
-    def decrypt_chunk(self) -> Tuple[int, bytes]:
-        if self.version == VERSION_V4:
-            return self._decrypt_chunk_v4()
+    def decrypt_chunk(self) -> tuple[int, bytes]:
         return (self._decrypt_chunk_v2 if self.use_secretstream else self._decrypt_chunk_v1)()
 
     def read(self, a: int) -> bytes:
@@ -955,7 +925,7 @@ class _GCE:
         return _GCE.argon2id(password, salt, _GCE.options['OPSLIMIT'], 1 << _GCE.options['MEMLIMIT'])
 
     @staticmethod
-    def calculate_key_and_hash(password: Union[bytes, str], salt: str) -> Tuple[bytes, bytes]:
+    def calculate_key_and_hash(password: bytes | str, salt: str) -> tuple[bytes, bytes]:
         """
         Calculate and returns password key derivation and key hashing.
         """
@@ -966,7 +936,7 @@ class _GCE:
         return key, hashv
 
     @staticmethod
-    def is_pq_key(key: Union[bytes, str]) -> bool:
+    def generate_keypair() -> tuple[bytes, bytes]:
         """
         Return True if the provided (public or private) key is a hybrid key
         (Composite ML-KEM, id-MLKEM1024-ECDH-P384-SHA3-256).
@@ -1189,7 +1159,7 @@ class _GCE:
                                       content_key=nacl_random(CONTENT_KEY_SIZE) if content_key else None)
 
     @staticmethod
-    def generate_recovery_key(prv_key: bytes) -> Tuple[bytes, bytes]:
+    def generate_recovery_key(prv_key: bytes) -> tuple[bytes, bytes]:
         rec_key = _GCE.generate_key()
         pub_key = _GCE.get_public_key(prv_key)
         bkp_key = _GCE.symmetric_encrypt(rec_key, prv_key)
@@ -1211,10 +1181,8 @@ class _GCE:
         pmax = _StreamingEncryptionObject.PADDING_MAX
 
         max_pad = int(n * frac)
-        if max_pad < pmin:
-            max_pad = pmin
-        if max_pad > pmax:
-            max_pad = pmax
+        max_pad = max(max_pad, pmin)
+        max_pad = min(max_pad, pmax)
 
         pad_len = secrets.randbelow(max_pad + 1)
         padding = os.urandom(pad_len)

@@ -228,6 +228,8 @@ class SessionsFactory(TempDict):
             decrypted_copy.decrypt(key)
             return decrypted_copy
 
+        return None
+
     def revoke(self, tid, user_id):
         with self.lock:
             for k, v in list(self.items()):

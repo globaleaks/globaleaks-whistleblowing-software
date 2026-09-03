@@ -9,10 +9,9 @@ from globaleaks.jobs import anomalies, \
                             periodic_daily, \
                             periodic_hourly, \
                             periodic_minutely, \
-                            pgp_check, \
+                            rekeying, \
                             update_check, \
                             antivirus_decryptor, \
-                            job, \
                             backup
 
 jobs_list = [

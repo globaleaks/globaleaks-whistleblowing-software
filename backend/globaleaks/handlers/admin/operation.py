@@ -5,8 +5,6 @@ from nacl.exceptions import CryptoError
 from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
-from globaleaks.db.appdata import load_appdata
-from globaleaks.handlers.admin.https import db_check_https_disabled
 from globaleaks.handlers.admin.node import db_admin_serialize_node
 from globaleaks.handlers.admin.notification import db_get_notification
 from globaleaks.handlers.analyst import set_default_statistical_template
@@ -207,7 +205,7 @@ def toggle_escrow(session, tid, user_session):
 
         if tid == 1:
             user.crypto_escrow_bkp1_key = crypto_escrow_bkp_key
-            session.query(models.User).filter(models.User.id != user_session.user_id).update({'password_change_needed': True}, synchronize_session=False)
+            session.query(models.User).filter(models.User.id != user_session.user_id).update({'password_change_needed': True}, synchronize_session=False)  # nosec B105
         else:
             # Only for the users of the tenant: the key of an operator of the
             # root tenant would be given to the holders of this escrow key
@@ -216,7 +214,7 @@ def toggle_escrow(session, tid, user_session):
 
             config.set_val('crypto_escrow_prv_key', GCE.asymmetric_encrypt_b64(root_config.get_val('crypto_escrow_pub_key'), crypto_escrow_prv_key))
 
-            session.query(models.User).filter(models.User.tid == tid, models.User.id != user_session.user_id).update({'password_change_needed': True}, synchronize_session=False)
+            session.query(models.User).filter(models.User.tid == tid, models.User.id != user_session.user_id).update({'password_change_needed': True}, synchronize_session=False)  # nosec B105
 
     else:
         # Only an operator holding the escrow key (see rekeying.db_has_escrow_key) may disable it
@@ -470,8 +468,8 @@ class AdminOperationHandler(OperationHandler):
         'reset_onion_private_key': 'can_manage_network',
         'test_mail': 'can_manage_notifications',
         'reset_templates': 'can_manage_notifications',
-        'set_user_password': 'can_manage_users',
-        'send_password_reset_email': 'can_manage_users',
+        'set_user_password': 'can_manage_users',  # nosec B105
+        'send_password_reset_email': 'can_manage_users',  # nosec B105
         'disable_2fa': 'can_manage_users',
         'reset_idp_binding': 'can_manage_users',
         'enable_user_permission_file_upload': 'can_manage_users',
@@ -581,8 +579,8 @@ class AdminOperationHandler(OperationHandler):
         # Imported lazily: globaleaks.jobs pulls in handlers that import back into
         # this module (admin.operation), so a top-level import here would create a
         # circular import at startup.
-        from globaleaks.jobs.backup import reset_backups_threaded
-        from globaleaks.jobs.job import stop_job
+        from globaleaks.jobs.backup import reset_backups_threaded  # noqa: PLC0415
+        from globaleaks.jobs.job import stop_job  # noqa: PLC0415
 
         # Stop the running job first so no backup runs against the directory
         # while it is being cleared, then restore the default configuration

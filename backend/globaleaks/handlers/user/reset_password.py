@@ -126,7 +126,7 @@ def validate_password_reset(session, reset_token, recovery_key, auth_code, dpop_
     try:
         filepath = os.path.abspath(os.path.join(State.settings.ramdisk_path, sha256(reset_token).decode()))
         directory_traversal_check(State.settings.ramdisk_path, filepath)
-        with open(filepath, "r") as f:
+        with open(filepath) as f:
             token = f.read()
             user_id = token.split(":")[0]
     except Exception:
@@ -204,7 +204,7 @@ def validate_password_reset(session, reset_token, recovery_key, auth_code, dpop_
                                 user.username,
                                 user.role,
                                 prv_key,
-                                user.crypto_escrow_prv_key,
+                                db_has_escrow_key(session, user, prv_key),
                                 sk=user.crypto_support_prv_key,
                                 dpop_jkt=dpop_jkt)
 
