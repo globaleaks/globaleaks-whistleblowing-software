@@ -102,7 +102,7 @@ export class TipComponent implements OnInit {
   showEditLabelInput: boolean;
   loading = true;
   communicationsCollapsed = false;
-  redactMode:boolean = false;
+  redactMode = false;
   submission: any;
 
   ngOnInit() {
@@ -223,8 +223,7 @@ export class TipComponent implements OnInit {
               this.reload();
             });
         },
-        () => {
-        }
+        () => { /* dismissed */ }
       );
     });
   }
@@ -446,7 +445,7 @@ export class TipComponent implements OnInit {
     modalRef.componentInstance.title = "Communication";
     modalRef.result.then(
       () => this.reload(),
-      () => {}
+      () => { /* dismissed */ }
     );
   }
 
