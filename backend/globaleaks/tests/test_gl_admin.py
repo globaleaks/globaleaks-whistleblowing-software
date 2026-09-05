@@ -201,7 +201,7 @@ class TestGLAdminHybridStatus(GLAdminRunner, helpers.TestGLWithPopulatedDB):
         @transact
         def set_legacy_key(session):
             with allow_key_change(session):
-                session.query(models.User).filter(models.User.id == self.dummyReceiver_1['id']).one().crypto_pub_key = legacy_pub_key.decode()
+                session.query(models.User).filter(models.User.id == self.dummy_receiver_1['id']).one().crypto_pub_key = legacy_pub_key.decode()
 
         yield set_legacy_key()
 
@@ -211,7 +211,7 @@ class TestGLAdminHybridStatus(GLAdminRunner, helpers.TestGLWithPopulatedDB):
         # A disabled user cannot log in: it is marked as such
         @transact
         def disable(session):
-            session.query(models.User).filter(models.User.id == self.dummyReceiver_1['id']).one().enabled = False
+            session.query(models.User).filter(models.User.id == self.dummy_receiver_1['id']).one().enabled = False
 
         yield disable()
 
