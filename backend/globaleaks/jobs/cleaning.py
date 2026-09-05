@@ -13,7 +13,7 @@ from globaleaks.handlers.admin.invite import db_delete_expired_invites
 from globaleaks.jobs.job import DailyJob
 from globaleaks.models.config import DEFAULT_PROFILE_ID
 from globaleaks.models.enums import EnumSubscriberStatus
-from globaleaks.orm import db_del, db_log, transact, tw
+from globaleaks.orm import allow_audit_log_deletion, db_del, db_log, transact, tw
 from globaleaks.utils.fs import srm
 from globaleaks.utils.utility import datetime_never, datetime_now, is_expired
 
@@ -82,9 +82,9 @@ class Cleaning(DailyJob):
         # delete expired change email tokens
         session.query(models.User) \
                .filter(models.User.change_email_date <= datetime_now() - timedelta(hours=72)) \
-               .update({'change_email_date': datetime_never(),
-                        'change_email_token': None,  # nosec B105
-                        'change_email_address': ''})
+               .update({models.User.change_email_date: datetime_never(),
+                        models.User.change_email_token: None,
+                        models.User.change_email_address: ''})
 
     def perform_secure_deletion_of_file(self, path, days):
         # Each file is deleted on its own: run in a thread the deletion finds
