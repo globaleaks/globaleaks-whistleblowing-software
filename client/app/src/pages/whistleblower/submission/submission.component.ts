@@ -43,6 +43,7 @@ export class SubmissionComponent implements OnInit {
   protected whistleblowerSubmissionService = inject(WhistleblowerSubmissionService);
   private readonly titleService = inject(TitleService);
   private readonly router = inject(Router);
+  private receipt?: string;
   private readonly appConfigService = inject(AppConfigService);
   private readonly modalService = inject(NgbModal);
   private readonly whistleblowerLoginResolver = inject(WhistleblowerLoginResolver);
@@ -347,7 +348,10 @@ export class SubmissionComponent implements OnInit {
       return;
     }
 
-    this.authenticationService.session.receipt = receipt;
+    const session = this.authenticationService.session;
+    if (session) {
+      session.receipt = receipt;
+    }
 
     this.submission.submit().subscribe({
       next: () => {

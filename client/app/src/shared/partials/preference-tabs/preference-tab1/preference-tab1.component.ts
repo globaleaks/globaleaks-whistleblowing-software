@@ -26,7 +26,7 @@ type InlineField = "name" | "public_name" | "mail_address";
     selector: "src-preference-tab1",
     templateUrl: "./preference-tab1.component.html",
     standalone: true,
-    imports: [FormsModule, NgSelectComponent, DatePipe, TranslatePipe]
+    imports: [FormsModule, NgSelectComponent, TranslatePipe]
 })
 export class PreferenceTab1Component implements OnInit {
   private readonly cdr = inject(ChangeDetectorRef);
@@ -47,7 +47,6 @@ export class PreferenceTab1Component implements OnInit {
   draft: Record<InlineField, string> = {name: "", public_name: "", mail_address: ""};
   languageModel = "";
   role = "";
-  readonly uploaderInput = viewChild<ElementRef<HTMLInputElement>>('uploader');
   userRole: string;
   roleOptions: { value: string, role: string }[] = [];
 
@@ -56,7 +55,7 @@ export class PreferenceTab1Component implements OnInit {
   }
 
   ngOnInit(): void {
-    this.role = this.utilsService.rolel10n(this.authenticationService.session?.role);
+    this.role = this.utilsService.rolel10n(this.authenticationService.session?.role ?? "");
     this.role = this.role ? this.translateService.instant(this.role) : '';
     setTimeout(() => {
       this.languageModel = this.preferenceResolver.dataModel.language;
@@ -134,6 +133,16 @@ export class PreferenceTab1Component implements OnInit {
   onDefaultRoleChange(role: string) {
     this.preferenceResolver.dataModel.role = role;
     this.preferenceResolver.dataModel.profile.role = role;
+  }
+
+  showEncryptionRecoveryKey(text: string) {
+    this.preferenceResolver.dataModel.clicked_recovery_key = true;
+    const modalRef = this.modalService.open(EncryptionRecoveryKeyComponent, {
+      backdrop: 'static',
+      keyboard: false,
+      ariaLabelledBy: 'modal-title'
+    });
+    modalRef.componentInstance.erk = text.match(/.{1,4}/g)!.join("-");
   }
 
   getEncryptionRecoveryKeyTrigger(result: any, event: Event) {
