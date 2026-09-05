@@ -7,15 +7,16 @@
       </div>
     }
     <div id="Username">
-      <label>
-        <span>{{'Username'|translate}}</span>: </label> {{preferenceResolver.dataModel.username}}
+      <span class="form-label">
+        <span>{{'Username'|translate}}</span>: </span> {{preferenceResolver.dataModel.username}}
       </div>
         <div id="Role">
-          <label>
+          <label for="default-role-select">
             <span>{{'Default Role'|translate}}</span>:
           </label>
           @if (preferenceResolver.dataModel.profile.roles && preferenceResolver.dataModel.profile.roles.length > 1) {
            <ng-select
+             labelForId="default-role-select"
              [items]="roleOptions"
              bindLabel="role"
              bindValue="value"
@@ -107,14 +108,14 @@
               }
               @if (preferenceResolver.dataModel.description) {
                 <div>
-                  <label>{{'Description'|translate}}</label> {{preferenceResolver.dataModel.description}}
+                  <span class="form-label">{{'Description'|translate}}</span> {{preferenceResolver.dataModel.description}}
                 </div>
               }
               @if (authenticationService.session.role === 'receiver' && appDataService.public.contexts.length > 1) {
                 <div id="Contexts">
-                  <label>
+                  <span class="form-label">
                     <span>{{'Channels'|translate}}</span>
-                  </label>
+                  </span>
                   <ul>
                     @for (context_id of preferenceResolver.dataModel.contexts; track context_id) {
                       <li>{{appDataService.contexts_by_id[context_id].name}}</li>
@@ -144,56 +145,11 @@
                   <span>{{'Enable two factor authentication'|translate}}</span>
                 </label>
               </div>
-              @if (appDataService.public.node.pgp) {
-                <div id="EditPGP" ngForm #pgpkeyForm="ngForm">
-                  @if (preferenceResolver.dataModel.pgp_key_fingerprint) {
-                    <div>
-                      <div class="form-group">
-                        <label>{{'Details of the PGP key:'|translate}}</label>
-                        <div>
-                          <span>{{'Fingerprint'|translate}}</span>: <span>{{preferenceResolver.dataModel.pgp_key_fingerprint}}</span>
-                        </div>
-                        <div>
-                          <span>{{'Expiration date'|translate}}</span>: {{preferenceResolver.dataModel.pgp_key_expiration | date:"dd/MM/yyyy"}}
-                        </div>
-                      </div>
-                      <div class="form-group">
-                        <input id="pref-pgp-remove-checkbox" class="form-check-input" name="pgp" [(ngModel)]="preferenceResolver.dataModel.pgp_key_remove" type="checkbox">
-                        <label for="pref-pgp-remove-checkbox">{{'Remove'|translate}}</label>
-                      </div>
-                    </div>
-                  }
-                  @if (!preferenceResolver.dataModel.pgp_key_fingerprint) {
-                    <div>
-                      <div class="position-relative">
-                        <label>{{'Set up encryption by providing a PGP public key'|translate}}</label>
-                        <div>
-                          <input #uploader id="customFile" type="file" [style.display]="'none'" (change)="loadPublicKeyFile(uploader.files)" />
-                          <button type="button" class="btn btn-sm btn-outline-secondary" (click)="uploader.click()">
-                            <i class="fa-solid fa-upload" aria-hidden="true"></i>
-                            <span>{{ 'Upload' | translate }}</span>
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  }
-                  <br />
-                  <button type="submit" class="btn btn-primary" (click)="save()" [disabled]="preferenceForm.invalid || pgpkeyForm.invalid">
-                    <i class="fa-solid fa-floppy-disk"></i>
-                    <span>{{'Save'|translate}}</span>
-                  </button>
-                  @if (preferenceResolver.dataModel.encryption) {
-                    <button class="btn btn-outline-secondary" id="account_recovery_key" (click)="getEncryptionRecoveryKey($event)">{{'Account recovery key'|translate}}</button>
-                  }
-                </div>
-              }
-              @if (!appDataService.public.node.pgp) {
-                <button type="submit" class="btn btn-primary" (click)="save()" [disabled]="preferenceForm.invalid">
-                  <i class="fa-solid fa-floppy-disk"></i>
-                  <span>{{'Save'|translate}}</span>
-                </button>
-              }
-              @if (!appDataService.public.node.pgp && preferenceResolver.dataModel.encryption) {
+              <button type="submit" class="btn btn-primary" (click)="save()" [disabled]="preferenceForm.invalid">
+                <i class="fa-solid fa-floppy-disk"></i>
+                <span>{{'Save'|translate}}</span>
+              </button>
+              @if (preferenceResolver.dataModel.encryption) {
                 <button id="account_recovery_key" class="btn btn-outline-secondary" (click)="getEncryptionRecoveryKey($event)">{{'Account recovery key'|translate}}</button>
               }
             </form>
