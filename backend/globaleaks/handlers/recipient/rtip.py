@@ -530,11 +530,8 @@ def db_redact_comment(session, tid, user_id, itip_id, redaction, redaction_data,
 
     content = redact_content(db_stored_content(itip_id, comment.content, tip_prv_key), new_permanent_redaction)
 
-    # The comments of a report without a key are stored in clear
-    if itip_id.crypto_tip_pub_key:
-        content = GCE.content_encrypt_b64(itip_id.crypto_tip_pub_key, content, tip_prv_key)
-
-    comment.content = content
+    comment = session.get(models.Comment, redaction_data['reference_id'])
+    comment.content = Base64Encoder.encode(GCE.asymmetric_encrypt(itip_id.crypto_tip_pub_key, content)).decode()
 
 
 def db_redact_answers(answers, redaction, ranges=None, depth=0):
@@ -1595,7 +1592,7 @@ def _update_redaction(session, tid, user_id, redaction_id, redaction_data, tip_d
 
     user, rtip, itip = db_access_rtip(session, tid, user_id, redaction_data['internaltip_id'])
 
-    redaction = session.query(models.Redaction).get(redaction_id)
+    redaction = session.get(models.Redaction, redaction_id)
 
     operation = redaction_data['operation']
 
