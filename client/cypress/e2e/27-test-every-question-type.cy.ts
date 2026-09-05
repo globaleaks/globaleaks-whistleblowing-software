@@ -10,7 +10,7 @@ describe("every type of question is asked, answered and read", () => {
         const dataTransfer = new DataTransfer();
         dataTransfer.items.add(new File([blob], fixture));
         (input[0] as HTMLInputElement).files = dataTransfer.files;
-        input[0].dispatchEvent(new Event("change", {bubbles: true}));
+        input[0]!.dispatchEvent(new Event("change", {bubbles: true}));
       });
     });
   };
@@ -59,11 +59,14 @@ describe("every type of question is asked, answered and read", () => {
 
     cy.get("#step-0-field-2-0-input-0").type("A long answer, on several lines.");
 
-    cy.get("#step-0-field-3-0-input-0-option-0").check();
-    cy.get("#step-0-field-3-0-input-0-option-1").check();
-    cy.get("#step-0-field-4-0-input-0-option-1").check();
-    // the first entry of the list is the empty choice: the one after it is chosen
-    cy.get("#step-0-field-5-0-input-0").select(1);
+    // every question with options is a drop-down: of as many choices as wished for the
+    // checkbox, of one for the multiple choice and the selection box
+    cy.get("#step-0-field-3-0-input-0").click().within(() => {
+      cy.contains(".ng-option", "Choice A").click();
+      cy.contains(".ng-option", "Choice B").click();
+    });
+    cy.get("#step-0-field-4-0-input-0").click().contains(".ng-option", "Choice D").click();
+    cy.get("#step-0-field-5-0-input-0").click().contains(".ng-option", "Choice E").click();
 
     pickADay(cy.get("#step-0-field-6-0-input-0").siblings("span"), "first");
     cy.get("#step-0-field-6-0-input-0").should("not.have.value", "");

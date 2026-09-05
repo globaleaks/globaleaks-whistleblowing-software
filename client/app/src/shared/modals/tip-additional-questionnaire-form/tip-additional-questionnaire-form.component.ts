@@ -23,6 +23,7 @@ import {OrderByPipe} from "@app/shared/pipes/order-by.pipe";
 })
 export class TipAdditionalQuestionnaireFormComponent implements OnInit {
   private readonly renderScheduler = inject(RenderSchedulerService);
+  private readonly cdr = inject(ChangeDetectorRef);
   protected whistleblowerSubmissionService = inject(WhistleblowerSubmissionService);
   private readonly wbTipResolver = inject(WbTipResolver);
   private readonly httpService = inject(HttpService);
@@ -81,11 +82,14 @@ export class TipAdditionalQuestionnaireFormComponent implements OnInit {
   lastStepIndex() {
     let last_enabled = 0;
 
-    for (let i = 0; i < this.questionnaire.steps.length; i++) {
-      if (this.questionnaire.steps[i].enabled) {
+    this.questionnaire.steps.forEach((step, i) => {
+
+      if (step.enabled) {
         last_enabled = i;
+
       }
-    }
+
+    });
 
     return last_enabled;
   };
