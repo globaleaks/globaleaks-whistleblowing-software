@@ -660,9 +660,6 @@ class TestPeriodicExpirationReminders(helpers.TestGLWithPopulatedDB):
     ):
         """
         Simulate notifications with optional periodic daily downtime period.
-        - downtime_hours: number of hours per downtime (default 3)
-        - downtime_start_hour: starting hour of downtime (default 0)
-        - downtime_every_x_days: frequency (e.g., 1 = every day, 3 = every 3rd day)
         """
         notif = Notification()
         notif.skip_sleep = True
@@ -681,7 +678,7 @@ class TestPeriodicExpirationReminders(helpers.TestGLWithPopulatedDB):
 
             if is_downtime_day and downtime_hours < 24:
                 current_time = baseline + timedelta(days=day)
-                notif_mod.datetime_now = lambda: current_time
+                notif_mod.datetime_now = lambda now=current_time: now
                 yield notif.generate_emails()
 
         notif_mod.datetime_now = orig_datetime_now
@@ -717,7 +714,7 @@ class TestPeriodicExpirationReminders(helpers.TestGLWithPopulatedDB):
         for uid in user_ids:
             user_data = simulation_stats['users'].get(str(uid), {})
             reminders_per_report = user_data.get('reminders_per_report', {})
-            for report_id, reminders in reminders_per_report.items():
+            for reminders in reminders_per_report.values():
                 self.assertGreaterEqual(
                     len(reminders), expected_count,
                     f"Each report should have at least {expected_count} reminders"
