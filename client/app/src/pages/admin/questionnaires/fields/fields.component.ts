@@ -10,7 +10,6 @@ import {SearchInputComponent} from "@app/shared/components/search/search.compone
 import {PaginationComponent} from "@app/shared/components/pagination/pagination.component";
 import {FieldTemplatesResolver} from "@app/shared/resolvers/field-templates-resolver.service";
 import {NodeResolver} from "@app/shared/resolvers/node.resolver";
-import {FieldUtilitiesService} from "@app/shared/services/field-utilities.service";
 import {HttpService} from "@app/shared/services/http.service";
 import {UtilsService} from "@app/shared/services/utils.service";
 import {Observable} from "rxjs";
@@ -39,7 +38,6 @@ export class FieldsComponent implements OnInit {
   private readonly utilsService = inject(UtilsService);
   private readonly cdr = inject(ChangeDetectorRef);
   private readonly fieldTemplates = inject(FieldTemplatesResolver);
-  private readonly fieldUtilities = inject(FieldUtilitiesService);
 
   readonly editField = input.required<NgForm>();
   readonly field = input.required<Children | Step | Field>();
