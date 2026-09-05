@@ -233,7 +233,7 @@ def _stream_trailer(fd: Any, size: int) -> Optional[bytes]:
     return trailer[:-len(STREAM_TRAILER_MAGIC)]
 
 
-def _convert_to_bytes(arg: Union[bytes, str]) -> bytes:
+def _convert_to_bytes(arg: bytes | str) -> bytes:
     """
     Convert the argument to bytes if of string type
     :param arg: a string or a byte object
@@ -245,7 +245,7 @@ def _convert_to_bytes(arg: Union[bytes, str]) -> bytes:
     return arg
 
 
-def sha256(data: Union[bytes, str]) -> bytes:
+def sha256(data: bytes | str) -> bytes:
     """
     Perform the sha256 of the passed data
     :param data: A data to be hashed
@@ -588,19 +588,17 @@ class _StreamingEncryptionObject:
     PADDING_MIN = 8
     PADDING_MAX = 65535
 
-    def __init__(self, mode: str, user_key: Union[bytes, str], filepath: str) -> None:
+    def __init__(self, mode: str, user_key: bytes | str, filepath: str) -> None:
         self.mode = mode
         self.user_key = user_key
         self.filepath = filepath
 
-        self.key: Optional[bytes] = None
-        self.partial_nonce: Optional[bytes] = None
+        self.key: bytes | None = None
+        self.partial_nonce: bytes | None = None
         self.EOF = False
         self.index = 0
         self.use_secretstream = False
-        self.version: Optional[int] = None
-        self.data_end = 0
-        self.trailer: Optional[bytes] = None
+        self.version: int | None = None
 
         self.fd = open(filepath, 'wb' if mode == 'ENCRYPT' else 'rb')  # noqa: SIM115 - long-lived handle for streaming (de)cryption, closed explicitly
         try:
@@ -862,7 +860,7 @@ class _StreamingEncryptionObject:
     def __enter__(self) -> '_StreamingEncryptionObject':
         return self
 
-    def __exit__(self, exc_type: Optional[Any], exc_val: Optional[Any], exc_tb: Optional[Any]) -> None:
+    def __exit__(self, exc_type: Any | None, exc_val: Any | None, exc_tb: Any | None) -> None:
         self.close()
 
 
@@ -943,7 +941,7 @@ class _GCE:
         return Base64Encoder.encode(hashv).decode()
 
     @staticmethod
-    def derive_key(password: Union[bytes, str], salt: str) -> bytes:
+    def derive_key(password: bytes | str, salt: str) -> bytes:
         """
         Perform key derivation from a user password.
         """
@@ -1299,118 +1297,7 @@ class _GCE:
         return _GCE._strip_message_padding(plaintext)
 
     @staticmethod
-    def symmetric_decrypt_b64(key: Union[bytes, str], data: Union[bytes, str]) -> bytes:
-        """
-        Perform symmetric decryption of a base64 encoded ciphertext, as stored in the database.
-        """
-        return _GCE.symmetric_decrypt(key, Base64Encoder.decode(_convert_to_bytes(data)))
-
-    @staticmethod
-    def content_encrypt(pub_key: Union[bytes, str], data: Union[bytes, str], prv_key: Optional[Union[bytes, str]] = None) -> bytes:
-        """
-        Encrypt data for a key, typically the content of a report for the key of the report.
-
-        When the private key is provided it must match the public key: a
-        public key replaced (e.g. with the legacy key it upgraded, or with
-        the key of another party) is rejected. With a hybrid private key the
-        data is encrypted with AES-256-GCM with the content key carried by
-        the key, avoiding the size and the cost of a key encapsulation per
-        message; otherwise it is encrypted with GCE.asymmetric_encrypt.
-
-        A hybrid key requires the private key: the content of a report
-        having a hybrid key is accepted only in this format (see
-        GCE.content_decrypt).
-        """
-        data = _convert_to_bytes(data)
-
-        if prv_key is None:
-            if _GCE.is_pq_key(pub_key):
-                raise ValueError("The private key is required")
-
-            return _GCE.asymmetric_encrypt(pub_key, data)
-
-        # The whole key is verified, ML-KEM component included: content
-        # encrypted with a key not matching the public key would not be
-        # decryptable by the other holders of the key
-        if not pub_key or not _GCE.check_public_key(prv_key, pub_key):
-            raise ValueError("The private key does not match the public key")
-
-        if not _GCE.is_pq_key(prv_key):
-            return _GCE.asymmetric_encrypt(pub_key, data)
-
-        key = _GCE._content_key(prv_key)
-        if key is None:
-            raise ValueError("The key has no content key")
-
-        return _GCE._content_encrypt(key, data)
-
-    @staticmethod
-    def _content_encrypt(key: bytes, data: bytes) -> bytes:
-        nonce = nacl_random(AESGCM_NONCE_SIZE)
-        return CONTENT_HEADER + nonce + AESGCM(key).encrypt(nonce, data, CONTENT_HEADER)
-
-    @staticmethod
-    def content_encryptor_b64(pub_key: Union[bytes, str], prv_key: Union[bytes, str]) -> Any:
-        """
-        Return a function performing GCE.content_encrypt_b64 for a hybrid
-        key of a report, verifying the keypair once (e.g. to encrypt all the
-        content of a report)
-        """
-        if not _GCE.is_pq_key(prv_key) or not pub_key or not _GCE.check_public_key(prv_key, pub_key):
-            raise ValueError("The private key does not match the public key")
-
-        key = _GCE._content_key(prv_key)
-        if key is None:
-            raise ValueError("The key has no content key")
-
-        return lambda data: Base64Encoder.encode(_GCE._content_encrypt(key, _convert_to_bytes(data))).decode()
-
-    @staticmethod
-    def content_encrypt_b64(pub_key: Union[bytes, str], data: Union[bytes, str], prv_key: Optional[Union[bytes, str]] = None) -> str:
-        """
-        Perform GCE.content_encrypt returning the ciphertext base64 encoded, as stored in the database.
-        """
-        return Base64Encoder.encode(_GCE.content_encrypt(pub_key, data, prv_key)).decode()
-
-    @staticmethod
-    def _content_decrypt(key: bytes, data: bytes) -> bytes:
-        offset = len(CONTENT_HEADER) + AESGCM_NONCE_SIZE
-        return AESGCM(key).decrypt(data[len(CONTENT_HEADER):offset], data[offset:], CONTENT_HEADER)
-
-    @staticmethod
-    def content_decrypt(prv_key: Union[bytes, str], data: Union[bytes, str]) -> bytes:
-        """
-        Decrypt the content of a report encrypted with GCE.content_encrypt.
-
-        With a hybrid key only the content format is accepted: the other
-        formats can be produced by anyone knowing the public key, whereas
-        the content format requires the content key. With a legacy key the
-        content is a legacy ciphertext for the public key.
-        """
-        data = _convert_to_bytes(data)
-
-        # The content key is authenticated by the decryption itself
-        sk, x25519_sk, key = _GCE._parse_prv_key(prv_key, check=False)
-        if sk is None:
-            return SealedBox(PrivateKey(x25519_sk)).decrypt(data)
-
-        if key is None or not _GCE.is_content_ciphertext(data):
-            raise CryptoError("Content not encrypted with the key of the report")
-
-        try:
-            return _GCE._content_decrypt(key, data)
-        except InvalidTag:
-            raise CryptoError("Decryption failed") from None
-
-    @staticmethod
-    def content_decrypt_b64(prv_key: Union[bytes, str], data: Union[bytes, str]) -> bytes:
-        """
-        Perform GCE.content_decrypt of a base64 encoded ciphertext, as stored in the database.
-        """
-        return _GCE.content_decrypt(prv_key, Base64Encoder.decode(_convert_to_bytes(data)))
-
-    @staticmethod
-    def asymmetric_encrypt(pub_key: Union[bytes, str], data: Union[bytes, str]) -> bytes:
+    def asymmetric_encrypt(pub_key: bytes | str, data: bytes | str) -> bytes:
         """
         Perform asymmetric encryption.
 
@@ -1643,7 +1530,7 @@ class _GCE:
         return True
 
     @staticmethod
-    def streaming_encryption_open(mode: str, user_key: Union[bytes, str], filepath: str) -> _StreamingEncryptionObject:
+    def streaming_encryption_open(mode: str, user_key: bytes | str, filepath: str) -> _StreamingEncryptionObject:
         return _StreamingEncryptionObject(mode, user_key, filepath)
 
 
