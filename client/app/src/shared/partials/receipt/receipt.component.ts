@@ -21,7 +21,7 @@ export class ReceiptComponent{
   formattedReceipt = "";
 
   viewReport() {
-    this.authenticationService.login('whistleblower', this.formattedReceipt);
+    void this.authenticationService.login('whistleblower', this.formattedReceipt);
     this.formattedReceipt = ""
   }
 }

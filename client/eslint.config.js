@@ -44,6 +44,19 @@ module.exports = tseslint.config(
       "@typescript-eslint/prefer-readonly": "error",
       // Deprecated APIs break at the next major: fix them as they appear.
       "@typescript-eslint/no-deprecated": "error",
+      // A promise nobody awaits or catches fails in silence: mark the
+      // fire-and-forget ones with `void`, handle the others.
+      "@typescript-eslint/no-floating-promises": "error",
+      "@typescript-eslint/no-misused-promises": "error",
+    },
+  },
+  {
+    files: ["cypress/**/*.ts"],
+    rules: {
+      // A Cypress chain is a thenable, not a promise: it is enqueued, never
+      // awaited, and the promise rules would flag every command.
+      "@typescript-eslint/no-floating-promises": "off",
+      "@typescript-eslint/no-misused-promises": "off",
     },
   },
   {
