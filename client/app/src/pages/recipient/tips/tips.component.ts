@@ -33,18 +33,17 @@ import {InsertReportComponent} from "@app/shared/modals/insert-report/insert-rep
 export class TipsComponent implements OnInit {
   protected authenticationService = inject(AuthenticationService);
   protected httpService = inject(HttpService);
-  private appConfigServices = inject(AppConfigService);
-  private router = inject(Router);
+  private readonly appConfigServices = inject(AppConfigService);
+  private readonly router = inject(Router);
   protected RTips = inject(RTipsResolver);
   protected preferencesService = inject(PreferenceResolver);
-  private modalService = inject(NgbModal);
+  private readonly modalService = inject(NgbModal);
   protected utils = inject(UtilsService);
   protected appDataService = inject(AppDataService);
-  private translateService = inject(TranslateService);
-  private tokenResourceService = inject(TokenResource);
-  private httpService = inject(HttpService);
-  private renderScheduler = inject(RenderSchedulerService);
-  private destroyRef = inject(DestroyRef);
+  private readonly translateService = inject(TranslateService);
+  private readonly tokenResourceService = inject(TokenResource);
+  private readonly renderScheduler = inject(RenderSchedulerService);
+  private readonly destroyRef = inject(DestroyRef);
 
   // The reports whose contents, searched by the server, contain the search
   // text; the search on the contents failing, the list is searched on the
@@ -52,7 +51,7 @@ export class TipsComponent implements OnInit {
   searchMatches: ReadonlySet<string> | null = null;
   searchMatchesTerm = "";
   searchFailed = false;
-  private searchText = new Subject<string>();
+  private readonly searchText = new Subject<string>();
 
   selectedTips: string[] = [];
   index: number;

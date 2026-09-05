@@ -8,7 +8,7 @@ import {Step} from "@app/models/whistleblower/wb-tip-data";
 import {Field} from "@app/models/resolvers/field-template-model";
 import {NgbTooltipModule} from "@ng-bootstrap/ng-bootstrap";
 import {WhistleblowerIdentityFieldComponent} from "../fields/whistleblower-identity-field/whistleblower-identity-field.component";
-import {NgSelectComponent, NgOptionTemplateDirective} from "@ng-select/ng-select";
+import {NgSelectComponent, NgLabelTemplateDirective, NgOptionTemplateDirective} from "@ng-select/ng-select";
 import {NgTemplateOutlet} from "@angular/common";
 import {MarkdownComponent} from "ngx-markdown";
 import {VoiceRecorderComponent} from "@app/shared/partials/voice-recorder/voice-recorder.component";
@@ -24,10 +24,10 @@ import {AutoExpandDirective} from "@app/shared/directive/auto-expand.directive";
     templateUrl: "./form-field-input.component.html",
     viewProviders: [{ provide: ControlContainer, useExisting: NgForm }],
     standalone: true,
-    imports: [AutoExpandDirective, FormsModule, forwardRef(() => WhistleblowerIdentityFieldComponent), NgbTooltipModule, NgSelectComponent, NgOptionTemplateDirective, NgTemplateOutlet, NgbInputDatepicker, MarkdownComponent, VoiceRecorderComponent, RFileUploadButtonComponent, forwardRef(() => FormComponent), TranslatePipe, StripHtmlPipe, OrderByPipe]
+    imports: [AutoExpandDirective, FormsModule, forwardRef(() => WhistleblowerIdentityFieldComponent), NgbTooltipModule, NgSelectComponent, NgLabelTemplateDirective, NgOptionTemplateDirective, NgTemplateOutlet, NgbInputDatepicker, MarkdownComponent, VoiceRecorderComponent, RFileUploadButtonComponent, forwardRef(() => FormComponent), TranslatePipe, StripHtmlPipe, OrderByPipe]
 })
 export class FormFieldInputComponent implements OnInit {
-  private fieldUtilitiesService = inject(FieldUtilitiesService);
+  private readonly fieldUtilitiesService = inject(FieldUtilitiesService);
 
 
   readonly field = input<any>();

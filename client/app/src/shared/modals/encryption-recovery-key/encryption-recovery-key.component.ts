@@ -13,10 +13,10 @@ import {TranslatePipe} from "@ngx-translate/core";
     imports: [NgbTooltipModule, TranslatePipe]
 })
 export class EncryptionRecoveryKeyComponent {
-  private activeModal = inject(NgbActiveModal);
-  private modalService = inject(NgbModal);
-  private httpService = inject(HttpService);
-  private cdr = inject(ChangeDetectorRef);
+  private readonly activeModal = inject(NgbActiveModal);
+  private readonly modalService = inject(NgbModal);
+  private readonly httpService = inject(HttpService);
+  private readonly cdr = inject(ChangeDetectorRef);
   protected utilsService = inject(UtilsService);
 
   erk: string;
