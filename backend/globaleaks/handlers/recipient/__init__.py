@@ -3,9 +3,10 @@ import json
 
 from datetime import datetime
 
-from nacl.encoding import Base64Encoder
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.expression import and_, or_
+from twisted.internet.defer import DeferredLock, inlineCallbacks, succeed
+from twisted.internet.threads import deferToThread
 
 import globaleaks.handlers.recipient.export
 import globaleaks.handlers.exchange
@@ -14,17 +15,200 @@ import globaleaks.handlers.recipient.insertion
 from globaleaks import models
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.recipient.rtip import db_grant_tip_access, db_revoke_tip_access, db_notify_grant_access, db_user_can_bypass_masking, redact_answers
-from globaleaks.handlers.whistleblower.submission import index_answers
+from globaleaks.handlers.whistleblower.submission import index_answers, MAX_ANSWERS_DEPTH
 from globaleaks.models import get_localized_values
 from globaleaks.orm import db_log, transact
 from globaleaks.rest import requests, errors
+from globaleaks.sessions import Sessions, tip_key_copy_hash
 from globaleaks.utils.crypto import GCE
-from globaleaks.utils.utility import datetime_never
+from globaleaks.utils.log import log
+from globaleaks.utils.utility import datetime_never, shield
 from globaleaks.handlers.exchange import db_get_presented_context_id
 
 
+def _db_context_info(session, context_id, language, context_cache):
+    """
+    Describe a channel as the list of the reports names it, once per channel
+    """
+    if context_id in context_cache:
+        return context_cache[context_id]
+
+    context = session.query(models.Context).filter(models.Context.id == context_id).one_or_none()
+    if context is None:
+        context_cache[context_id] = {
+            'name': '',
+            'order': 0,
+            'slug': ''
+        }
+        return context_cache[context_id]
+
+    name = get_localized_values({}, context, ['name'], language)['name']
+    context_cache[context_id] = {
+        'name': name,
+        'order': context.order or 0,
+        'slug': context.slug
+    }
+    return context_cache[context_id]
+
+
+def _db_receiver_ids_by_itip(session):
+    """
+    Return the recipients that have access to each report
+    """
+    receiver_ids_by_itip = {}
+
+    for itip_id, receiver_id in session.query(models.ReceiverTip.internaltip_id,
+                                              models.ReceiverTip.receiver_id) \
+                                       .filter(models.User.id == models.ReceiverTip.receiver_id,
+                                               models.User.tid == models.InternalTip.tid,
+                                               models.InternalTip.id == models.ReceiverTip.internaltip_id):
+        receiver_ids_by_itip.setdefault(itip_id, []).append(receiver_id)
+
+    return receiver_ids_by_itip
+
+
+def _db_exchange_listed(session, tid, user_id):
+    """
+    The report of an exchange is listed to the owning site, and to the other side only where it
+    cannot reach it through the origin
+    """
+    # Reached from its origin by whoever holds it: the report it was filed from, or the request
+    origin_rtip = aliased(models.ReceiverTip)
+    origin_held = session.query(models.InternalTipTransmission) \
+                         .filter(models.InternalTipTransmission.transmitting_internaltip_id == models.InternalTip.id,
+                                 origin_rtip.internaltip_id == models.InternalTipTransmission.internaltip_id,
+                                 origin_rtip.receiver_id == user_id) \
+                         .exists()
+
+    return or_(models.InternalTip.type != 'exchange',
+               models.InternalTip.tid == tid,
+               ~origin_held)
+
+
+def _db_listed_reports(session, tid, user_id, updated_after, updated_before):
+    """
+    Return the reports a recipient is shown: the ones it received and the ones of the channels it
+    is on whose recipients are not selectable, paired with the identity of the whistleblower and
+    never with their answers (see search_receivertips)
+    """
+    receiver_contexts = [
+        context_id[0] for context_id in session.query(models.Context.id)
+                                               .join(models.ReceiverContext,
+                                                     models.Context.id == models.ReceiverContext.context_id)
+                                               .filter(models.Context.allow_recipients_selection == False,
+                                                       models.ReceiverContext.receiver_id == user_id
+                                                      ).all()
+    ]
+
+    return session.query(models.ReceiverTip,
+                         models.InternalTip,
+                         models.InternalTipData) \
+                  .join(models.InternalTipData,
+                        and_(models.InternalTipData.internaltip_id == models.InternalTip.id,
+                             models.InternalTipData.key == 'whistleblower_identity'),
+                        isouter=True) \
+                  .filter(or_(models.InternalTip.context_id.in_(receiver_contexts),
+                              models.ReceiverTip.receiver_id == user_id),
+                          _db_exchange_listed(session, tid, user_id),
+                          models.InternalTip.update_date >= updated_after,
+                          models.InternalTip.update_date <= updated_before,
+                          models.InternalTip.id == models.ReceiverTip.internaltip_id) \
+                  .group_by(models.ReceiverTip.id)
+
+
+def _subscription_level(data, itip):
+    """
+    Return how the whistleblower is identified: not at all, from the filing, or later on
+    """
+    if data is None:
+        return 0
+
+    if data.creation_date == itip.creation_date:
+        return 1
+
+    return 2
+
+
+def _number_reports_by_channel(session, ret, language, context_cache):
+    """
+    Number the reports of each channel in the order they were filed
+    """
+    reports_by_context = {}
+    for report in ret:
+        reports_by_context.setdefault(report['context_id'], []).append(report)
+
+    for reports in reports_by_context.values():
+        reports.sort(key=lambda r: (r['creation_date'], r['progressive']))
+        for index, report in enumerate(reports, start=1):
+            context_order = _db_context_info(session, report['context_id'], language, context_cache)['order']
+            report['channel_progressive'] = index
+            report['context_count'] = index
+            report['channel_progressive_sort_key'] = f'{context_order:08d}-{index:08d}'
+
+
+def get_timestamp_arg(args, name, default):
+    """
+    Return the date of a timestamp in seconds passed as argument of a request
+
+    :param args: The arguments of the request
+    :param name: The name of the argument
+    :param default: The value used when the argument is missing
+    :return: A datetime
+    """
+    try:
+        return datetime.fromtimestamp(int(args.get(name, [default])[0]))
+    except (ValueError, OverflowError, OSError):
+        # What is not a number or is not a date is an error of who sends it
+        raise errors.InputValidationError
+
+
+# The search term: longer terms are refused
+MAX_SEARCH_TERM_LENGTH = 256
+
+# The searches of a user waiting for the one in progress: the following ones are refused
+MAX_WAITING_SEARCHES = 2
+
+
+def open_tip_keys(user_key, cache, rows, complete):
+    """
+    Open the keys of the reports of a user
+
+    :param cache: The keys kept for the session (see SessionsFactory.load_tip_keys), None if it keeps none
+    :param rows: tuples (report id, copy of the key)
+    :param complete: True if the rows are all the reports of the user: the
+                     keys kept of the others are not kept anymore
+    :return: a dictionary of the keys by report id, and the keys to be
+             kept for the session, None if unchanged
+    """
+    decrypt = None
+    keys = {}
+    entries = {} if complete or cache is None else dict(cache)
+    changed = False
+
+    for itip_id, copy in rows:
+        h = tip_key_copy_hash(copy)
+
+        cached = cache.get(itip_id) if cache else None
+        if cached is not None and cached[0] == h:
+            tip_key = cached[1]
+        else:
+            if decrypt is None:
+                decrypt = GCE.asymmetric_decryptor_b64(user_key)
+
+            tip_key = decrypt(copy)
+            changed = True
+
+        keys[itip_id] = tip_key
+        entries[itip_id] = (h, tip_key)
+
+    if cache is None or not (changed or len(entries) != len(cache)):
+        return keys, None
+
+    return keys, entries
+
+
 @transact
-def get_receivertips(session, tid, user_session, language, args=None):
+def get_receivertips(session, tid, user_session, language, args=None, cache=None):
     """
     Return the list of the reports of a recipient
 
@@ -41,88 +225,31 @@ def get_receivertips(session, tid, user_session, language, args=None):
     user_id = user_session.user_id
     user_key = user_session.cc
 
-    args = args or {}
-    updated_after = datetime.fromtimestamp(int(args.get(b'updated_after', [b'0'])[0]))
-    updated_before = datetime.fromtimestamp(int(args.get(b'updated_before', [b'32503680000'])[0]))
+    if args is None:
+        args = {}
 
-    receiver_ids_by_itip = {}
+    updated_after = get_timestamp_arg(args, b'updated_after', b'0')
+    updated_before = get_timestamp_arg(args, b'updated_before', b'32503680000')
 
-    # Fetch number of receivers ids who have access to each report
-    for itip_id, receiver_id in session.query(models.ReceiverTip.internaltip_id,
-                                              models.ReceiverTip.receiver_id) \
-                                       .filter(models.User.id == models.ReceiverTip.receiver_id,
-                                               models.User.tid == models.InternalTip.tid,
-                                               models.InternalTip.id == models.ReceiverTip.internaltip_id):
-        receiver_ids_by_itip.setdefault(itip_id, []).append(receiver_id)
+    receiver_ids_by_itip = _db_receiver_ids_by_itip(session)
 
-    # Retrieve all channels that include this recipient, but only if
-    # the recipients of those channels are not selectable.
-    receiver_contexts = [
-        context_id[0] for context_id in session.query(models.Context.id)
-                                               .join(models.ReceiverContext,
-                                                     models.Context.id == models.ReceiverContext.context_id)
-                                               .filter(models.Context.allow_recipients_selection == False,
-                                                       models.ReceiverContext.receiver_id == user_id
-                                                      ).all()
-    ]
+    rows = _db_listed_reports(session, tid, user_id, updated_after, updated_before).all()
 
-    # Reached from its origin by whoever holds it: the report it was filed from, or the request
-    origin_rtip = aliased(models.ReceiverTip)
-    origin_held = session.query(models.InternalTipTransmission) \
-                         .filter(models.InternalTipTransmission.transmitting_internaltip_id == models.InternalTip.id,
-                                 origin_rtip.internaltip_id == models.InternalTipTransmission.internaltip_id,
-                                 origin_rtip.receiver_id == user_id) \
-                         .exists()
+    # The keys of all the reports are opened, also of the ones without a
+    # label: they are kept for the search
+    keys, wraps = {}, None
+    if user_key:
+        keys, wraps = open_tip_keys(user_key, cache,
+                                    [(itip.id, rtip.crypto_tip_prv_key) for rtip, itip, _ in rows
+                                     if rtip.receiver_id == user_id and itip.crypto_tip_pub_key and rtip.crypto_tip_prv_key],
+                                    b'updated_after' not in args and b'updated_before' not in args)
 
     dict_ret = dict()
     can_transmit = globaleaks.handlers.exchange.db_can_transmit(session, tid)
 
     context_cache = {}
 
-    def get_context_info(context_id):
-        if context_id in context_cache:
-            return context_cache[context_id]
-
-        context = session.query(models.Context).filter(models.Context.id == context_id).one_or_none()
-        if context is None:
-            context_cache[context_id] = {
-                'name': '',
-                'order': 0,
-                'slug': ''
-            }
-            return context_cache[context_id]
-
-        name = get_localized_values({}, context, ['name'], language)['name']
-        context_cache[context_id] = {
-            'name': name,
-            'order': context.order or 0,
-            'slug': context.slug
-        }
-        return context_cache[context_id]
-
-    # Fetch rtip, internaltip and associated questionnaire schema
-    for rtip, itip, itip_answers, data in session.query(models.ReceiverTip,
-                                                   models.InternalTip,
-                                                   models.InternalTipAnswers,
-                                                   models.InternalTipData) \
-                                            .join(models.InternalTipData,
-                                                  and_(models.InternalTipData.internaltip_id == models.InternalTip.id,
-                                                       models.InternalTipData.key == 'whistleblower_identity'),
-                                                  isouter=True) \
-                                            .filter(or_(models.InternalTip.context_id.in_(receiver_contexts),
-                                                        models.ReceiverTip.receiver_id == user_id),
-                                                    # Listed to the owning site, and to the other
-                                                    # side only where it cannot reach it through the
-                                                    # origin
-                                                    or_(models.InternalTip.type != 'exchange',
-                                                        models.InternalTip.tid == tid,
-                                                        ~origin_held),
-                                                    models.InternalTip.update_date >= updated_after,
-                                                    models.InternalTip.update_date <= updated_before,
-                                                    models.InternalTip.id == models.ReceiverTip.internaltip_id,
-                                                    models.InternalTipAnswers.internaltip_id == models.ReceiverTip.internaltip_id) \
-                                            .group_by(models.ReceiverTip.id):
-        answers = itip_answers.answers
+    for rtip, itip, data in rows:
         label = itip.label
         important = itip.important
         reminder_date = itip.reminder_date
@@ -135,41 +262,21 @@ def get_receivertips(session, tid, user_session, language, args=None):
 
         # The report of an exchange is presented to the recipients of each of
         # the two sites on the channel their own site knows it by
-
         context_id = db_get_presented_context_id(session, tid, itip)
 
         accessible = rtip.receiver_id == user_id
-        if itip.crypto_tip_pub_key and accessible and rtip.crypto_tip_prv_key:
-            tip_key = GCE.asymmetric_decrypt(user_key, Base64Encoder.decode(rtip.crypto_tip_prv_key))
 
-    # The reports of the recipient
-    own = session.query(R.id, R.access_date, R.last_access, R.crypto_tip_prv_key,
-                        I.id, I.creation_date, I.last_access, I.update_date, I.expiration_date,
-                        I.reminder_date, I.progressive, I.important, I.label, I.context_id, I.tor,
-                        I.score, I.status, I.substatus, I.crypto_tip_pub_key) \
-                 .filter(R.receiver_id == receiver_id, R.internaltip_id == I.id, *filters).all()
-
-            answers = json.loads(GCE.asymmetric_decrypt(tip_key, Base64Encoder.decode(answers.encode())).decode())
-            index_answers(answers)
-        elif itip.crypto_tip_pub_key:
-            # remove useless and unusable crypted data
-            answers = ""
-            label = ""
+        if label and itip.crypto_tip_pub_key:
+            # Unusable without the key of the report
+            label = GCE.content_decrypt_b64(keys[itip.id], label).decode() if accessible and itip.id in keys else ''
 
         can_communicate = globaleaks.handlers.exchange.db_can_communicate_report(session, tid, itip)
-
-        if data is None:
-            subscription = 0
-        elif data.creation_date == itip.creation_date:
-            subscription = 1
-        else:
-            subscription = 2
 
         receiver_count = len(receiver_ids_by_itip.get(itip.id, []))
         if itip.type == 'request' and tid != itip.tid:
             receiver_count = 1
 
-        context_info = get_context_info(context_id)
+        context_info = _db_context_info(session, context_id, language, context_cache)
         if accessible or itip.id not in dict_ret:
             dict_ret[itip.id] = {
                 'id': itip.id,
@@ -191,41 +298,20 @@ def get_receivertips(session, tid, user_session, language, args=None):
                 'can_communicate': can_communicate,
                 'can_transmit': can_transmit,
                 'tor': itip.tor,
-                'answers': answers,
                 'score': itip.score,
                 'status': itip.status,
                 'substatus': itip.substatus,
                 'receiver_count': receiver_count,
                 'receiver_ids': receiver_ids_by_itip.get(itip.id, []),
-                'subscription': subscription,
+                'subscription': _subscription_level(data, itip),
                 'accessible': accessible
             }
 
-    # The list shows the answers: the redactions apply here too
-    if dict_ret and not db_user_can_bypass_masking(session, user_id):
-        redactions_by_itip = {}
-        for redaction in session.query(models.Redaction) \
-                                .filter(models.Redaction.internaltip_id.in_(dict_ret.keys())):
-            redactions_by_itip.setdefault(redaction.internaltip_id, []).append(redaction)
-
-    def subscription(itip_id, creation_date):
-        if itip_id not in identities:
-            return 0
-
     ret = list(dict_ret.values())
-    reports_by_context = {}
-    for report in ret:
-        reports_by_context.setdefault(report['context_id'], []).append(report)
 
-    for reports in reports_by_context.values():
-        reports.sort(key=lambda r: (r['creation_date'], r['progressive']))
-        for index, report in enumerate(reports, start=1):
-            context_order = get_context_info(report['context_id'])['order']
-            report['channel_progressive'] = index
-            report['context_count'] = index
-            report['channel_progressive_sort_key'] = f'{context_order:08d}-{index:08d}'
+    _number_reports_by_channel(session, ret, language, context_cache)
 
-    return ret
+    return ret, wraps
 
 
 def db_grant_tips_access(session, tid, user_session, tips, receiver_id, log_data):
@@ -338,18 +424,19 @@ def search_receivertips(session, tid, receiver_id, user_key, term, cache=None):
     # previous one of contents already encrypted with the new one
     rows, answers = {}, {}
     for row in session.query(R.id, R.crypto_tip_prv_key,
-                             I.id, I.progressive, I.label, I.crypto_tip_pub_key, A.answers) \
+                             I.id, I.progressive, I.label, I.crypto_tip_pub_key, I.type, I.tid, A.answers) \
                       .outerjoin(A, A.internaltip_id == I.id) \
-                      .filter(R.receiver_id == receiver_id, R.internaltip_id == I.id, I.tid == tid):
-        rows.setdefault(row[2], row[:6])
-        if row[6] is not None:
-            answers.setdefault(row[2], []).append(row[6])
+                      .filter(R.receiver_id == receiver_id, R.internaltip_id == I.id,
+                              _db_exchange_listed(session, tid, receiver_id)):
+        rows.setdefault(row[2], row[:8])
+        if row[8] is not None:
+            answers.setdefault(row[2], []).append(row[8])
 
     rows = list(rows.values())
 
     keys, wraps = {}, None
     if user_key:
-        keys, wraps = open_tip_keys(user_key, cache, [(row[2], row[1]) for row in rows if row[5]], True)
+        keys, wraps = open_tip_keys(user_key, cache, [(row[2], row[1]) for row in rows if row[5] and row[1]], True)
 
     redactions = {}
     if not db_user_can_bypass_masking(session, receiver_id):
@@ -359,8 +446,16 @@ def search_receivertips(session, tid, receiver_id, user_key, term, cache=None):
             redactions.setdefault(redaction.internaltip_id, []).append(redaction)
 
     found = []
-    for _, _, itip_id, progressive, label, crypto_tip_pub_key in rows:
+    for _, _, itip_id, progressive, label, crypto_tip_pub_key, itip_type, itip_tid in rows:
         tip_key = keys.get(itip_id)
+
+        # The contents of a report are not readable without its key
+        if crypto_tip_pub_key and tip_key is None:
+            continue
+
+        # The label belongs to the owning tenant: not searched by the other side
+        if itip_type in ('request', 'exchange') and itip_tid != tid:
+            label = ''
 
         if label and crypto_tip_pub_key:
             label = GCE.content_decrypt_b64(tip_key, label).decode()
@@ -422,10 +517,17 @@ class TipsCollection(TipKeysCacheMixin, BaseHandler):
 
     @inlineCallbacks
     def get(self):
-        return get_receivertips(self.request.tid,
-                                self.session,
-                                self.request.language,
-                                self.request.args)
+        cache = yield self.load_tip_keys()
+
+        tips, entries = yield get_receivertips(self.request.tid,
+                                               self.session,
+                                               self.request.language,
+                                               self.request.args,
+                                               cache)
+
+        yield self.store_tip_keys(entries)
+
+        return tips
 
 
 class Operations(BaseHandler):
@@ -442,3 +544,61 @@ class Operations(BaseHandler):
                                       self.session.cc,
                                       request['operation'],
                                       request['args'])
+
+
+class TipsSearch(TipKeysCacheMixin, BaseHandler):
+    """
+    Handler searching the label and the answers of the reports of a recipient
+
+    A search decrypts the answers of all the reports of the user, in a thread
+    of the transactions: the searches of a user are run one at a time, the
+    following ones waiting for it, so that a user does not hold more than
+    one of those threads (see also SEARCHES_PER_MINUTE_PER_USER).
+    """
+    check_roles = {'receiver', 'transmitter'}
+
+    # {user id: the lock of its searches}
+    locks = {}
+
+    @inlineCallbacks
+    def post(self):
+        request = self.validate_request(self.request.content.read(), {'term': str})
+
+        term = request['term'].strip().lower()
+        if not term or len(term) > MAX_SEARCH_TERM_LENGTH:
+            raise errors.InputValidationError
+
+        user_id = self.session.user_id
+        lock = self.locks.setdefault(user_id, DeferredLock())
+        if len(lock.waiting) >= MAX_WAITING_SEARCHES:
+            raise errors.ForbiddenOperation
+
+        def release(result):
+            lock.release()
+            if not lock.locked and not lock.waiting:
+                self.locks.pop(user_id, None)
+
+            return result
+
+        # A client disconnecting cancels the waiting, and not the search in
+        # progress, that releases the lock once over
+        yield lock.acquire()
+
+        try:
+            cache = yield self.load_tip_keys()
+        except BaseException:
+            release(None)
+            raise
+
+        d = search_receivertips(self.request.tid,
+                                user_id,
+                                self.session.cc,
+                                term,
+                                cache)
+        d.addBoth(release)
+
+        found, entries = yield shield(d)
+
+        yield self.store_tip_keys(entries)
+
+        return found
