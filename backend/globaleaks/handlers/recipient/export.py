@@ -16,7 +16,8 @@ from globaleaks.handlers.recipient.rtip import db_update_submission_status, reda
 from globaleaks.handlers.whistleblower.submission import decrypt_tip
 from globaleaks.handlers.user import user_serialize_user
 from globaleaks.models import serializers
-from globaleaks.orm import db_get, db_log, transact
+from globaleaks.orm import db_get, db_log, db_write_lock, transact
+from globaleaks.rekeying import release_tip_files, use_tip_files
 from globaleaks.rest import errors
 from globaleaks.settings import Settings
 from globaleaks.utils.antivirus import get_av_result, serialize_files_metadata_csv
@@ -212,6 +213,43 @@ def archive_name(names, directory, name):
     return unique_name(names, name)
 
 
+def _attach_file_keys(user_session, tip_export, tip_prv_key):
+    """
+    Attach to every file of the report the keys and the path it is exported from
+
+    :param user_session: The session of the recipient performing the export
+    :param tip_export: The report being exported
+    :param tip_prv_key: The key of the report, decrypted once for all the files (a hybrid
+                        decapsulation), None for a report without a key
+    """
+    # The files of the reports of the previous encryption models are
+    # encrypted for the key of their files, the ones delivered afterwards
+    # for the key of the report: both are tried, as at their download
+    fallback_keys = []
+    if tip_prv_key and tip_export['deprecated_crypto_files_prv_key'] and tip_export['tip']['wbfiles']:
+        fallback_keys.append(GCE.asymmetric_decrypt(user_session.cc, tip_export['deprecated_crypto_files_prv_key']))
+
+    # The files of a report without a key are stored in clear and read
+    # without one, that would otherwise be left out of the archive
+    for file_dict in tip_export['tip']['wbfiles']:
+        filelocation = os.path.join(Settings.attachments_path, file_dict['id'])
+        if not os.path.exists(filelocation):
+            filelocation = os.path.join(Settings.attachments_path, file_dict['ifile_id'])
+
+        directory_traversal_check(Settings.attachments_path, filelocation)
+        if tip_prv_key:
+            file_dict['key'] = tip_prv_key
+            file_dict['fallback_keys'] = fallback_keys
+        file_dict['path'] = filelocation
+
+    for file_dict in tip_export['tip']['rfiles']:
+        filelocation = os.path.join(Settings.attachments_path, file_dict['id'])
+        directory_traversal_check(Settings.attachments_path, filelocation)
+        if tip_prv_key:
+            file_dict['key'] = tip_prv_key
+        file_dict['path'] = filelocation
+
+
 @inlineCallbacks
 def prepare_tip_export(user_session, tip_export):
     tip_export['tip']['rfiles'] = list(filter(lambda x: x['visibility'] != 'personal', tip_export['tip']['rfiles']))
@@ -227,34 +265,7 @@ def prepare_tip_export(user_session, tip_export):
     # encryption and of the permission to mask of who exports.
     tip_export['tip'] = yield redact_report(user_session, tip_export['tip'], enforce=True)
 
-    # The files of the reports of the previous encryption models are
-    # encrypted for the key of their files, the ones delivered afterwards
-    # for the key of the report: both are tried, as at their download
-    fallback_keys = []
-    if tip_export['crypto_tip_prv_key'] and tip_export['deprecated_crypto_files_prv_key'] and tip_export['tip']['wbfiles']:
-        fallback_keys.append(GCE.asymmetric_decrypt(user_session.cc, tip_export['deprecated_crypto_files_prv_key']))
-
-    # The files of a report without a key are stored in clear and read
-    # without one, that would otherwise be left out of the archive
-    for file_dict in tip_export['tip']['wbfiles']:
-        filelocation = os.path.join(Settings.attachments_path, file_dict['id'])
-        if not os.path.exists(filelocation):
-            filelocation = os.path.join(Settings.attachments_path, file_dict['ifile_id'])
-
-        directory_traversal_check(Settings.attachments_path, filelocation)
-        if tip_prv_key:
-            file_dict['key'] = tip_prv_key
-            file_dict['fallback_keys'] = fallback_keys
-        file_dict['path'] = filelocation
-        del filelocation
-
-    for file_dict in tip_export['tip']['rfiles']:
-        filelocation = os.path.join(Settings.attachments_path, file_dict['id'])
-        directory_traversal_check(Settings.attachments_path, filelocation)
-        if tip_prv_key:
-            file_dict['key'] = tip_prv_key
-        file_dict['path'] = filelocation
-        del filelocation
+    _attach_file_keys(user_session, tip_export, tip_prv_key)
 
     # Masked files are listed in the report but their content is never exported.
     files = [f for f in tip_export['tip']['wbfiles'] + tip_export['tip']['rfiles']
@@ -277,7 +288,7 @@ def prepare_tip_export(user_session, tip_export):
                       'size': f.get('size', ''),
                       'av_result': get_av_result((f.get('status') or '').lower())}
                      for f in files]
-    files.append({'fo': BytesIO(serialize_files_metadata_csv(metadata_rows)), 'name': 'metadata.csv'})
+    files.append({'fo': BytesIO(serialize_files_metadata_csv(metadata_rows)), 'name': unique_name(names, 'metadata.csv')})
 
     tip_export['comments'] = tip_export['tip']['comments']
 
