@@ -28,17 +28,17 @@ class TestUserInstance(helpers.TestHandlerWithPopulatedDB):
 
     @inlineCallbacks
     def test_get(self):
-        handler = self.request(user_id=self.dummyReceiver_1['id'], role='receiver')
+        handler = self.request(user_id=self.dummy_receiver_1['id'], role='receiver')
 
         yield handler.get()
 
     @inlineCallbacks
     def test_change_name(self):
-        handler = self.request(user_id=self.dummyReceiver_1['id'], role='receiver')
+        handler = self.request(user_id=self.dummy_receiver_1['id'], role='receiver')
 
         response = yield handler.get()
         response['name'] = "Test Name"
-        handler = self.request(response, user_id=self.dummyReceiver_1['id'], role='receiver',
+        handler = self.request(response, user_id=self.dummy_receiver_1['id'], role='receiver',
                                permissions={'can_manage_settings': True})
 
         response = yield handler.put()
@@ -46,25 +46,25 @@ class TestUserInstance(helpers.TestHandlerWithPopulatedDB):
 
     @inlineCallbacks
     def test_change_name_without_permission(self):
-        handler = self.request(user_id=self.dummyReceiver_1['id'], role='receiver')
+        handler = self.request(user_id=self.dummy_receiver_1['id'], role='receiver')
 
         response = yield handler.get()
         name = response['name']
         response['name'] = "Test Name"
-        handler = self.request(response, user_id=self.dummyReceiver_1['id'], role='receiver')
+        handler = self.request(response, user_id=self.dummy_receiver_1['id'], role='receiver')
 
         response = yield handler.put()
         self.assertEqual(response['name'], name)
 
     @inlineCallbacks
     def test_start_email_change_process(self):
-        handler = self.request(user_id=self.dummyReceiver_1['id'], role='receiver')
+        handler = self.request(user_id=self.dummy_receiver_1['id'], role='receiver')
 
         response = yield handler.get()
 
         email = "change1@test.com"
         response['mail_address'] = email
-        handler = self.request(response, user_id=self.dummyReceiver_1['id'], role='receiver')
+        handler = self.request(response, user_id=self.dummy_receiver_1['id'], role='receiver')
         response = yield handler.put()
 
         self.assertNotEqual(response['mail_address'], email)
@@ -72,7 +72,7 @@ class TestUserInstance(helpers.TestHandlerWithPopulatedDB):
 
         email = "change2@test.com"
         response['mail_address'] = email
-        handler = self.request(response, user_id=self.dummyReceiver_1['id'], role='receiver')
+        handler = self.request(response, user_id=self.dummy_receiver_1['id'], role='receiver')
         response = yield handler.put()
 
         self.assertEqual(response['change_email_address'], email)
@@ -384,7 +384,7 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
     def test_user_change_recovery_key(self):
         # The new recovery key restores the key of the user, the previous one not anymore
         def recovery_key(session):
-            u = session.query(models.User).filter(models.User.id == self.dummyReceiver_1['id']).one()
+            u = session.query(models.User).filter(models.User.id == self.dummy_receiver_1['id']).one()
             return u.crypto_bkp_key, u.crypto_rec_key, u.clicked_recovery_key
 
         def decode(key):
@@ -414,7 +414,7 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
         totp_secret = 'B6IZ6BEH6BMWDBZ2ND7PGAQN2GIBVOVX'
 
         def enable_2fa(session):
-            session.query(models.User).filter(models.User.id == self.dummyReceiver_1['id']).update(
+            session.query(models.User).filter(models.User.id == self.dummy_receiver_1['id']).update(
                 {'two_factor_secret': totp_secret}, synchronize_session=False)
 
         yield tw(enable_2fa)
@@ -486,7 +486,7 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
         self.assertIsNone((yield handler.put()))
 
         # The password change itself remains available
-        self.write_reset_token(reset_token, self.dummyReceiver_1['id'])
+        self.write_reset_token(reset_token, self.dummy_receiver_1['id'])
 
         new_key = GCE.derive_key(generateRandomPassword(20), helpers.VALID_SALT)
         handler = self.request({'operation': 'change_password', 'args': {'new_password': new_key}},

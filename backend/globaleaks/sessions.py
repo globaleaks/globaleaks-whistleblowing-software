@@ -55,7 +55,7 @@ def _remove_tip_keys(pattern):
 
 
 class Session(dict):
-    def __init__(self, tid, user_id, user_tid, user_username, user_role, cc='', ek='', roles=None,
+    def __init__(self, tid, user_id, user_tid, user_username, user_role, cc='', ek=False, roles=None,
                  permissions=None, sk=''):
         if isinstance(sk, bytes):
             sk = sk.decode()
@@ -114,17 +114,15 @@ class Session(dict):
         key = bytes.fromhex(self.id)
         session.id = sha256(self.id)
         session.cc = GCE.symmetric_encrypt(key, self.cc)
-        session.ek = GCE.symmetric_encrypt(key, self.ek)
         session.sk = GCE.symmetric_encrypt(key, self.sk)
         return session
 
     def decrypt(self, key):
         key = bytes.fromhex(key)
         self.cc = GCE.symmetric_decrypt(key, self.cc)
-        self.ek = GCE.symmetric_decrypt(key, self.ek)
         self.sk = GCE.symmetric_decrypt(key, self.sk).decode()
 
-    def getTime(self):
+    def get_time(self):
         return self.expireCall.getTime() if self.expireCall else 0
 
     def has_permission(self, permission):
@@ -141,7 +139,7 @@ class Session(dict):
             'user_id': self.user_id,
             'username': self.username,
             'role': self.role,
-            'session_expiration': self.getTime(),
+            'session_expiration': self.get_time(),
             'properties': self.properties,
             'permissions': self.permissions,
             'token': self.token.serialize()
@@ -241,8 +239,11 @@ class SessionsFactory(TempDict):
             if v.user_tid == user_tid and v.user_id == user_id:
                 del self[k]
 
-    def new(self, tid, user_id, user_tid, user_username, user_role, cc='', ek='', roles=None,
-            permissions=None, sk='', dpop_jkt=''):
+    def new(self, tid, user_id, user_tid, user_username, user_role, cc='', ek=False, roles=None,
+            permissions=None, sk='', dpop_jkt='', parent=None):
+        """
+        :param parent: The (hashed) id of the session from which the session is opened
+        """
         self.revoke(tid, user_id)
         session = Session(tid, user_id, user_tid, user_username, user_role,
                           cc, ek, roles, permissions, sk)
@@ -395,6 +396,11 @@ class SessionsFactory(TempDict):
 Sessions = SessionsFactory(timeout=Settings.authentication_lifetime)
 
 
-def initialize_submission_session(tid, dpop_jkt=''):
-    prv_key, pub_key = GCE.generate_keypair()
+def initialize_submission_session(tid, dpop_jkt='', prv_key=None):
+    """
+    :param prv_key: The private key of the whistleblower, generated if not provided
+    """
+    if prv_key is None:
+        prv_key, _ = GCE.generate_keypair()
+
     return Sessions.new(tid, uuid4(), tid, 'whistleblower', 'whistleblower', prv_key, dpop_jkt=dpop_jkt)

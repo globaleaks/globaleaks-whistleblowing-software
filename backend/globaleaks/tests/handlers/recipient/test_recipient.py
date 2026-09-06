@@ -1,12 +1,27 @@
 import os
 import sqlite3
 
-from globaleaks import models
+from types import SimpleNamespace
+
+from twisted.internet.defer import DeferredLock, gatherResults, inlineCallbacks
+
+from globaleaks import models, sessions
 from globaleaks.handlers import recipient
 from globaleaks.handlers.admin.user import create_user
+from globaleaks.handlers.recipient import rtip
 from globaleaks.orm import transact
+from globaleaks.sessions import Sessions
+from globaleaks.settings import Settings
+from globaleaks.utils.crypto import GCE, sha256
 from globaleaks.rest import errors
 from globaleaks.tests import helpers
+
+
+def granter(user_id):
+    """
+    The session of a recipient allowed to grant and revoke the access to the reports
+    """
+    return SimpleNamespace(user_id=user_id, permissions=SimpleNamespace(can_grant_access_to_reports=True))
 
 
 class TestTipsCollection(helpers.TestHandlerWithPopulatedDB):
@@ -19,19 +34,19 @@ class TestTipsCollection(helpers.TestHandlerWithPopulatedDB):
 
     @inlineCallbacks
     def test_get(self):
-        handler = self.request(user_id=self.dummyReceiver_1['id'], role='receiver')
+        handler = self.request(user_id=self.dummy_receiver_1['id'], role='receiver')
         rtips = yield handler.get()
         for idx in range(len(rtips)):
             self.assertEqual(rtips[idx]['receiver_count'], 2)
 
     @inlineCallbacks
     def test_get_with_time_interval(self):
-        handler = self.request(user_id=self.dummyReceiver_1['id'], role='receiver',
+        handler = self.request(user_id=self.dummy_receiver_1['id'], role='receiver',
                                args={b'updated_after': [b'0'], b'updated_before': [b'32503680000']})
         rtips = yield handler.get()
         self.assertEqual(len(rtips), self.population_of_submissions)
 
-        handler = self.request(user_id=self.dummyReceiver_1['id'], role='receiver',
+        handler = self.request(user_id=self.dummy_receiver_1['id'], role='receiver',
                                args={b'updated_before': [b'1']})
         rtips = yield handler.get()
         self.assertEqual(len(rtips), 0)
@@ -40,7 +55,7 @@ class TestTipsCollection(helpers.TestHandlerWithPopulatedDB):
     def test_get_refuses_an_invalid_time_interval(self):
         for arg in (b'updated_after', b'updated_before'):
             for value in (b'abc', b'', b'1.5', b'99999999999999999999', b'-99999999999999999999'):
-                handler = self.request(user_id=self.dummyReceiver_1['id'], role='receiver', args={arg: [value]})
+                handler = self.request(user_id=self.dummy_receiver_1['id'], role='receiver', args={arg: [value]})
                 yield self.assertFailure(handler.get(), errors.InputValidationError)
 
     @inlineCallbacks
@@ -50,7 +65,7 @@ class TestTipsCollection(helpers.TestHandlerWithPopulatedDB):
 
     @inlineCallbacks
     def test_get_lists_the_label_and_not_the_answers(self):
-        receiver_id = self.dummyReceiver_1['id']
+        receiver_id = self.dummy_receiver_1['id']
 
         tips = yield self.list_tips(self.request(user_id=receiver_id, role='receiver'))
         itip_id = list(tips)[0]
@@ -70,13 +85,13 @@ class TestTipsCollection(helpers.TestHandlerWithPopulatedDB):
         # On a channel whose recipients are not selected by the whistleblower
         # a recipient whose access has been revoked still sees the report
         # listed, without its label and without opening its key
-        receiver_id, other_id = self.dummyReceiver_1['id'], self.dummyReceiver_2['id']
+        receiver_id, other_id = self.dummy_receiver_1['id'], self.dummy_receiver_2['id']
         yield self.allow_to_grant_access(receiver_id)
 
         tips = yield self.list_tips(self.request(user_id=receiver_id, role='receiver'))
         itip_id = list(tips)[0]
         yield rtip.set_internaltip_variable(1, receiver_id, itip_id, 'label', 'a label', helpers.USER_PRV_KEY)
-        yield rtip.revoke_tip_access(1, receiver_id, itip_id, other_id)
+        yield rtip.revoke_tip_access(1, granter(receiver_id), itip_id, other_id)
 
         opened = []
         open_tip_keys = recipient.open_tip_keys
@@ -101,7 +116,7 @@ class TestTipsCollection(helpers.TestHandlerWithPopulatedDB):
 
     @inlineCallbacks
     def test_get_keeps_the_keys_of_the_reports_for_the_session(self):
-        receiver_id = self.dummyReceiver_1['id']
+        receiver_id = self.dummy_receiver_1['id']
 
         handler = self.request(user_id=receiver_id, role='receiver')
         tips = yield self.list_tips(handler)
@@ -152,7 +167,7 @@ class TestTipsCollection(helpers.TestHandlerWithPopulatedDB):
 
     @inlineCallbacks
     def test_revocation_removes_the_keys_kept_by_the_user(self):
-        receiver_id = self.dummyReceiver_2['id']
+        receiver_id = self.dummy_receiver_2['id']
 
         handler = self.request(user_id=receiver_id, role='receiver')
         tips = yield self.list_tips(handler)
@@ -172,7 +187,7 @@ class TestTipsCollection(helpers.TestHandlerWithPopulatedDB):
 
         self.patch(Sessions, 'remove_tip_keys', check_committed)
 
-        yield rtip.revoke_tip_access(1, self.dummyReceiver_1['id'], list(tips)[0], receiver_id)
+        yield rtip.revoke_tip_access(1, granter(self.dummy_receiver_1['id']), list(tips)[0], receiver_id)
         self.assertEqual(accesses, [len(tips) - 1])
         self.assertFalse(os.path.exists(path))
 
@@ -180,7 +195,7 @@ class TestTipsCollection(helpers.TestHandlerWithPopulatedDB):
     def test_keys_opened_before_a_revocation_or_the_end_of_the_session_are_not_kept(self):
         # A listing reads the database, the access is revoked, then the listing
         # stores the keys it opened: they are not to be written back
-        receiver_id = self.dummyReceiver_2['id']
+        receiver_id = self.dummy_receiver_2['id']
 
         handler = self.request(user_id=receiver_id, role='receiver')
         tips = yield self.list_tips(handler)
@@ -189,7 +204,7 @@ class TestTipsCollection(helpers.TestHandlerWithPopulatedDB):
         self.assertTrue(entries)
 
         yield handler.load_tip_keys()
-        yield rtip.revoke_tip_access(1, self.dummyReceiver_1['id'], list(tips)[0], receiver_id)
+        yield rtip.revoke_tip_access(1, granter(self.dummy_receiver_1['id']), list(tips)[0], receiver_id)
         yield handler.store_tip_keys(entries)
         self.assertFalse(os.path.exists(path))
 
@@ -235,7 +250,7 @@ class TestTipsSearch(helpers.TestHandlerWithPopulatedDB):
 
     @inlineCallbacks
     def test_search_finds_the_label_and_the_answers(self):
-        receiver_id = self.dummyReceiver_1['id']
+        receiver_id = self.dummy_receiver_1['id']
         itip_id = (yield self.get_rtips())[0]['id']
 
         yield rtip.set_internaltip_variable(1, receiver_id, itip_id, 'label', 'Searched Label', helpers.USER_PRV_KEY)
@@ -250,7 +265,7 @@ class TestTipsSearch(helpers.TestHandlerWithPopulatedDB):
     def test_search_does_not_find_masked_contents(self):
         # A content masked to a recipient is not found by its search: the
         # search would otherwise tell what the mask hides
-        receiver_id = self.dummyReceiver_1['id']
+        receiver_id = self.dummy_receiver_1['id']
         itip_id = (yield self.get_rtips())[0]['id']
 
         answers = yield self.read_answers(receiver_id, itip_id)
@@ -279,11 +294,11 @@ class TestTipsSearch(helpers.TestHandlerWithPopulatedDB):
     @inlineCallbacks
     def test_search_refuses_invalid_terms(self):
         for term in ('', '   ', 'x' * (recipient.MAX_SEARCH_TERM_LENGTH + 1)):
-            yield self.assertFailure(self.search(self.dummyReceiver_1['id'], term), errors.InputValidationError)
+            yield self.assertFailure(self.search(self.dummy_receiver_1['id'], term), errors.InputValidationError)
 
     @inlineCallbacks
     def test_searches_of_a_user_are_run_one_at_a_time(self):
-        receiver_id = self.dummyReceiver_1['id']
+        receiver_id = self.dummy_receiver_1['id']
 
         # A search in progress
         lock = recipient.TipsSearch.locks.setdefault(receiver_id, DeferredLock())
@@ -300,21 +315,6 @@ class TestTipsSearch(helpers.TestHandlerWithPopulatedDB):
             self.assertEqual(found, [])
 
         self.assertNotIn(receiver_id, recipient.TipsSearch.locks)
-
-        # A privileged recipient reads the original answer.
-        handler = self.request(user_id=receiver_id, role='receiver')
-        rtips = yield handler.get()
-        entry = next(e for e in rtips if e['id'] == itip_id)
-        self.assertEqual(self.answer_value(entry['answers'], field_id, index), original)
-
-        # A recipient without the permission reads the masked answer.
-        yield self.set_redaction_privileges(receiver_id, False)
-        handler = self.request(user_id=receiver_id, role='receiver')
-        rtips = yield handler.get()
-        entry = next(e for e in rtips if e['id'] == itip_id)
-        value = self.answer_value(entry['answers'], field_id, index)
-        self.assertNotEqual(value, original)
-        self.assertIn(mask, value)
 
 
 @transact

@@ -98,7 +98,7 @@ def content_disposition_attachment(filename):
     return f'attachment; filename={quote_header_value(filename)}'
 
 
-def decodeString(string):
+def decode_utf16_string(string):
     try:
         string = Base64Encoder.decode(string)
     except ValueError:
@@ -126,6 +126,7 @@ def serve_file(request, fo):
         fo.close()
 
     if request.finished:
+        fo.close()
         return None
 
     d = filesender.beginFileTransfer(fo, request)
@@ -237,6 +238,27 @@ def open_tip_file(cc, wrapped_tip_prv_key, name, path, wrapped_files_prv_key=Non
         files_prv_key = GCE.asymmetric_decrypt_b64(cc, wrapped_files_prv_key)
         return name, GCE.streaming_encryption_open('DECRYPT', files_prv_key, path)
 
+
+def open_tip_file_and_metadata(cc, wrapped_tip_prv_key, name, size, path, wrapped_files_prv_key=None):
+    """
+    Decrypt the name and the size of a file of a report and open the file for decryption,
+    to be run in a thread (see open_tip_file)
+
+    :return: A tuple (key of the report, name, size, file object)
+    """
+    tip_prv_key = GCE.asymmetric_decrypt_b64(cc, wrapped_tip_prv_key)
+    name = GCE.content_decrypt_b64(tip_prv_key, name).decode()
+    if size:
+        size = int(GCE.content_decrypt_b64(tip_prv_key, str(size)).decode())
+
+    try:
+        return tip_prv_key, name, size, GCE.streaming_encryption_open('DECRYPT', tip_prv_key, path)
+    except Exception:
+        if not wrapped_files_prv_key:
+            raise
+
+        files_prv_key = GCE.asymmetric_decrypt_b64(cc, wrapped_files_prv_key)
+        return tip_prv_key, name, size, GCE.streaming_encryption_open('DECRYPT', files_prv_key, path)
 
 
 # The confirmations being verified, by the session counting them (see
@@ -626,7 +648,7 @@ class BaseHandler:
         @inlineCallbacks
         def verify():
             # A malformed confirmation fails as a wrong one
-            secret = decodeString(self.request.headers.get(b'x-confirmation', b''))
+            secret = decode_utf16_string(self.request.headers.get(b'x-confirmation', b''))
 
             # The derivation of a password of the previous kind takes the
             # thread of the derivations, as the ones of the logins, and not
@@ -843,13 +865,35 @@ class BaseHandler:
             # keystream, while re-finalizing the last chunk would attach the file twice.
             # process_file_upload runs synchronously on the reactor thread, so this
             # check-and-write needs no lock.
-            if chunk_number != f.written_chunks + 1:
-                return
+            #
+            # The file is finalized again only when its finalization has
+            # failed, at the re-send of its last chunk: acknowledged as the
+            # others, the file would be shown as uploaded and be attached to nothing.
+            # Nothing is added to a file being finalized or already finalized.
+            #
+            # The last chunk of a file still being finalized is not
+            # acknowledged: the finalization may fail, and the file be
+            # attached to nothing while shown as uploaded. Refused, it is sent
+            # again by the client, and acknowledged or finalized again.
+            if f.finalization is not None:
+                if f.finalization == 'running' and chunk_number == total_chunks:
+                    raise errors.ForbiddenOperation
 
-            f.write(self.request.args[b'file'][0])
-            f.hash_sha256_ctx.update(self.request.args[b'file'][0])
-            f.hash_sha512_ctx.update(self.request.args[b'file'][0])
-            f.written_chunks += 1
+                return None
+
+            if chunk_number == f.written_chunks + 1:
+                # Checked on the chunks written: a chunk sent again is
+                # already counted in the size of the file
+                if f.size + chunk_size > max_file_size_bytes:
+                    log.err("File upload request rejected: file too big", tid=self.request.tid)
+                    raise errors.FileTooBig(max_file_size)
+
+                f.write(self.request.args[b'file'][0])
+                f.hash_sha256_ctx.update(self.request.args[b'file'][0])
+                f.hash_sha512_ctx.update(self.request.args[b'file'][0])
+                f.written_chunks += 1
+            elif chunk_number != f.written_chunks:
+                return None
 
             if chunk_number != total_chunks:
                 return

@@ -16,30 +16,7 @@ from globaleaks.utils.tls import client_tls_options, new_tls_client_context
 from globaleaks.utils.log import log
 
 
-def is_mail_refused(error):
-    """
-    Tell the answer of a server refusing a mail for its recipient from the
-    failure of the server, that is the one of every other mail.
-
-    A mail is refused by a permanent answer (5xx) given for its recipient,
-    as an address that does not exist. A sender refused (e.g. not allowed,
-    authentication required) is reported with no recipient answered; a
-    temporary answer (4xx, e.g. a limit of the rate or of the quota) and an
-    answer of policy (5.7.x, e.g. relay access denied) are given to every
-    mail: refused one by one, the mails of a server failing for all of them
-    would be tried at every run, holding the pool of the mails of every tenant.
-    """
-    if not isinstance(error, SMTPDeliveryError) or not error.addresses:
-        return False
-
-    for _, code, resp in error.addresses:
-        if not 500 <= code < 600 or resp.lstrip().startswith(b'5.7.'):
-            return False
-
-    return True
-
-
-def MIME_mail_build(src_name, src_mail, dest_name, dest_mail, mail_subject, mail_body):
+def mime_mail_build(src_name, src_mail, dest_name, dest_mail, mail_subject, mail_body):
     """
     Prepare the mail headers
 
@@ -105,7 +82,7 @@ def sendmail(tid, smtp_host, smtp_port, security, authentication, username, pass
     """
     try:
         timeout = 30
-        message = MIME_mail_build(from_name,
+        message = mime_mail_build(from_name,
                                   from_address,
                                   to_address,
                                   to_address,
@@ -142,8 +119,8 @@ def sendmail(tid, smtp_host, smtp_port, security, authentication, username, pass
             factory = tls.TLSMemoryBIOFactory(context_factory, True, factory)
 
         if anonymize:
-            socksProxy = UNIXClientEndpoint(reactor, socks_socket, timeout=timeout)
-            endpoint = SOCKS5ClientEndpoint(smtp_host.encode('utf-8'), smtp_port, socksProxy)
+            socks_proxy = UNIXClientEndpoint(reactor, socks_socket, timeout=timeout)
+            endpoint = SOCKS5ClientEndpoint(smtp_host.encode('utf-8'), smtp_port, socks_proxy)
         else:
             endpoint = TCP4ClientEndpoint(reactor, smtp_host, smtp_port, timeout=timeout)
 
