@@ -40,6 +40,10 @@
             }
             @case ('checkbox') {
               <ng-select [attr.id]="fieldEntry()" class="w-75" [items]="field().options | orderBy:'order'" bindLabel="label" bindValue="id" [multiple]="true" [closeOnSelect]="false" [name]="fieldEntry()" [ngModel]="checkedOptions" (ngModelChange)="setCheckedOptions($event)" [required]="entry().required_status" [ariaLabel]="field().label | translate">
+                <ng-template ng-label-tmp let-item="item" let-clear="clear">
+                  <span class="ng-value-icon left" (click)="clear(item)" aria-hidden="true">×</span>
+                  <span class="ng-value-label">{{item.label | translate}}</span>
+                </ng-template>
                 <ng-template ng-option-tmp let-item="item">
                   <ng-container *ngTemplateOutlet="choiceOption; context: {$implicit: item}" />
                 </ng-template>
@@ -219,6 +223,7 @@
      and a multiple choice, as many as wished for a checkbox. -->
 <ng-template #singleChoice>
   <ng-select [attr.id]="fieldEntry()" class="w-75" [items]="field().options | orderBy:'order'" bindLabel="label" bindValue="id" [name]="fieldEntry()" [ngModel]="entry()['value'] || null" (ngModelChange)="entry()['value'] = $event || ''" [required]="entry().required_status" [ariaLabel]="field().label | translate">
+    <ng-template ng-label-tmp let-item="item">{{item.label | translate}}</ng-template>
     <ng-template ng-option-tmp let-item="item">
       <ng-container *ngTemplateOutlet="choiceOption; context: {$implicit: item}" />
     </ng-template>
@@ -227,7 +232,7 @@
 
 <!-- An option in the list, with the hint that helps to choose it -->
 <ng-template #choiceOption let-option>
-  <div class="text-wrap">{{option.label}}</div>
+  <div class="text-wrap">{{option.label | translate}}</div>
   @if (option.hint1) {
     <div class="small text-wrap">{{option.hint1}}</div>
   }
