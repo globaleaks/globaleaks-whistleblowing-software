@@ -7,7 +7,6 @@ from datetime import datetime, timedelta
 
 from globaleaks import __version__
 from globaleaks.rest import errors
-from globaleaks.utils.pgp import PGPContext
 from globaleaks.utils.sock import is_ip_address
 from globaleaks.utils.utility import \
     datetime_to_pretty_str, \
@@ -481,32 +480,6 @@ class ExpirationSummaryKeyword(UserNodeKeyword):
         return '/#/recipient/reports'
 
 
-class AdminPGPAlertKeyword(UserNodeKeyword):
-    keyword_list = UserNodeKeyword.keyword_list + admin_pgp_alert_keywords
-    data_keys = UserNodeKeyword.data_keys + ['users']
-
-    def pgp_key_info_list(self):
-        ret = ''
-        for r in self.data['users']:
-            fingerprint = r['pgp_key_fingerprint']
-            key = fingerprint[:7] if fingerprint is not None else ''
-
-            ret += '\t{}, {} ({})\n'.format(r['name'],
-                                        key,
-                                        datetime_to_day_str(r['pgp_key_expiration']))
-        return ret
-
-
-class PGPAlertKeyword(UserNodeKeyword):
-    keyword_list = UserNodeKeyword.keyword_list + user_pgp_alert_keywords
-
-    def pgp_key_info(self):
-        fingerprint = self.data['user']['pgp_key_fingerprint']
-        key = fingerprint[:7] if fingerprint is not None else ''
-
-        return '\t0x{} ({})'.format(key, datetime_to_day_str(self.data['user']['pgp_key_expiration']))
-
-
 class AnomalyKeyword(UserNodeKeyword):
     keyword_list = UserNodeKeyword.keyword_list + admin_anomaly_keywords
     data_keys = UserNodeKeyword.data_keys + ['alert']
@@ -719,10 +692,13 @@ class TenantInviteKeyword(NodeKeyword):
     data_keys = NodeKeyword.data_keys + ['invite']
 
     def recipient_name(self):
-        return self.data['invite']['organization_email']
+        return self.data['invite']['organization_name'] or self.data['invite']['organization_email']
 
     def organization_name(self):
         return self.data['invite']['organization_name']
+
+    def url(self):
+        return self.invite_url()
 
     def invite_url(self):
         if self.data['node']['hostname']:
