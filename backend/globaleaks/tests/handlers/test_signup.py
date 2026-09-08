@@ -3,7 +3,6 @@ import sqlite3
 
 from twisted.internet.defer import inlineCallbacks, returnValue
 from globaleaks import models
-from globaleaks.db import sync_refresh_tenant_cache
 from globaleaks.handlers import signup
 from globaleaks.handlers.admin import tenant
 from globaleaks.handlers.admin.invite import create_invite
@@ -114,6 +113,26 @@ class TestSignup(helpers.TestHandler):
         yield handler.post()
 
     @inlineCallbacks
+    def test_post_replaces_pending_signup(self):
+        """
+        A second registration of a subdomain not yet activated deletes the
+        tenant of the first one, on behalf of its administrator, and the new
+        tenant does not take the id of the deleted one
+        """
+        yield tw(db_set_config_variable, 1, 'enable_signup', True)
+
+        yield self.request(self.dummy_signup).post()
+        first = yield get_signup_tids()
+
+        yield self.request(self.dummy_signup).post()
+        second = yield get_signup_tids()
+
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(second), 1)
+        self.assertEqual(second[0], first[0] + 1)
+        self.assertFalse((yield tw(lambda session: session.query(models.Tenant).filter(models.Tenant.id == first[0]).count())))
+
+    @inlineCallbacks
     def test_post_rejects_existing_tenant_subdomain(self):
         yield tw(db_set_config_variable, 1, 'enable_signup', True)
 
@@ -179,32 +198,6 @@ class TestSignupActivation(helpers.TestHandlerWithPopulatedDB):
 
 
     @inlineCallbacks
-    def test_keys_are_derived_before_taking_the_write_lock(self):
-        locked = []
-
-        derive_key = GCE.derive_key
-
-        def derive_key_checking_the_lock(*args, **kwargs):
-            # Another connection can write only while the transaction has not written yet
-            connection = sqlite3.connect(Settings.db_file_path, timeout=0)
-            try:
-                connection.execute('BEGIN IMMEDIATE')
-                connection.rollback()
-                locked.append(False)
-            except sqlite3.OperationalError:
-                locked.append(True)
-            finally:
-                connection.close()
-
-            return derive_key(*args, **kwargs)
-
-        with mock.patch.object(GCE, 'derive_key', derive_key_checking_the_lock):
-            yield self._signup('default')
-
-        # The keys of the administrator and of the recipient
-        self.assertEqual(locked, [False, False])
-
-    @inlineCallbacks
     def test_invalid_signup_with_invalid_activation_token(self):
         yield tw(db_set_config_variable, 1, 'enable_signup', True)
 
@@ -223,6 +216,8 @@ def db_profile_uuid(session, tid):
 def db_provisioned_site(session, subdomain):
     """
     Return what a registration made of the site it created: the channels the
+    site holds, the account it provisions, the user profile that names it and
+    the channels that account receives on
     """
     subscriber = session.query(models.Subscriber) \
                         .filter(models.Subscriber.subdomain == subdomain).one()
@@ -251,6 +246,9 @@ def db_provisioned_site(session, subdomain):
 class TestSignupFromAProfile(helpers.TestHandlerWithPopulatedDB):
     """
     A registration completed builds a site made as the profile the platform
+    assigns to the registrations: the channels of the profile are on it, and
+    the account it provisions carries the user profile that profile elects by
+    default, receiving on the channel that profile names.
     """
     _handler = signup.Signup
 

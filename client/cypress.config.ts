@@ -41,10 +41,29 @@ export default defineConfig({
       // the Cypress.expose("users_passwords") dict indexed by username.
       const users_passwords: Record<string, string> = {};
 
+      // The receipts of the reports filed by the whistleblower are kept here for
+      // the same reason: a later spec needs to enter a report as its author, for
+      // instance to make it read and let the read receipt appear on the other side
+      const receipts: string[] = [];
+
       // All your plugin logic goes here
       registerCodeCoverageTasks(on, config);
 
       on("before:browser:launch", (browser, launchOptions) => {
+        // Electron accepts no launch arguments: Cypress says so in a warning that scrolls
+        // past — "the following browser launch options were provided but are not supported
+        // by electron" — and the run goes on in a 1280x720 window at one device pixel per
+        // CSS pixel, with the scrollbars in the frame. Every capture of such a run is a
+        // third of the size the manual needs, and nothing fails. The captures are worth
+        // nothing without these arguments, so the run stops here instead of producing them.
+        if (browser.name === "electron" && config.expose.takeScreenshots) {
+          throw new Error(
+            "The captures need a browser that accepts launch arguments, and electron does not: " +
+            "run with --browser chromium (or chrome). Under electron every image comes out at " +
+            "1280x720 with the scrollbars in it, and no test fails."
+          );
+        }
+
         if (browser.family === "chromium") {
           // The window is far taller than any page the manual photographs.
           // Cypress cannot grow the viewport beyond the window: a taller page
@@ -115,7 +134,22 @@ export default defineConfig({
         getUsersPasswords() {
           return users_passwords;
         },
+        storeReceipt(receipt) {
+          receipts.push(receipt);
+          return null;
+        },
+        getReceipts() {
+          return receipts;
+        },
       });
+
+      // the labels the specs match on are read in the language of the run
+      try {
+        config.expose.l10n = JSON.parse(fs.readFileSync(
+          path.resolve(__dirname, "app/assets/data/l10n", config.expose.language + ".json"), "utf8"));
+      } catch (e) {
+        config.expose.l10n = {};
+      }
 
       return config;
     },
