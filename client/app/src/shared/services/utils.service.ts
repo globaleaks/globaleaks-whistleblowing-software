@@ -76,6 +76,7 @@ export class UtilsService {
       'send_signup_invite',
       'signup',
       'transfer_access',
+      'unlock_key',
       'version_update',
       'update_report_expiration',
       'update_report_status',
@@ -87,6 +88,7 @@ export class UtilsService {
       'delete_user',
       'deny_signup',
       'disable_2fa',
+      'lock_key',
       'login_failure',
       'reset_reports',
       'revoke_access',
@@ -615,7 +617,7 @@ export class UtilsService {
     }
   }
 
-  getConfirmation(performRequest: (secret: string) => Observable<any>): Observable<any> {
+  getConfirmation(performRequest: (secret: string) => Observable<any>, message = ""): Observable<any> {
     return new Observable((observer) => {
       let modalRef;
 
@@ -624,6 +626,8 @@ export class UtilsService {
       } else {
         modalRef = this.modalService.open(ConfirmationWithPasswordComponent,{backdrop: "static", keyboard: false, ariaLabelledBy: 'modal-title'});
       }
+
+      modalRef.componentInstance.message = message;
 
       let response: any;
       let confirmed = false;

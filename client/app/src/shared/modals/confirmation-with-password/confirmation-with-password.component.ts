@@ -22,8 +22,7 @@ export class ConfirmationWithPasswordComponent {
 
   secret: string;
   error = false;
-
-  // An optional message shown above the password
+  // What is being confirmed, when the operation states it
   message = "";
 
   confirmFunction: (secret: string) => void | Promise<void>;

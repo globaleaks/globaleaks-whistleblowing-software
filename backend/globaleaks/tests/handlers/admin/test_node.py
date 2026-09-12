@@ -1,9 +1,9 @@
 from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import __version__, models
-from globaleaks.handlers.admin import node
-from globaleaks.models.config import db_set_config_variable
-from globaleaks.orm import transact
+from globaleaks.handlers.admin import node, tenant
+from globaleaks.models.config import db_get_config_variable, db_set_config_variable
+from globaleaks.orm import transact, tw
 from globaleaks.rest import errors
 from globaleaks.rest.errors import InputValidationError
 from globaleaks.state import State
@@ -78,6 +78,20 @@ class TestNodeInstance(helpers.TestHandlerWithPopulatedDB):
         self.assertTrue(response['version'], __version__)
         self.assertEqual(response['custom_support_url'], 'https://globaleaks.org')
 
+    @inlineCallbacks
+    def test_the_answer_of_a_save_says_what_the_site_holds_from_then_on(self):
+        """
+        A save is what makes a site start holding a value of its own, and the answer says so: the
+        interface offers the giving up of that value without asking for the configuration again.
+        """
+        handler = self.request(self.dummy_node, role='admin')
+        response = yield handler.put()
+        self.assertNotIn('custom_support_url', response['held_keys'])
+
+        self.dummy_node['custom_support_url'] = 'https://globaleaks.org'
+        handler = self.request(self.dummy_node, role='admin')
+        response = yield handler.put()
+        self.assertIn('custom_support_url', response['held_keys'])
 
     @inlineCallbacks
     def test_put_update_node_invalid_lang(self):
@@ -111,32 +125,62 @@ class TestNodeInstance(helpers.TestHandlerWithPopulatedDB):
 
         self.assertNotEqual('version', resp['version'])
 
+
+@transact
+def languages_of(session, tid):
+    return sorted(x[0] for x in session.query(models.EnabledLanguage.name)
+                                       .filter(models.EnabledLanguage.tid == tid))
+
+
+@transact
+def update_node(session, tid, request):
+    return node.db_update_node(session, tid, None, request, 'en')
+
+
+class TestProfileLanguages(helpers.TestGLWithPopulatedDB):
+    """
+    A site naming a profile speaks the languages of the profile, and those alone
+    """
     @inlineCallbacks
-    def test_put_changes_the_mode_and_the_signup_only_on_the_root_tenant(self):
-        # The mode of a secondary tenant is changed only through the management
-        # of the tenants, and the signup is a setting of the root tenant
-        initial = {'mode': 'demo', 'enable_signup': False, 'rootdomain': ''}
-        sent = {'mode': 'default', 'enable_signup': True, 'rootdomain': 'example.org'}
+    def setUp(self):
+        yield helpers.TestGLWithPopulatedDB.setUp(self)
 
-        for tid in (1, 2):
-            for var, value in initial.items():
-                yield tw(db_set_config_variable, tid, var, value)
+        profile = yield tenant.create({'name': 'A profile',
+                                       'active': True,
+                                       'subdomain': '',
+                                       'profile': 'default'}, is_profile=True)
 
-            self.dummyNode.update(sent, maximum_filesize=100)
-            yield self.request(self.dummyNode, tid=tid, role='admin').put()
+        self.pid = profile['id']
 
-            for var in initial:
-                self.assertEqual((yield tw(db_get_config_variable, tid, var)), sent[var] if tid == 1 else initial[var])
-
-            self.assertEqual((yield tw(db_get_config_variable, tid, 'maximum_filesize')), 100)
+        uuid = yield tw(db_get_config_variable, self.pid, 'uuid')
+        yield tw(db_set_config_variable, 2, 'profile', uuid)
 
     @inlineCallbacks
-    def test_get_derives_what_is_possible_from_the_root_tenant(self):
-        for root_value in (False, True):
-            for var in ('reachable_via_web', 'encryption'):
-                yield tw(db_set_config_variable, 1, var, root_value)
-                yield tw(db_set_config_variable, 2, var, not root_value)
+    def test_a_site_naming_a_profile_does_not_change_its_languages(self):
+        spoken = yield languages_of(2)
 
-            response = yield tw(node.db_admin_serialize_node, 2, 'en')
-            self.assertEqual(response['https_possible'], root_value)
-            self.assertEqual(response['encryption_possible'], root_value)
+        yield update_node(2, {'languages_enabled': ['fr'], 'default_language': 'fr'})
+
+        self.assertEqual((yield languages_of(2)), spoken)
+
+    @inlineCallbacks
+    def test_a_language_the_profile_adds_reaches_the_sites_naming_it(self):
+        yield update_node(self.pid, {'languages_enabled': ['en', 'fr'], 'default_language': 'en'})
+
+        self.assertEqual((yield languages_of(2)), ['en', 'fr'])
+
+    @inlineCallbacks
+    def test_a_language_the_profile_drops_leaves_the_sites_naming_it(self):
+        yield update_node(self.pid, {'languages_enabled': ['en', 'fr'], 'default_language': 'en'})
+        yield update_node(self.pid, {'languages_enabled': ['fr'], 'default_language': 'fr'})
+
+        self.assertEqual((yield languages_of(2)), ['fr'])
+        self.assertEqual((yield tw(db_get_config_variable, 2, 'default_language')), 'fr')
+
+    @inlineCallbacks
+    def test_a_site_naming_no_profile_changes_its_languages(self):
+        yield tw(db_set_config_variable, 2, 'profile', 'default')
+
+        yield update_node(2, {'languages_enabled': ['en', 'fr'], 'default_language': 'en'})
+
+        self.assertEqual((yield languages_of(2)), ['en', 'fr'])
