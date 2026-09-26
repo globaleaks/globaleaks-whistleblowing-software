@@ -1,8 +1,14 @@
 import sqlite3
 import threading
 
+from unittest import mock
+
+from twisted.internet.defer import CancelledError, inlineCallbacks
+
 from globaleaks import models
 from globaleaks.handlers import auth
+from globaleaks.settings import Settings
+from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.user import UserInstance
 from globaleaks.models.config import ConfigFactory
 from globaleaks.handlers.whistleblower.wbtip import WBTipInstance
@@ -55,6 +61,17 @@ def get_user_desc(session, username):
         'mail_address': user.mail_address,
         'password_change_needed': user.password_change_needed
     }
+
+
+@transact
+def set_two_factor_secret(session, username, secret):
+    session.query(models.User).filter(models.User.tid == 1,
+                                      models.User.username == username).one().two_factor_secret = secret
+
+
+@transact
+def count_tenant_audit_entries(session, tid, type):
+    return session.query(models.AuditLog).filter(models.AuditLog.tid == tid, models.AuditLog.type == type).count()
 
 
 class TestAuthTypeHandler(helpers.TestHandlerWithPopulatedDB):
@@ -182,32 +199,6 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
 
         response = yield auth_switch_handler.get(2)
         self.assertTrue('redirect' in response)
-
-    @inlineCallbacks
-    def test_the_switch_names_a_site_whose_cache_is_not_loaded_yet(self):
-        handler = self.request({
-            'tid': 1,
-            'username': 'admin',
-            'password': helpers.VALID_KEY,
-            'authcode': ''
-        })
-
-        response = yield handler.post()
-
-        # The answer to the creation of a site returns before the reload of the
-        # state: until then the site is in the database and not in the cache,
-        # and the address handed back would name no site at all
-        del State.tenants[2]
-
-        auth_switch_handler = self.request({},
-                                           headers={'x-session': response['id']},
-                                           handler_cls=auth.TenantAuthSwitchHandler)
-
-        response = yield auth_switch_handler.get(2)
-
-        self.assertTrue(State.tenants[2].cache.uuid)
-        self.assertIn(f'/t/{State.tenants[2].cache.uuid}/', response['redirect'])
-
 
     @inlineCallbacks
     def switch_tenant(self):
@@ -369,8 +360,8 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
             del Sessions[Sessions.get(parent_id).id]
             return refresh(tid)
 
-        refresh = db.refresh_tenant_cache
-        self.patch(db, 'refresh_tenant_cache', refresh_tenant_cache)
+        refresh = auth.refresh_tenant_cache
+        self.patch(auth, 'refresh_tenant_cache', refresh_tenant_cache)
         self.patch(State.tenants[2].cache, 'uuid', '')
 
         handler = self.request({}, headers={'x-session': parent_id}, handler_cls=auth.TenantAuthSwitchHandler)
@@ -403,6 +394,32 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
         self.test_reactor.advance(2)
         self.assertIsNone(Sessions.get(parent_id))
         self.assertIsNone(Sessions.get(child_id))
+
+    @inlineCallbacks
+    def test_the_switch_names_a_site_whose_cache_is_not_loaded_yet(self):
+        handler = self.request({
+            'tid': 1,
+            'username': 'admin',
+            'password': helpers.VALID_KEY,
+            'authcode': ''
+        })
+
+        response = yield handler.post()
+
+        # The answer to the creation of a site returns before the reload of the
+        # state: until then the site is in the database and not in the cache,
+        # and the address handed back would name no site at all
+        del State.tenants[2]
+
+        auth_switch_handler = self.request({},
+                                           headers={'x-session': response['id']},
+                                           handler_cls=auth.TenantAuthSwitchHandler)
+
+        response = yield auth_switch_handler.get(2)
+
+        self.assertTrue(State.tenants[2].cache.uuid)
+        self.assertIn(f'/t/{State.tenants[2].cache.uuid}/', response['redirect'])
+
 
     @inlineCallbacks
     def test_accept_login_in_https(self):
@@ -1013,6 +1030,22 @@ class TestReceiptAuth(helpers.TestHandlerWithPopulatedDB):
         self.assertNotEqual(first_id, second_id)
         self.assertTrue(Sessions.get(first_id) is None)
         self.assertTrue(Sessions.get(second_id) is not None)
+
+    @inlineCallbacks
+    def test_a_site_without_the_access_code_refuses_the_login_by_receipt(self):
+        yield self.perform_full_submission_actions()
+        State.tenants[1].cache['enable_receipt_login'] = False
+        handler = self.request({'receipt': self.dummy_submission['receipt']})
+        handler.request.client_using_tor = True
+        yield self.assertFailure(handler.post(), errors.ForbiddenOperation)
+
+    @inlineCallbacks
+    def test_a_site_without_the_access_code_still_opens_a_submission(self):
+        State.tenants[1].cache['enable_receipt_login'] = False
+        handler = self.request({'receipt': ''})
+        handler.request.client_using_tor = True
+        response = yield handler.post()
+        self.assertTrue('id' in response)
 
 
 class TestSessionHandler(helpers.TestHandlerWithPopulatedDB):

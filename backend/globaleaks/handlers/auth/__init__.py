@@ -844,8 +844,8 @@ class ReceiptAuthHandler(BaseHandler):
         dpop_jkt = self.get_dpop_thumbprint()
 
         if request['receipt']:
-            salt = yield get_legacy_receipt_salt(self.request.tid)
-            derived = yield legacy_calculate_key_and_hash(request['receipt'], salt)
+            if not self.state.tenants[self.request.tid].cache['enable_receipt_login']:
+                raise errors.ForbiddenOperation
 
             session = yield login_whistleblower(self.request.tid, request['receipt'],
                                                 self.request.client_using_tor,

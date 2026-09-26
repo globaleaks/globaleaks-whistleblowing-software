@@ -15,7 +15,6 @@ export class Node {
   acme: boolean;
   allow_indexing: boolean;
   adminonly: boolean;
-  pgp: boolean;
   primary_color: string;
   custom_support_url: string;
   disable_admin_notification: boolean;
@@ -65,6 +64,7 @@ export class Node {
   signup_tos2_title: string;
   whistleblowing_button: string;
   whistleblowing_destination: string;
+  enable_receipt_login: boolean;
   whistleblowing_question: string;
   root_tenant: boolean;
   languages_enabled: string[];
