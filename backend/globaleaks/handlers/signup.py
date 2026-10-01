@@ -1,3 +1,4 @@
+# Handlers implementing platform signup
 import json
 
 from globaleaks import models
@@ -92,6 +93,7 @@ def signup(session, request, language, bearer_token=None):
         invite, invited_tenant = ret
 
         if invite.registration_date < datetime_now() - INVITE_EXPIRATION:
+            # Deleted on behalf of the administrator of the invited tenant, as any registration
             db_forget_exchanges(session, [invited_tenant.id])
             db_del(session, models.Tenant, models.Tenant.id == invited_tenant.id)
             raise errors.ForbiddenOperation
@@ -143,8 +145,9 @@ def signup(session, request, language, bearer_token=None):
             models.Tenant.id == models.Subscriber.tid
         ).all()]
 
-    db_forget_exchanges(session, tids)
-    db_del(session, models.Tenant, models.Tenant.id.in_(tids))
+    for tid in tids:
+        db_forget_exchanges(session, [tid])
+        db_del(session, models.Tenant, models.Tenant.id == tid)
 
     # The tenant is created now; it is activated at once only with the automatic authorization,
     # otherwise when an administrator authorizes it
@@ -153,6 +156,7 @@ def signup(session, request, language, bearer_token=None):
     if invite is not None:
         tenant = invited_tenant
 
+
         signup = invite
         for key in request:
             if key != 'subdomain' and hasattr(signup, key):
@@ -160,10 +164,14 @@ def signup(session, request, language, bearer_token=None):
         db_set_config_variable(session, tenant.id, 'subdomain', request['subdomain'])
         signup.state = EnumSubscriberStatus.invited.value
     else:
+        tid = db_reserve_tenant_id(session)
+
+
         tenant = db_create_tenant(session, {'active': False,
                                             'name': request['organization_name'] or request['subdomain'] or request['email'],
                                             'subdomain': request['subdomain'],
-                                            'profile': db_get_signup_profile(session, 1)})
+                                            'profile': db_get_signup_profile(session, 1)},
+                                  tid=tid)
 
         signup = models.Subscriber(request)
 
@@ -173,6 +181,11 @@ def signup(session, request, language, bearer_token=None):
         signup.tid = tenant.id
 
         session.add(signup)
+
+    # A registration made while the demo is on creates a demo site, deleted some time after its
+    # creation as every demo site is
+    if config.get_val('signup_demo'):
+        db_set_config_variable(session, tenant.id, 'demo', True)
 
     session.flush()
 
@@ -362,6 +375,7 @@ def db_signup_activation_by_hash(session, token_hash, language, idp_claims=None)
     default_password = generateRandomPassword(16)
     default_role, default_username = db_signup_provision(session, signup, language, signup.email, default_password, idp_claims)
 
+
     signup_dict = serializers.serialize_signup(signup)
 
     # Confirmed to the user and, on an invited registration, to the invitation address; once when
@@ -427,6 +441,5 @@ class SignupActivation(BaseHandler):
     root_tenant_only = True
     invalidate_cache = True
 
-    @inlineCallbacks
     def post(self, token):
         return signup_activation(token, self.request.language)
