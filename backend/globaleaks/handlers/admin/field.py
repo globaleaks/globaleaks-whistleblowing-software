@@ -533,6 +533,12 @@ def db_create_field(session, tid, request, language):
         request['statistical'] = False
 
     if not request.get('template_id'):
+        # The fields of an imported questionnaire reach here without the
+        # validation of the request format: a type the clients cannot render
+        # would make the questionnaire unusable
+        if request.get('type') not in models.field_types:
+            raise errors.InputValidationError("Unsupported field type")
+
         field = db_add(session, models.Field, request)
 
         attrs = request.get('attrs')
@@ -824,6 +830,7 @@ class FieldOptionsCollection(BaseHandler):
     The options of a question as a CSV: id followed by a label for each language
     """
     check_roles = 'admin'
+    require_permission = 'can_manage_questionnaires'
     invalidate_cache = True
 
     def get(self, field_id):
