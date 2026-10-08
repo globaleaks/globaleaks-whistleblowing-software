@@ -1,5 +1,4 @@
 import secrets
-import time
 
 from datetime import timedelta
 
@@ -64,6 +63,20 @@ class CertificateCheck(DailyJob):
 
         return window
 
+    def reload_tls_files(self):
+        # Who provides the files renews them: they are read again every day, and a
+        # read that fails keeps serving the certificate in use
+        try:
+            cert = self.state.snimap.load_files(self.state.settings.tls_cert_file,
+                                                self.state.settings.tls_key_file)
+        except Exception as e:
+            log.err('Unable to reload the TLS certificate (%s)', e)
+            return
+
+        if cert is not None:
+            log.info('The TLS certificate was renewed, valid until %s',
+                     letsencrypt.convert_asn1_date(cert.get_notAfter()))
+
     @inlineCallbacks
     def renew_certificate(self, tid):
         try:
@@ -75,32 +88,27 @@ class CertificateCheck(DailyJob):
         return tls_config
 
     @inlineCallbacks
-    def operation(self):
-        # Randomize the execution of certificates checks and renewals
-        # https://letsencrypt.org/docs/faq/#why-should-my-let-s-encrypt-acme-client-run-at-a-random-time
-        yield deferred_sleep((1 + secrets.randbelow(3)) * 3600 + 900 + secrets.randbelow(1801))
+    def check_certificate(self, tid):
+        https_cert = self.state.tenants[tid].cache['https_cert']
+        cert = load_certificate(FILETYPE_PEM, https_cert)
+        not_before = letsencrypt.convert_asn1_date(cert.get_notBefore())
+        expiration_date = letsencrypt.convert_asn1_date(cert.get_notAfter())
 
         if self.state.tenants[tid].cache['acme']:
             window = yield self.renewal_window(tid, https_cert)
 
-        now = datetime.now()
-
-        for tid in self.state.tenants:
-            if not self.state.tenants[tid].cache['https_enabled']:
-                continue
-
-            cert = load_certificate(FILETYPE_PEM, self.state.tenants[tid].cache['https_cert'])
-            expiration_date = letsencrypt.convert_asn1_date(cert.get_notAfter())
-            if self.state.tenants[tid].cache['acme'] and now > expiration_date - timedelta(self.acme_try_renewal):
+            if letsencrypt.renewal_due(datetime_now(), not_before, expiration_date, window,
+                                       https_cert, timedelta(seconds=self.interval)):
                 tls_config = yield self.renew_certificate(tid)
 
                 if tls_config:
                     self.state.snimap.unload(tid)
                     self.state.snimap.load(tid, tls_config)
-                # Send an email to the admin cause this requires user intervention
-                elif now > expiration_date - timedelta(self.notify_expr_within) and \
-                    not self.state.tenants[tid].cache.notification.enable_notification_emails_admin:
-                    yield self.certificate_mail_creation('https_certificate_renewal_failure', tid, expiration_date)
+                else:
+                    # Send an email to the admin cause this requires user intervention
+                    backstop = letsencrypt.renewal_backstop(not_before, expiration_date)
+                    if datetime_now() > expiration_date - (expiration_date - backstop) / 2:
+                        yield self.certificate_mail_creation('https_certificate_renewal_failure', tid, expiration_date)
 
         # Regular certificates expiration checks
         elif datetime_now() > expiration_date - timedelta(self.notify_expr_within):
@@ -111,7 +119,10 @@ class CertificateCheck(DailyJob):
     def operation(self):
         # Randomize the execution of certificates checks and renewals
         # https://letsencrypt.org/docs/faq/#why-should-my-let-s-encrypt-acme-client-run-at-a-random-time
-        yield self.sleep(random.randint(1, 3) * 3600 + random.randint(900, 2700))  # noqa: S311 - non-crypto renewal-time randomization per Let's Encrypt guidance
+        yield self.sleep((1 + secrets.randbelow(3)) * 3600 + 900 + secrets.randbelow(1801))
+
+        if self.state.settings.tls_cert_file:
+            self.reload_tls_files()
 
         for tid in list(self.state.tenants.keys()):
             if tid not in self.state.tenants or not self.state.tenants[tid].cache['https_enabled']:
