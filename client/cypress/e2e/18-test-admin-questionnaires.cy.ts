@@ -42,22 +42,6 @@ describe("admin add, configure and delete questionnaires", () => {
         }
       }
 
-      cy.get('[data-cy="import-options"]').click();
-
-      cy.fixture("questionnaires/options_import.txt").then((fileContent) => {
-        cy.get('input[type="file"]').last().then((input) => {
-          const blob = new Blob([fileContent], { type: "text/plain" });
-          const testFile = new File([blob], "options_import.txt");
-          const dataTransfer = new DataTransfer();
-          dataTransfer.items.add(testFile);
-          const inputElement = input[0] as HTMLInputElement;
-          inputElement.files = dataTransfer.files;
-
-          const changeEvent = new Event("change", { bubbles: true });
-          input[0]!.dispatchEvent(changeEvent);
-        });
-      });
-
       cy.get('button[name="delOption"]').eq(2).click();
 
       // The options as a CSV: added, exported, replaced and taken away
@@ -170,19 +154,17 @@ describe("admin add, configure and delete questionnaires", () => {
       cy.get("select[id^='field-type-']").select("textarea");
     });
 
-    edit("Selection box", () => {
-      tick("Display options alphabetically");
+    edit("Single choice", () => {
       cy.get("button[name='addOption']").click();
       cy.get("button[name='addOption']").click();
       cy.get("input[name='option.label']").eq(0).type("Second");
       cy.get("input[name='option.label']").eq(1).type("First");
-      cy.get(".field-option").eq(1).find(".fa-chevron-up").click();
-      cy.get(".field-option").eq(0).find(".fa-chevron-down").click();
+      cy.get(".field-option").eq(1).find(".fa-arrow-up").click();
+      cy.get(".field-option").eq(0).find(".fa-arrow-down").click();
       cy.get("input[name='option.label']").eq(0).should("have.value", "Second");
     });
 
-    edit("Multiple choice input", () => {
-      cy.get("select[id^='field-type-multi-']").select("multichoice");
+    edit("Multiple choice", () => {
       tick("Include in statistical reports");
     });
 
@@ -249,7 +231,7 @@ describe("admin add, configure and delete questionnaires", () => {
     add_step("Second step");
 
     cy.contains("First step").click();
-    add_question("Checkbox", 4);
+    add_question("Multiple choice", 3);
 
     cy.contains(".step", "Second step").as("step");
     cy.get("@step").find(".editorHeader [role='button']").first().click();
@@ -331,7 +313,7 @@ describe("admin add, configure and delete questionnaires", () => {
 
     cy.get(".show-add-question-btn").first().click();
     cy.get("input[name='new_field.label']").first().type("Statistical question");
-    cy.get("select[name='new_field.type']").first().select("Selection box");
+    cy.get("select[name='new_field.type']").first().select("Single choice");
     cy.get("#add-field-btn").first().click();
 
     cy.contains(".fieldBox span", "Statistical question").click();

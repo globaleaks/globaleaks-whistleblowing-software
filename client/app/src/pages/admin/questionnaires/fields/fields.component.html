@@ -70,22 +70,22 @@
       </button>
     }
   </ng-container>
-  <ng-container move>
+  <ng-container reorder>
     @if (field().editable && (field().step_id || field().fieldgroup_id)) {
       <span class="btn-group btn-move-pad" role="group">
         <button type="button" class="btn btn-sm btn-outline-secondary" data-action="move-left" (click)="moveLeftAndSave(field()); $event.stopPropagation();" ngbTooltip="{{'Move left' | translate}}">
-          <i class="fa-solid fa-chevron-left"></i>
+          <i class="fa-solid fa-arrow-left"></i>
         </button>
         <span class="btn-group-vertical btn-move" role="group">
           <button type="button" class="btn btn-sm btn-outline-secondary" data-action="move-up" (click)="moveUpAndSave(field()); $event.stopPropagation();" ngbTooltip="{{'Move up' | translate}}">
-            <i class="fa-solid fa-chevron-up"></i>
+            <i class="fa-solid fa-arrow-up"></i>
           </button>
           <button type="button" class="btn btn-sm btn-outline-secondary" data-action="move-down" (click)="moveDownAndSave(field()); $event.stopPropagation();" ngbTooltip="{{'Move down' | translate}}">
-            <i class="fa-solid fa-chevron-down"></i>
+            <i class="fa-solid fa-arrow-down"></i>
           </button>
         </span>
         <button type="button" class="btn btn-sm btn-outline-secondary" data-action="move-right" (click)="moveRightAndSave(field()); $event.stopPropagation();" ngbTooltip="{{'Move right' | translate}}">
-          <i class="fa-solid fa-chevron-right"></i>
+          <i class="fa-solid fa-arrow-right"></i>
         </button>
       </span>
     }
@@ -280,14 +280,6 @@
           </div>
         }
         <div>
-          @if (field().type === 'checkbox' || field().type === 'selectbox' || field().type === 'multichoice') {
-            <div>
-              <div class="form-group">
-                <input id="field-display-alphabetically-{{field().id}}" [(ngModel)]="field().attrs.display_alphabetically.value" type="checkbox" [disabled]="!field().editable">
-                <label for="field-display-alphabetically-{{field().id}}">{{ 'Display options alphabetically' | translate }}</label>
-              </div>
-            </div>
-          }
           @if (field().type === 'date' || field().type === 'daterange') {
             <div ngbTooltip="{{'Accept multiple file uploads' | translate}}">
               <div class="form-group">
@@ -431,14 +423,32 @@
               <i class="fa-solid fa-plus" aria-hidden="true"></i>
               <span>{{ 'Add' | translate }}</span>
             </button>
-            <span>
-              <input type="file" hidden #uploadInput accept=".txt,.csv" (change)="importOptions(uploadInput.files); uploadInput.value = ''" />
-              <button type="button" (click)="uploadInput.click()" [attr.data-cy]="'import-options'" class="btn btn-sm btn-outline-secondary">
-                <i class="fa-solid fa-upload" aria-hidden="true"></i>
-                <span>{{ 'Import' | translate }}</span>
+            <input id="import-options-file-{{field().id}}" type="file" accept=".csv,text/csv" hidden #optionsInput (change)="importOptions(optionsInput, false)" />
+            <button type="button" name="importOptions" class="btn btn-sm btn-outline-secondary" (click)="optionsInput.click()">
+              <i class="fa-solid fa-upload" aria-hidden="true"></i>
+              <span>{{ 'Import' | translate }}</span>
+            </button>
+            @if (field().options.length) {
+              <input id="replace-options-file-{{field().id}}" type="file" accept=".csv,text/csv" hidden #replaceInput (change)="importOptions(replaceInput, true)" />
+              <button type="button" name="replaceOptions" class="btn btn-sm btn-outline-secondary" (click)="replaceInput.click()">
+                <i class="fa-solid fa-arrow-right-arrow-left" aria-hidden="true"></i>
+                <span>{{ 'Replace' | translate }}</span>
               </button>
-            </span>
-          </label>
+              <button type="button" name="exportOptions" class="btn btn-sm btn-outline-secondary" (click)="exportOptions()">
+                <i class="fa-solid fa-download" aria-hidden="true"></i>
+                <span>{{ 'Export' | translate }}</span>
+              </button>
+              <button type="button" name="resetOptions" class="btn btn-sm btn-outline-danger" (click)="resetOptions()">
+                <i class="fa-solid fa-trash" aria-hidden="true"></i>
+                <span>{{ 'Reset' | translate }}</span>
+              </button>
+            }
+          </div>
+          @if (paginateOptions()) {
+            <div class="mb-2">
+              <app-search-input [(value)]="optionsSearch" (valueChange)="optionsPage = 1"></app-search-input>
+            </div>
+          }
           <div class="col-md-12">
             @for (entry of visibleOptions(); track entry.option) {
               <div class="field-option">
@@ -465,7 +475,7 @@
                       </button>
                     </span>
                     <span>
-                      <button class="btn btn-sm" id="option_block_submission" [class.btn-outline-danger]="option.block_submission" [class.btn-outline-secondary]="!option.block_submission" (click)="flipBlockSubmission(option)" ngbTooltip="{{'Block the submission' | translate}}">
+                      <button class="btn btn-sm" id="option_block_submission" [class.btn-outline-danger]="entry.option.block_submission" [class.btn-outline-secondary]="!entry.option.block_submission" (click)="flipBlockSubmission(entry.option)" ngbTooltip="{{'Block the submission' | translate}}">
                         <i class="fa-solid fa-ban"></i>
                       </button>
                     </span>
@@ -496,15 +506,15 @@
                         </button>
                       </span>
                     }
-                    <button name="delOption" class="btn btn-sm btn-outline-danger" (click)="delOption(option)">
-                      <i class="fa-solid fa-xmark"></i>
+                    <button type="button" name="delOption" class="btn btn-sm btn-outline-danger" (click)="delOption(entry.option)" [attr.aria-label]="'Delete' | translate">
+                      <i class="fa-solid fa-xmark" aria-hidden="true"></i>
                     </button>
                     <span class="btn-group-vertical btn-move" role="group">
-                      <button [disabled]="i === 0" class="btn btn-sm btn-outline-secondary" (click)="moveOptionUp(i);" ngbTooltip="{{'Move up' | translate}}">
-                        <i class="fa-solid fa-chevron-up"></i>
+                      <button type="button" [disabled]="entry.index === 0" class="btn btn-sm btn-outline-secondary" (click)="moveOptionUp(entry.index)" [attr.aria-label]="'Move up' | translate" ngbTooltip="{{'Move up' | translate}}">
+                        <i class="fa-solid fa-arrow-up" aria-hidden="true"></i>
                       </button>
-                      <button [disabled]="i === field().options.length - 1" class="btn btn-sm btn-outline-secondary" (click)="moveOptionDown(i);" ngbTooltip="{{'Move down' | translate}}">
-                        <i class="fa-solid fa-chevron-down"></i>
+                      <button type="button" [disabled]="entry.index === field().options.length - 1" class="btn btn-sm btn-outline-secondary" (click)="moveOptionDown(entry.index)" [attr.aria-label]="'Move down' | translate" ngbTooltip="{{'Move down' | translate}}">
+                        <i class="fa-solid fa-arrow-down" aria-hidden="true"></i>
                       </button>
                     </span>
                   </div>
