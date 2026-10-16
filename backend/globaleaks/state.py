@@ -24,10 +24,9 @@ from globaleaks.utils.agent import get_tor_agent, get_web_agent
 from globaleaks.utils.crypto import sha256, totpVerify
 from globaleaks.utils.fs import read_json_file
 from globaleaks.utils.log import log, open_log_file
-from globaleaks.utils.mail import sendmail
+from globaleaks.utils.mail import sendmail, smtp_prefix
 from globaleaks.utils.objectdict import ObjectDict
 from globaleaks.utils.oidc import OIDCAuth
-from globaleaks.utils.pgp import PGPContext
 from globaleaks.utils.ratelimit import RateLimit
 from globaleaks.utils.singleton import Singleton
 from globaleaks.utils.sni import SNIMap
@@ -271,38 +270,27 @@ class StateClass(ObjectDict, metaclass=Singleton):
             return succeed(True)
         notification = self.tenants[tid].cache.notification
 
-        if notification.smtp2_enabled and use_smtp2:
-            smtp_server = notification.smtp2_server
-            smtp_port = notification.smtp2_port
-            smtp_security = notification.smtp2_security
-            smtp_authentication = notification.smtp2_authentication
-            smtp_username = notification.smtp2_username
-            smtp_password = notification.smtp2_password
-            smtp_source_email = notification.smtp2_source_email
-        else:
-            smtp_server = notification.smtp_server
-            smtp_port = notification.smtp_port
-            smtp_security = notification.smtp_security
-            smtp_authentication = notification.smtp_authentication
-            smtp_username = notification.smtp_username
-            smtp_password = notification.smtp_password
-            smtp_source_email = notification.smtp_source_email
+        # A mail no server is on to carry is dropped, as it is when the notifications are off
+        prefix = smtp_prefix(notification, use_smtp2)
+        if prefix is None:
+            return succeed(True)
 
         return sendmail(
             tid,
-            smtp_server,
-            smtp_port,
-            smtp_security,
-            smtp_authentication,
-            smtp_username,
-            smtp_password,
+            notification[prefix + 'server'],
+            notification[prefix + 'port'],
+            notification[prefix + 'security'],
+            notification[prefix + 'authentication'],
+            notification[prefix + 'username'],
+            notification[prefix + 'password'],
             self.tenants[tid].cache.name,
-            smtp_source_email,
+            notification[prefix + 'source_email'],
             to_address,
             self.tenants[tid].cache.name + ' - ' + subject,
             body,
             self.tenants[1].cache.anonymize_outgoing_connections,
-            self.settings.socks_socket
+            self.settings.socks_socket,
+            self.tenants[tid].cache.hostname or self.tenants[1].cache.hostname
         )
 
     def support_url(self, tid, support_request_id=''):
@@ -333,19 +321,6 @@ class StateClass(ObjectDict, metaclass=Singleton):
         """
         return tw(db_support_mail_texts, tid, mail_type, self.tenants[tid].cache.default_language)
 
-    @staticmethod
-    def encrypt_support_email(text, pgp_key_public):
-        """
-        Encrypt a notice to the key of its recipient, when it holds one; sent in clear otherwise
-        """
-        if not pgp_key_public:
-            return text
-
-        try:
-            return PGPContext(pgp_key_public).encrypt_message(text)
-        except Exception:
-            return text
-
     @inlineCallbacks
     def schedule_support_email(self, tid, support_request_id='', escalate=True):
         # Content free: the request is stored encrypted and read after the authentication
@@ -363,32 +338,22 @@ class StateClass(ObjectDict, metaclass=Singleton):
             url = self.support_url(site_tid, support_request_id)
             text_with_url = text + '\n\n' + url if url else text
 
-            for mail_address, pgp_key_public in admin_list:
+            for mail_address in admin_list:
                 if mail_address in delivered:
                     continue
 
                 delivered.add(mail_address)
 
-                body = self.encrypt_support_email(text_with_url, pgp_key_public)
-
-                deferreds.append(tw(db_schedule_email, tid, mail_address, subject, body))
+                deferreds.append(tw(db_schedule_email, tid, mail_address, subject, text_with_url))
 
         result = yield DeferredList(deferreds, consumeErrors=True)
         return result
 
     @inlineCallbacks
-    def schedule_support_reply_email(self, tid, mail_address, body='',
-                                     pgp_key_public='', content_free=True):
+    def schedule_support_reply_email(self, tid, mail_address, body='', content_free=True):
         subject, notice = yield self.support_mail_texts(tid, 'support_reply')
         if content_free:
             body = notice
-
-        if pgp_key_public:
-            try:
-                body = PGPContext(pgp_key_public).encrypt_message(body)
-            except Exception:
-                if not content_free:
-                    return False
 
         result = yield tw(db_schedule_email, tid, mail_address, subject, body)
         return result
@@ -429,7 +394,7 @@ class StateClass(ObjectDict, metaclass=Singleton):
         if self.tenants[1].cache.enable_developers_exception_notification:
             delivery_list.append('exceptions@globaleaks.org')
 
-        for mail_address, pgp_key_public in delivery_list:
+        for mail_address in delivery_list:
             mail_body = f"Platform: {self.tenants[tid].cache.name}\nHost: {self.tenants[tid].cache.hostname} ({self.tenants[tid].cache.onionservice})\nVersion: {__version__}\n\n{exception_text}"
 
             # avoid waiting for the notification to send and instead rely on threads to handle it

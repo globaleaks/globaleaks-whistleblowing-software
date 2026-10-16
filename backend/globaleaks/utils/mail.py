@@ -16,6 +16,29 @@ from globaleaks.utils.tls import client_tls_options, new_tls_client_context
 from globaleaks.utils.log import log
 
 
+def is_mail_refused(error):
+    """
+    Tell the answer of a server refusing a mail for its recipient from the
+    failure of the server, that is the one of every other mail.
+
+    A mail is refused by a permanent answer (5xx) given for its recipient,
+    as an address that does not exist. A sender refused (e.g. not allowed,
+    authentication required) is reported with no recipient answered; a
+    temporary answer (4xx, e.g. a limit of the rate or of the quota) and an
+    answer of policy (5.7.x, e.g. relay access denied) are given to every
+    mail: refused one by one, the mails of a server failing for all of them
+    would be tried at every run, holding the pool of the mails of every tenant.
+    """
+    if not isinstance(error, SMTPDeliveryError) or not error.addresses:
+        return False
+
+    for _, code, resp in error.addresses:
+        if not 500 <= code < 600 or resp.lstrip().startswith(b'5.7.'):
+            return False
+
+    return True
+
+
 def mime_mail_build(src_name, src_mail, dest_name, dest_mail, mail_subject, mail_body):
     """
     Prepare the mail headers
@@ -37,6 +60,26 @@ def mime_mail_build(src_name, src_mail, dest_name, dest_mail, mail_subject, mail
     multipart['X-Mailer'] = "fnord"
     multipart.attach(MIMEText(mail_body.encode(), 'plain', 'UTF-8'))
     return BytesIO(multipart.as_bytes())  # pylint: disable=no-member
+
+
+def smtp_prefix(notification, use_smtp2):
+    """
+    Return the prefix of the variables of the server a mail is sent through, or None
+
+    A mail chosen for the secondary server goes through it while it is on, and through the main
+    one otherwise; with the main server off, what it would carry is not sent at all.
+
+    :param notification: The notification configuration, either the tenant cache or its
+                         serialization
+    :param use_smtp2: Whether the mail is one of those chosen for the secondary server
+    """
+    if use_smtp2 and notification.get('smtp2_enabled', False):
+        return 'smtp2_'
+
+    if notification.get('smtp_enabled', True):
+        return 'smtp_'
+
+    return None
 
 
 def describe_smtp_error(error):
