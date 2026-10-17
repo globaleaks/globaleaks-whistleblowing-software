@@ -191,11 +191,11 @@ def db_update_node(session, tid, user_session, request, language):
     antivirus_was_enabled = config.get_val('antivirus_enabled')
     idp_issuer_was = config.get_val('idp_issuer')
 
-    # The mode of a secondary tenant is changed only through the management
-    # of the tenants and the settings of the signup are the ones of the root
-    # tenant: the administrator of a secondary tenant must not change any of them
-    if tid != 1:
-        request = {k: v for k, v in request.items() if k not in ('mode', 'enable_signup', 'rootdomain')}
+    # The identity provider of the primary tenant is how its users log in: while it stays enabled
+    # its configuration is kept, and it changes only once it has been disabled
+    if tid == 1 and config.get_val('idp') and request.get('idp', True):
+        for var in ['idp_issuer', 'idp_client_id', 'idp_provisioning']:
+            request.pop(var, None)
 
     config.update('node', request)
 
