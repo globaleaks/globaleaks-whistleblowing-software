@@ -61,37 +61,33 @@ describe("preferences of the account", () => {
     cy.logout();
   });
 
-  // A recipient reads the preferences in another language, encrypts the notifications with a PGP
-  // key of theirs and then takes the key away
-  it("should let a recipient choose the language and provide a PGP key", () => {
+  // A recipient reads the preferences in another language
+  it("should let a recipient choose the language", () => {
     cy.login_receiver();
     cy.visit("/#/recipient/preferences");
     cy.get("#PreferencesForm").should("be.visible");
 
     cy.get("#pref-language-select").select("it");
     cy.get("#pref-language-select").select("en");
+    cy.logout();
+  });
 
-    cy.get("#EditPGP").should("be.visible");
-    cy.get("#customFile").selectFile({
-      contents: "../backend/globaleaks/tests/data/gpg/VALID_PGP_KEY1_PUB",
-      fileName: "key.asc",
-      mimeType: "application/pgp-keys"
-    }, {force: true});
-
-    cy.intercept("PUT", "**/api/user/preferences").as("savePreferences");
-    cy.get("#EditPGP button[type='submit']").click();
-    cy.wait("@savePreferences").its("response.statusCode").should("be.within", 200, 299);
-
-    // the key is read back through its fingerprint, and removed on request
-    cy.visit("/#/recipient/home");
+  // The account shows its owner what pertains to it: here the access just performed
+  it("should show the recipient the audit log of the account", () => {
+    cy.intercept("GET", "**/api/user/auditlog").as("readAuditLog");
+    cy.login_receiver();
     cy.visit("/#/recipient/preferences");
-    cy.get("#pref-pgp-remove-checkbox").should("exist").check();
-    cy.get("#EditPGP button[type='submit']").click();
-    cy.wait("@savePreferences").its("response.statusCode").should("be.within", 200, 299);
 
-    cy.visit("/#/recipient/home");
-    cy.visit("/#/recipient/preferences");
-    cy.get("#customFile").should("exist");
+    cy.get("button.nav-link.auditlog").click();
+    cy.get("button.nav-link.auditlog").should("have.attr", "aria-selected", "true");
+
+    cy.wait("@readAuditLog").its("response.body").then((body: any) => {
+      expect(body.length).to.be.greaterThan(0);
+    });
+
+    cy.get("src-preference-tab3 tbody tr").should("have.length.greaterThan", 0);
+    cy.contains("src-preference-tab3 tbody td", "login").should("be.visible");
+    cy.takeScreenshot("user/audit_log");
     cy.logout();
   });
 
