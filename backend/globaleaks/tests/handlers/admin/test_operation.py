@@ -6,8 +6,8 @@ from globaleaks.handlers.admin import user as admin_user
 from globaleaks.handlers.admin.operation import AdminOperationHandler
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.jobs import delivery
-from globaleaks.models.config import ConfigFactory, db_get_config_variable, db_set_config_variable, db_get_customizable_keys
-from globaleaks.orm import allow_key_change, tw, transact
+from globaleaks.models.config import ConfigFactory, db_get_config_variable, db_get_customizable_keys, db_set_config_variable
+from globaleaks.orm import allow_key_change, transact, tw
 from globaleaks.models import config
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
@@ -181,7 +181,7 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         # Not a key derived by the client: refused, and not an error
         for password in ['', 'YWJj', 5]:
             yield self.assertFailure(self._test_operation_handler('set_user_password',
-                                                                  {'user_id': self.dummyReceiver_1['id'],
+                                                                  {'user_id': self.dummy_receiver_1['id'],
                                                                    'password': password}),
                                      errors.InputValidationError)
 
@@ -190,11 +190,10 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         # operation must be rejected.
         self.patch(BaseHandler, 'check_confirmation', BaseHandler.real_check_confirmation)
 
-        self.assertRaises(errors.InvalidAuthentication,
-                          self._test_operation_handler,
-                          'set_user_password',
-                          {'user_id': self.dummy_receiver_1['id'],
-                           'password': helpers.VALID_KEY})
+        return self.assertFailure(self._test_operation_handler('set_user_password',
+                                                               {'user_id': self.dummy_receiver_1['id'],
+                                                                'password': helpers.VALID_KEY}),
+                                  errors.InvalidAuthentication)
 
     def test_admin_disable_2fa(self):
         return self._test_operation_handler('disable_2fa',
@@ -216,10 +215,9 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         # operation must be rejected.
         self.patch(BaseHandler, 'check_confirmation', BaseHandler.real_check_confirmation)
 
-        self.assertRaises(errors.InvalidAuthentication,
-                          self._test_operation_handler,
-                          'send_password_reset_email',
-                          {'value': self.dummy_receiver_1['id']})
+        return self.assertFailure(self._test_operation_handler('send_password_reset_email',
+                                                               {'value': self.dummy_receiver_1['id']}),
+                                  errors.InvalidAuthentication)
 
     def test_admin_send_password_reset_email_skips_confirmation_in_management_session(self):
         # A root administrator operating on a secondary tenant through a
@@ -319,11 +317,11 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         # operator holds a key that no longer opens its escrow key
         def clear_escrow_backups(session):
             with allow_key_change(session):
-                session.query(models.User).filter(models.User.id == self.dummyReceiver_1['id']).update(
+                session.query(models.User).filter(models.User.id == self.dummy_receiver_1['id']).update(
                     {'crypto_escrow_bkp1_key': '', 'crypto_escrow_bkp2_key': ''}, synchronize_session=False)
 
-        operations = [('set_user_password', {'user_id': self.dummyReceiver_1['id'], 'password': helpers.VALID_KEY}),
-                      ('send_password_reset_email', {'value': self.dummyReceiver_1['id']})]
+        operations = [('set_user_password', {'user_id': self.dummy_receiver_1['id'], 'password': helpers.VALID_KEY}),
+                      ('send_password_reset_email', {'value': self.dummy_receiver_1['id']})]
 
         for operation, args in operations:
             handler = self.request({'operation': operation, 'args': args}, role='admin',
@@ -437,7 +435,7 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         # The escrow key of the secondary tenant does not hold the key of the
         # operator of the root tenant enabling it: its holders would recover it
         def get_escrow(session):
-            user = session.query(models.User).filter(models.User.id == self.dummyAdmin['id']).one()
+            user = session.query(models.User).filter(models.User.id == self.dummy_admin['id']).one()
             return user.tid, user.crypto_escrow_bkp2_key, db_get_config_variable(session, 2, 'crypto_escrow_pub_key')
 
         tid, bkp2_key, escrow_pub_key = yield tw(get_escrow)
@@ -465,6 +463,38 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
     def test_admin_enable_user_permission_file_upload(self):
         return self._test_operation_handler('enable_user_permission_file_upload')
 
+    @defer.inlineCallbacks
+    def test_admin_credentials_operations_on_a_user_without_key(self):
+        # The escrow key is required only to recover the key of the user:
+        # an operator not holding it can set the password of a user without
+        # a key and send it a password reset link
+        def clear_keys(session):
+            with allow_key_change(session):
+                session.query(models.User).filter(models.User.id == self.dummy_receiver_1['id']).update(
+                    {'crypto_pub_key': '', 'crypto_prv_key': '', 'crypto_bkp_key': '', 'crypto_rec_key': '',
+                     'crypto_escrow_prv_key': '', 'crypto_escrow_bkp1_key': '', 'crypto_escrow_bkp2_key': ''},
+                    synchronize_session=False)
+
+        yield tw(clear_keys)
+
+        for operation, args in [('set_user_password', {'user_id': self.dummy_receiver_1['id'], 'password': helpers.VALID_KEY}),
+                                ('send_password_reset_email', {'value': self.dummy_receiver_1['id']})]:
+            handler = self.request({'operation': operation, 'args': args}, role='admin',
+                                   headers={'x-confirmation': helpers.VALID_CONFIRMATION})
+            handler.session.ek = False
+            yield handler.put()
+
+    @defer.inlineCallbacks
+    def test_admin_toggle_escrow_drops_the_copies_of_the_reports(self):
+        yield self.perform_full_submission_actions()
+        copies = yield get_report_escrow_copies()
+        self.assertTrue(copies and all(copies))
+
+        yield self.disable_the_escrow_of_the_secondary_tenants()
+        yield self._test_operation_handler('toggle_escrow')
+        copies = yield get_report_escrow_copies()
+        self.assertFalse(any(copies))
+
 
 class TestAdminProtectedUsers(helpers.TestHandlerWithPopulatedDB):
     # A freshly initialized database is required so that the protected_users
@@ -487,7 +517,7 @@ class TestAdminProtectedUsers(helpers.TestHandlerWithPopulatedDB):
     @defer.inlineCallbacks
     def test_set_user_password_forbidden_for_protected_user(self):
         # Setting the password of a protected user must be forbidden
-        yield tw(db_set_config_variable, 1, 'protected_users', [self.dummy_receiver_1['id']])
+        helpers.set_protected_users(1, [self.dummy_receiver_1['id']])
 
         yield self.assertFailure(self._test_operation_handler('set_user_password',
                                                              {'user_id': self.dummy_receiver_1['id'],
@@ -497,7 +527,7 @@ class TestAdminProtectedUsers(helpers.TestHandlerWithPopulatedDB):
     @defer.inlineCallbacks
     def test_send_password_reset_email_forbidden_for_protected_user(self):
         # Issuing a password reset link to a protected user must be forbidden
-        yield tw(db_set_config_variable, 1, 'protected_users', [self.dummy_receiver_1['id']])
+        helpers.set_protected_users(1, [self.dummy_receiver_1['id']])
 
         yield self.assertFailure(self._test_operation_handler('send_password_reset_email',
                                                              {'value': self.dummy_receiver_1['id']}),
@@ -634,3 +664,7 @@ class TestResetKey(OperationCase):
                                                                {'value': 'a_variable_that_is_not'},
                                                                tid=2),
                                   errors.InputValidationError)
+
+@transact
+def get_report_escrow_copies(session):
+    return [bkp1 for bkp1, in session.query(models.InternalTip.crypto_escrow_bkp1_key)]

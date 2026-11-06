@@ -11,7 +11,7 @@ from globaleaks.rekeying import db_pq_user_key, db_rekey_user, enqueue_user
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.state import State
-from globaleaks.transactions import db_get_user
+from globaleaks.transactions import db_escrow_key, db_get_user
 from globaleaks.utils.crypto import GCE, sha256
 from globaleaks.utils.fs import directory_traversal_check, srm
 from globaleaks.utils.utility import datetime_now, shield
@@ -102,15 +102,18 @@ def change_password(session, tid, user_session, new_password, current_password):
 
         user.crypto_prv_key = GCE.symmetric_encrypt_b64(key, cc)
 
-        root_config = models.config.ConfigFactory(session, 1)
-        crypto_escrow_pub_key_tenant_1 = root_config.get_val('crypto_escrow_pub_key')
-        if crypto_escrow_pub_key_tenant_1:
-            user.crypto_escrow_bkp1_key = GCE.asymmetric_encrypt_b64(crypto_escrow_pub_key_tenant_1, cc)
+        db_escrow_key(session, tid, user, cc)
 
-        if tid != 1:
-            crypto_escrow_pub_key_tenant_n = config.get_val('crypto_escrow_pub_key')
-            if crypto_escrow_pub_key_tenant_n:
-                user.crypto_escrow_bkp2_key = GCE.asymmetric_encrypt_b64(crypto_escrow_pub_key_tenant_n, cc)
+    reset_token = user_session.properties.get('reset_token')
+    if reset_token:
+        filepath = os.path.abspath(os.path.join(State.settings.ramdisk_path, sha256(reset_token).decode()))
+        directory_traversal_check(State.settings.ramdisk_path, filepath)
+        srm(filepath)
+        del user_session.properties['reset_token']
+
+    # Once the forced/reset change is performed the session is no longer exempt
+    # from confirmation: a subsequent voluntary change must prove the credential.
+    user_session.properties.pop('password_change_needed', None)
 
     db_log(session, tid=tid, type='change_password', user_id=user.id, object_id=user.id)
 

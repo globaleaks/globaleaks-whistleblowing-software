@@ -21,6 +21,7 @@ from globaleaks.orm import db_get, db_log, db_write_lock, transact
 from globaleaks.rekeying import db_pq_tip_key
 from globaleaks.rest import errors, requests
 from globaleaks.state import State
+from globaleaks.transactions import db_escrow_key
 from globaleaks.utils.crypto import sha256, sha512, GCE
 from globaleaks.utils.json import JSONEncoder
 from globaleaks.utils.utility import get_expiration, datetime_null, parse_iso8601
@@ -1096,13 +1097,11 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
 
     # Evaluate if the whistleblower tip should be encrypted
     if crypto_is_available:
-        itip.crypto_tip_pub_key = crypto_tip_pub_key
-        itip.crypto_pub_key = crypto_pub_key
-        itip.crypto_prv_key = GCE.symmetric_encrypt_b64(key, user_session.cc)
-        itip.crypto_tip_prv_key = tip_keys[None]
-
-    # The answers and the files are encrypted in copies: the transaction may be performed again
-    answers = dict(answers)
+        crypto_tip_prv_key, itip.crypto_tip_pub_key = GCE.generate_keypair()
+        itip.crypto_pub_key = PrivateKey(user_session.cc, Base64Encoder).public_key.encode(Base64Encoder)
+        itip.crypto_prv_key = Base64Encoder.encode(GCE.symmetric_encrypt(key, user_session.cc))
+        itip.crypto_tip_prv_key = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_pub_key, crypto_tip_prv_key))
+        db_escrow_key(session, tid, itip, crypto_tip_prv_key)
 
     # Apply special handling to the whistleblower identity question
     identity_provided = False
