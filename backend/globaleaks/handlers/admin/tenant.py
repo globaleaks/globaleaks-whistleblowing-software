@@ -1,6 +1,5 @@
 # -*- coding: UTF-8
 import json
-from nacl.encoding import Base64Encoder
 from sqlalchemy import and_, func, or_
 from twisted.internet.defer import inlineCallbacks
 
@@ -25,7 +24,8 @@ from globaleaks.models.config_desc import ConfigDescriptor
 from globaleaks.models.exchanges import db_forget_exchanges
 from globaleaks.models.config import db_get_configs, db_get_pid, db_get_pid_by_profile, \
     db_get_profile_children, db_get_config_variable, db_get_signup_profile, db_set_config_variable
-from globaleaks.orm import db_del, db_get, db_log, transact, tw
+from globaleaks.orm import db_del, db_get, db_log, db_write_lock, transact, tw
+from globaleaks.rekeying import db_pq_escrow_key
 from globaleaks.rest import errors, requests
 from globaleaks.utils.crypto import GCE
 from globaleaks.utils.log import log
@@ -83,12 +83,37 @@ def db_subdomain_in_use(session, subdomain, excluded_tids=None):
     return session.query(query.exists()).scalar()
 
 
-def db_create(session, desc, is_tenant = True, **kwargs):
+def db_reserve_tenant_id(session):
+    """
+    Reserve the id of a site to be created: the counter of the root tenant
+    giving the ids is advanced under the write lock.
+
+    :param session: An ORM session
+    :return: The id to be passed to db_create
+    """
+    db_write_lock(session)
+
+    id_key, tid = get_tenant_id(session, True, False)
+
+    tenant_id = calculate_tenant_id(tid, False)
+
+    db_set_config_variable(session, 1, id_key, tenant_id)
+
+    return tenant_id
+
+
+def db_create(session, desc, is_tenant = True, tid=None, **kwargs):
+    """
+    :param tid: The id reserved with db_reserve_tenant_id, None to take the next one
+    """
     is_profile = kwargs.get('is_profile', False)
 
-    id_key, tid = get_tenant_id(session, is_tenant, is_profile)
+    id_key = None
+    tenant_id = tid
+    if tenant_id is None:
+        id_key, tid = get_tenant_id(session, is_tenant, is_profile)
 
-    tenant_id = calculate_tenant_id(tid, is_profile)
+        tenant_id = calculate_tenant_id(tid, is_profile)
 
     t = models.Tenant()
     t.id = tenant_id
@@ -113,7 +138,7 @@ def db_create(session, desc, is_tenant = True, **kwargs):
             db_set_config_variable(session, t.id, 'default_language', language)
 
         if t.id == 1:
-            db_set_config_variable(session, 1, id_key, t.id)
+            db_set_config_variable(session, 1, 'counter_tenants', t.id)
             db_load_defaults(session)
             key, cert = gen_selfsigned_certificate()
             db_set_config_variable(session, 1, 'https_selfsigned_key', key)
@@ -141,7 +166,9 @@ def db_create(session, desc, is_tenant = True, **kwargs):
 
     db_initialize_tenant_submission_statuses(session, t.id)
 
-    db_set_config_variable(session, 1, id_key, t.id)
+    if id_key is not None:
+        db_set_config_variable(session, 1, id_key, t.id)
+
     db_set_config_variable(session, t.id, 'name', desc['name'])
 
     return t
@@ -325,7 +352,6 @@ def db_wizard_user(session, tid, request, prefix, role, language):
     desc['role'] = role
     desc['profile_id'] = request.get(f'{prefix}_profile_id', '')
     desc['idp_id'] = request.get('idp_id', '')
-    desc['pgp_key_remove'] = False
     desc = desc | user_permissions
 
     user = db_create_user(session, tid, None, desc, language)
@@ -334,43 +360,37 @@ def db_wizard_user(session, tid, request, prefix, role, language):
     return user
 
 
-def db_wizard_keys(node, root_tenant_node, tid, encryption, escrow):
+def db_wizard_keys(session, node, root_tenant_node, tid, encryption, escrow):
     """
-    Generate the statistical key of a site and, with the escrow, its escrow key, keeping a recovery
-    copy of the statistical key encrypted to the escrow key
+    Generate, with the escrow, the escrow key of a site. The statistical key is not generated here:
+    it is born with the first analyst of the site, who holds it with the analysts after them
 
+    :param session: An ORM session
     :param node: The configuration of the site
     :param root_tenant_node: The configuration of the root site
     :param tid: A tenant ID
     :param encryption: Whether the site encrypts
     :param escrow: Whether the site holds an escrow key
-    :return: The statistical private key, the escrow private key and the escrow public key
+    :return: The escrow private key and the escrow public key
     """
-    crypto_stat_prv_key = ""
     crypto_escrow_prv_key = ""
     crypto_escrow_pub_key = ""
 
-    if encryption:
-        crypto_stat_prv_key, crypto_stat_pub_key = GCE.generate_keypair()
-        node.set_val('crypto_stat_pub_key', crypto_stat_pub_key)
-
     if encryption and escrow:
-        crypto_escrow_prv_key, crypto_escrow_pub_key = GCE.generate_keypair()
+        crypto_escrow_prv_key, crypto_escrow_pub_key = GCE.generate_keypair(pq=db_pq_escrow_key(session, tid))
 
         node.set_val('crypto_escrow_pub_key', crypto_escrow_pub_key)
 
-        node.set_val('crypto_stat_prv_key', Base64Encoder.encode(GCE.asymmetric_encrypt(crypto_escrow_pub_key, crypto_stat_prv_key)))
-
         if tid != 1 and root_tenant_node.get_val('crypto_escrow_pub_key'):
-            node.set_val('crypto_escrow_prv_key', Base64Encoder.encode(GCE.asymmetric_encrypt(root_tenant_node.get_val('crypto_escrow_pub_key'), crypto_escrow_prv_key)))
+            node.set_val('crypto_escrow_prv_key', GCE.asymmetric_encrypt_b64(root_tenant_node.get_val('crypto_escrow_pub_key'), crypto_escrow_prv_key))
 
-    return crypto_stat_prv_key, crypto_escrow_prv_key, crypto_escrow_pub_key
+    return crypto_escrow_prv_key, crypto_escrow_pub_key
 
 
 def db_wizard_admin(session, tid, request, language, node, encryption, escrow,
-                    crypto_stat_prv_key, crypto_escrow_prv_key, crypto_escrow_pub_key):
+                    crypto_escrow_prv_key, crypto_escrow_pub_key):
     """
-    Create the first administrator of a site, holder of the escrow key and of the statistical key
+    Create the first administrator of a site, holder of the escrow key
 
     :param session: An ORM session
     :param tid: A tenant ID
@@ -379,7 +399,6 @@ def db_wizard_admin(session, tid, request, language, node, encryption, escrow,
     :param node: The configuration of the site
     :param encryption: Whether the site encrypts
     :param escrow: Whether the site holds an escrow key
-    :param crypto_stat_prv_key: The statistical private key of the site
     :param crypto_escrow_prv_key: The escrow private key of the site
     :param crypto_escrow_pub_key: The escrow public key of the site
     """
@@ -387,12 +406,7 @@ def db_wizard_admin(session, tid, request, language, node, encryption, escrow,
 
     if encryption and escrow:
         node.set_val('crypto_escrow_pub_key', crypto_escrow_pub_key)
-        admin_user.crypto_escrow_prv_key = Base64Encoder.encode(GCE.asymmetric_encrypt(admin_user.crypto_pub_key, crypto_escrow_prv_key))
-
-    # The first admin always becomes a holder of the statistical key so that
-    # it can be propagated to every other admin/analyst (escrow independent)
-    if encryption and admin_user.crypto_pub_key:
-        admin_user.crypto_global_stat_prv_key = Base64Encoder.encode(GCE.asymmetric_encrypt(admin_user.crypto_pub_key, crypto_stat_prv_key))
+        admin_user.crypto_escrow_prv_key = GCE.asymmetric_encrypt_b64(admin_user.crypto_pub_key, crypto_escrow_prv_key)
 
 
 def db_wizard_channels(session, tid, node, request, receiver_user, language):
@@ -493,12 +507,12 @@ def db_wizard(session, tid, hostname, request):
     if tid == 1 and not is_ip_address(hostname):
        node.set_val('hostname', hostname)
 
-    crypto_stat_prv_key, crypto_escrow_prv_key, crypto_escrow_pub_key = \
-        db_wizard_keys(node, root_tenant_node, tid, encryption, escrow)
+    crypto_escrow_prv_key, crypto_escrow_pub_key = \
+        db_wizard_keys(session, node, root_tenant_node, tid, encryption, escrow)
 
     if not request['skip_admin_account_creation']:
         db_wizard_admin(session, tid, request, language, node, encryption, escrow,
-                        crypto_stat_prv_key, crypto_escrow_prv_key, crypto_escrow_pub_key)
+                        crypto_escrow_prv_key, crypto_escrow_pub_key)
 
     receiver_user = None
     if not request['skip_recipient_account_creation']:
@@ -687,7 +701,8 @@ def import_tenant_content(session, tid, content):
                     'var_name': config['var_name'],
                     'value': config['value']}
                    for config in config_vars.get('configs', [])
-                   if config['var_name'] != 'uuid']
+                   # The escrow key of a site is its own, written only by the operations verifying it
+                   if config['var_name'] != 'uuid' and config['var_name'] not in ESCROW_CONFIG]
 
     config_lang_data = [{'tid': tid,
                          'lang': lang.get('lang'),
@@ -854,6 +869,11 @@ class TenantCollection(BaseHandler):
         request = self.validate_request(raw_content, requests.AdminTenantDesc)
         is_profile = content.get('is_profile', False)
         t = yield create_and_initialize(request, is_profile=is_profile)
+
+        # Only the new site is loaded, and not all of them once more
+        if t and not is_profile:
+            self.invalidate_cache_tid = t['id']
+
         return t
 
 
@@ -866,12 +886,13 @@ class TenantDetach(BaseHandler):
     root_tenant_only = True
     invalidate_cache = True
 
+    @inlineCallbacks
     def put(self, tid):
         # The site loses for good the exchanges addressed to its profile: like its deletion, it is
         # done on the credentials of whoever asks for it
-        self.check_confirmation()
+        yield self.check_confirmation()
 
-        return tw(db_detach_from_profile, int(tid), self.session.user_id)
+        yield tw(db_detach_from_profile, int(tid), self.session.user_id)
 
 
 class TenantInstance(BaseHandler):
@@ -890,7 +911,14 @@ class TenantInstance(BaseHandler):
         request = self.validate_request(self.request.content.read(),
                                         requests.AdminTenantDesc)
 
-        return update(int(tid), request, self.request.language)
+        tid = int(tid)
+
+        # Only the site updated is refreshed, and not all of them; a profile is inherited by the
+        # sites naming it, refreshed with it
+        if tid < DEFAULT_PROFILE_ID:
+            self.invalidate_cache_tid = tid
+
+        return update(tid, request, self.request.language)
 
     @inlineCallbacks
     def delete(self, tid):
@@ -902,7 +930,7 @@ class TenantInstance(BaseHandler):
         # A site holds reports and accounts, and deleting it asks for the credentials of whoever
         # does it; a profile holds neither, and is deleted on the word of the dialog alone
         if tid < DEFAULT_PROFILE_ID:
-            self.check_confirmation()
+            yield self.check_confirmation()
 
         profile_mapped_status = yield is_profile_mapped(tid)
         if profile_mapped_status:
@@ -918,6 +946,11 @@ class TenantInstance(BaseHandler):
                  self.session,
                  tid,
                  check)
+
+        # The site deleted is unloaded with no need to refresh all the others; a profile is
+        # inherited by the sites naming it, refreshed with it
+        if tid < DEFAULT_PROFILE_ID:
+            self.invalidate_cache_tid = tid
 
 
 def db_delete_tenant(session, request_tid, user_session, tid, check):

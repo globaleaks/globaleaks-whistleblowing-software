@@ -843,6 +843,28 @@ def _db_tip_key_copies(session, itip):
     return ret
 
 
+def _db_tip_service_copies(session, itip):
+    """
+    Return the copies of the key of a report held by no party having access
+    to it, as {attribute of the report: public key it is encrypted for}: the
+    escrow backups, for the escrow keys of the root tenant and of the tenant
+    of the report, and the copy for the statistical key of its tenant
+    """
+    ret = {}
+
+    for attr, tid, key in (('crypto_escrow_bkp1_key', 1, 'crypto_escrow_pub_key'),
+                           ('crypto_escrow_bkp2_key', itip.tid, 'crypto_escrow_pub_key'),
+                           ('crypto_stat_tip_prv_key', itip.tid, 'crypto_stat_pub_key')):
+        if not getattr(itip, attr):
+            continue
+
+        pub_key = ConfigFactory(session, tid).get_val(key)
+        if pub_key:
+            ret[attr] = pub_key
+
+    return ret
+
+
 def _db_get_tip_prv_key(session, itip, source):
     """
     Decrypt the key of a report with the key of one of the parties having access to it
@@ -927,7 +949,10 @@ def prepare_tip_rekey(session, itip_id, source):
         'new_prv_key': new_prv_key,
         'new_pub_key': new_pub_key,
         'copies': {_copy_id(obj): (_str(obj.crypto_tip_prv_key), _str(pub_key), GCE.asymmetric_encrypt_b64(pub_key, new_prv_key))
-                   for obj, _, pub_key in _db_tip_key_copies(session, itip)}
+                   for obj, _, pub_key in _db_tip_key_copies(session, itip)},
+        # {attribute: (copy read, public key, copy of the upgraded key)}
+        'service_copies': {attr: (_str(getattr(itip, attr)), _str(pub_key), GCE.asymmetric_encrypt_b64(pub_key, new_prv_key))
+                           for attr, pub_key in _db_tip_service_copies(session, itip).items()}
     })
 
     return ret
@@ -1022,8 +1047,16 @@ def apply_tip_rekey(session, itip_id, prepared):
        any((_str(obj.crypto_tip_prv_key), _str(pub_key)) != prepared['copies'][k][:2] for k, (obj, pub_key) in copies.items()):
         raise TipChanged
 
+    service_copies = _db_tip_service_copies(session, itip)
+    if set(service_copies) != set(prepared['service_copies']) or \
+       any((_str(getattr(itip, attr)), _str(pub_key)) != prepared['service_copies'][attr][:2] for attr, pub_key in service_copies.items()):
+        raise TipChanged
+
     for k, (obj, _) in copies.items():
         obj.crypto_tip_prv_key = prepared['copies'][k][2]
+
+    for attr in service_copies:
+        setattr(itip, attr, prepared['service_copies'][attr][2])
 
     # The upgrade, performed with the private key verified against the
     # public key, replaces the public key

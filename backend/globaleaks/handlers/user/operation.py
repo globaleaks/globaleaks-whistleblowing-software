@@ -6,8 +6,8 @@ from twisted.internet.threads import deferToThread
 
 from globaleaks import models
 from globaleaks.handlers.operation import OperationHandler
-from globaleaks.orm import db_log, db_write_lock, transact
-from globaleaks.rekeying import db_pq_user_key, db_rekey_user, enqueue_user
+from globaleaks.handlers.user import db_check_statistical_key, db_reconcile_statistical_key
+from globaleaks.orm import db_log, transact
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.state import State
@@ -103,6 +103,9 @@ def change_password(session, tid, user_session, new_password, current_password):
         user.crypto_prv_key = GCE.symmetric_encrypt_b64(key, cc)
 
         db_escrow_key(session, tid, user, cc)
+
+        db_reconcile_statistical_key(session, tid, user, cc)
+        db_check_statistical_key(session, tid)
 
     reset_token = user_session.properties.get('reset_token')
     if reset_token:

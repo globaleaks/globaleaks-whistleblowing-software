@@ -25,9 +25,16 @@ them, feature by feature:
   their defaults.
 - Question types: the questions of the types email and number, that no client
   ever rendered, become inputboxes validated as an email address or a number.
-- Escrow of the reports: like the key of an account, the key of a report is
-  kept encrypted to the escrow keys of the root site and of its site; the
-  reports already filed take no copy, as the platform never holds their keys.
+- Keys of the reports: the key of a report is kept encrypted, beside the
+  copies of the whistleblower and of the recipients, to the escrow keys of the
+  root site and of its site and to the statistical key of its site; the
+  statistics read the answers of a report through the latter and count the
+  questions statistical at the time they are computed. The reports carry no
+  such copies yet: they take them when the whistleblower or a recipient opens
+  them.
+- Statistical key: as it opens the reports, it is held by the analysts and
+  the escrow alone. The other accounts give it back; a site where nobody holds
+  it any more forgets it, and its first analyst gives it a new one.
 - Redaction log: the entries of the audit log recording a change of the
   temporary redaction name the redaction it replaced by its correct key.
 """
@@ -331,6 +338,10 @@ class MigrationScript(MigrationBase):
             new_obj.idp_id = ''
             new_obj.crypto_support_prv_key = ''
 
+            # The statistical key is held by the analysts alone
+            if new_obj.role != EnumUserRole.analyst.name:
+                new_obj.crypto_global_stat_prv_key = ''
+
             profile = UserProfile()
             profile.id = old_obj.id
             profile.tid = old_obj.tid
@@ -536,6 +547,22 @@ class MigrationScript(MigrationBase):
                 data['old_temporary_redaction'] = data.pop('old_remporary_redaction')
                 entry.data = data
 
+    def migrate_statistical_keys(self):
+        """
+        A site whose statistical key no analyst holds and the escrow does not keep forgets it: its
+        first analyst gives it a new one
+        """
+        config_model, user_model = self.model_to['Config'], self.model_to['User']
+
+        holders = {tid for tid, key in self.session_new.query(user_model.tid, user_model.crypto_global_stat_prv_key) if key}
+
+        escrowed = {c.tid for c in self.session_new.query(config_model).filter(config_model.var_name == 'crypto_stat_prv_key') if c.value}
+
+        for config in self.session_new.query(config_model).filter(config_model.var_name == 'crypto_stat_pub_key',
+                                                                   config_model.tid < tenant.DEFAULT_PROFILE_ID):
+            if config.value and config.tid not in holders and config.tid not in escrowed:
+                config.value = ''
+
     def epilogue(self):
         tenant.db_create(self.session_new, {'active': False, 'mode': 'default', 'profile': 'default', 'name': 'GLOBALEAKS', 'subdomain': ''}, False)
         self.entries_count['SubmissionStatus'] += 3
@@ -558,3 +585,5 @@ class MigrationScript(MigrationBase):
         self.migrate_additional_questionnaires()
 
         self.migrate_redaction_logs()
+
+        self.migrate_statistical_keys()

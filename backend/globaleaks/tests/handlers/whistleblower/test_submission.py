@@ -2,8 +2,6 @@ import sqlite3
 import threading
 from types import SimpleNamespace
 
-from nacl.encoding import Base64Encoder
-from nacl.public import PrivateKey
 from twisted.internet.defer import inlineCallbacks
 from twisted.trial import unittest
 
@@ -14,6 +12,7 @@ from globaleaks.jobs import delivery
 from globaleaks.orm import transact
 from globaleaks.rest import errors
 from globaleaks.models.config import db_set_config_variable
+from globaleaks.settings import Settings
 from globaleaks.tests import helpers
 from globaleaks.transactions import db_escrow_key
 from globaleaks.utils.crypto import GCE
@@ -34,7 +33,7 @@ def inject_legacy_receipt_report(session, context_id):
 @transact
 def get_escrow_copies_of_the_last_report(session):
     itip = session.query(models.InternalTip).order_by(models.InternalTip.progressive.desc()).first()
-    return itip.crypto_tip_pub_key, itip.crypto_escrow_bkp1_key, itip.crypto_escrow_bkp2_key
+    return itip.crypto_tip_pub_key, itip.crypto_escrow_bkp1_key, itip.crypto_escrow_bkp2_key, itip.crypto_stat_tip_prv_key
 
 
 @transact
@@ -46,8 +45,7 @@ def escrow_on_secondary_site(session, escrow_pub_key, prv_key):
 
 
 def escrowed_public_key(escrow_prv_key, copy):
-    prv_key = GCE.asymmetric_decrypt(escrow_prv_key, Base64Encoder.decode(copy))
-    return PrivateKey(prv_key, Base64Encoder).public_key.encode(Base64Encoder)
+    return GCE.get_public_key(GCE.asymmetric_decrypt_b64(escrow_prv_key, copy))
 
 
 @transact
@@ -798,7 +796,7 @@ class TestSubmission(helpers.TestHandlerWithPopulatedDB):
         repeated one waits for the lock: checked only before the lock, a
         second report was created
         """
-        self.submission_desc = yield self.get_dummy_submission(self.dummyContext['id'])
+        self.submission_desc = yield self.get_dummy_submission(self.dummy_context['id'])
         handler = self.request(self.submission_desc, role='whistleblower')
         yield handler.post()
         report_id = handler.session.user_id
@@ -845,7 +843,7 @@ class TestSubmission(helpers.TestHandlerWithPopulatedDB):
         # The client lost the response to the submission and sends it again,
         # with the same receipt: refused by the uniqueness of the receipt, it
         # failed and the whistleblower was left without knowing of the report
-        self.submission_desc = yield self.get_dummy_submission(self.dummyContext['id'])
+        self.submission_desc = yield self.get_dummy_submission(self.dummy_context['id'])
         handler = self.request(self.submission_desc, role='whistleblower')
         yield handler.post()
         report_id = handler.session.user_id
@@ -982,9 +980,17 @@ class TestSubmission(helpers.TestHandlerWithPopulatedDB):
         self.submission_desc = yield self.get_dummy_submission(self.dummy_context['id'])
         yield self.create_submission(self.submission_desc)
 
-        pub_key, bkp1, bkp2 = yield get_escrow_copies_of_the_last_report()
+        pub_key, bkp1, bkp2, _ = yield get_escrow_copies_of_the_last_report()
         self.assertEqual(escrowed_public_key(helpers.ESCROW_PRV_KEY, bkp1), pub_key.encode())
         self.assertEqual(bkp2, '')
+
+    @inlineCallbacks
+    def test_the_key_of_the_report_is_kept_for_the_statistical_key(self):
+        self.submission_desc = yield self.get_dummy_submission(self.dummy_context['id'])
+        yield self.create_submission(self.submission_desc)
+
+        pub_key, _, _, stat_copy = yield get_escrow_copies_of_the_last_report()
+        self.assertEqual(escrowed_public_key(helpers.STAT_PRV_KEY, stat_copy), pub_key.encode())
 
     @inlineCallbacks
     def test_a_report_of_a_secondary_site_is_escrowed_to_both_sites(self):

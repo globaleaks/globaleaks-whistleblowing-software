@@ -8,9 +8,6 @@ from datetime import datetime
 
 from nacl.encoding import Base64Encoder
 from nacl.exceptions import CryptoError
-from twisted.internet.defer import inlineCallbacks
-from nacl.public import PrivateKey
-from sqlalchemy.orm import aliased
 
 
 from globaleaks import models
@@ -21,7 +18,7 @@ from globaleaks.orm import db_get, db_log, db_write_lock, transact
 from globaleaks.rekeying import db_pq_tip_key
 from globaleaks.rest import errors, requests
 from globaleaks.state import State
-from globaleaks.transactions import db_escrow_key
+from globaleaks.transactions import db_escrow_key, db_stat_key
 from globaleaks.utils.crypto import sha256, sha512, GCE
 from globaleaks.utils.json import JSONEncoder
 from globaleaks.utils.utility import get_expiration, datetime_null, parse_iso8601
@@ -54,119 +51,22 @@ def index_answers(answers, parent_index='', depth=0):
 
 
 def decrypt_hashes(tip_key, holder, prefix=''):
+    """
+    Decrypt, in place, the fingerprints of a datum of a report: encrypted with
+    the content key of the report or, for the data written without it, to
+    its public key
+    """
     for k in [prefix + 'hash_sha256', prefix + 'hash_sha512']:
         if holder.get(k):
             with contextlib.suppress(CryptoError, ValueError):
-                holder[k] = GCE.asymmetric_decrypt(tip_key, Base64Encoder.decode(holder[k].encode())).decode()
-
-
-def _entry_is_option_selected(flag):
-    return flag is True or (isinstance(flag, str) and flag.strip().lower() == 'true')
-
-
-def _extract_entry_answer_value(field_type, entry):
-    if field_type == 'checkbox':
-        # A checkbox answer has no single 'value': each option is stored as a
-        # separate flag keyed by its option id (bool True or the string 'True').
-        return [option_id for option_id, flag in entry.items()
-                if re.match(requests.uuid_regexp, option_id) and _entry_is_option_selected(flag)]
-
-    return entry.get('value')
-
-
-def _collect_answer_entries(answer_map):
-    """
-    Collect the first entry of every field answered, at any depth
-
-    :param answer_map: The answers of a questionnaire
-    :return: The first entry of each field, by field id
-    """
-    collected = {}
-    if not isinstance(answer_map, dict):
-        return collected
-
-    for field_id, entries in answer_map.items():
-        if not re.match(requests.uuid_regexp, field_id) or not isinstance(entries, list) or not entries:
-            continue
-
-        first_entry = entries[0]
-        if isinstance(first_entry, dict):
-            collected[field_id] = first_entry
-            collected.update(_collect_answer_entries(first_entry))
-
-    return collected
-
-
-def _db_get_statistical_fields(session, tid, field_ids):
-    """
-    Describe some fields by what makes them statistical: their own flag and, for a choice
-    referencing a template, the flag of the template
-
-    :param session: An ORM session
-    :param tid: A tenant ID
-    :param field_ids: The fields
-    :return: The description of each field, by field id
-    """
-    template_field = aliased(models.Field)
-    rows = session.query(models.Field.id, models.Field.type, models.Field.template_id, models.Field.instance, models.Field.statistical, template_field.statistical) \
-                  .outerjoin(template_field, template_field.id == models.Field.template_id) \
-                  .filter(models.Field.tid.in_({1, tid}), models.Field.id.in_(field_ids)) \
-                  .all()
-
-    return {field_id: {'type': field_type, 'template_id': template_id, 'instance': instance, 'field_statistical': field_statistical, 'template_statistical': template_statistical}
-            for field_id, field_type, template_id, instance, field_statistical, template_statistical in rows}
-
-
-def _statistical_answer(field_data, entry):
-    """
-    Return the statistical value of an answer and the template it counts for too, if any
-
-    :param field_data: The description of the field answered
-    :param entry: The answer
-    :return: The value, None when the answer is not statistical, and the template
-    """
-    is_template_choice = (field_data['type'] in models.STATISTICAL_CHOICE_TYPES and field_data['instance'] == 'reference' and field_data['template_id'])
-    counts_for_template = is_template_choice and bool(field_data['template_statistical'])
-    if not (bool(field_data['field_statistical']) or counts_for_template):
-        return None, None
-
-    answer_value = _extract_entry_answer_value(field_data['type'], entry)
-    if answer_value in (None, '', []):
-        return None, None
-
-    return answer_value, field_data['template_id'] if counts_for_template else None
-
-
-def extract_statistical_data(session, tid:int, answers:dict):
-    answer_entries = _collect_answer_entries(answers)
-    if not answer_entries:
-        return {}
-
-    statistical_fields_by_id = _db_get_statistical_fields(session, tid, list(answer_entries.keys()))
-
-    answers_dict = dict()
-    for k, entry in answer_entries.items():
-        field_data = statistical_fields_by_id.get(k)
-        if field_data is None:
-            continue
-
-        answer_value, template_id = _statistical_answer(field_data, entry)
-        if answer_value is None:
-            continue
-
-        answers_dict[k] = answer_value
-
-        if template_id:
-            answers_dict.setdefault(f'template:{template_id}', answer_value)
-
-    return answers_dict
+                holder[k] = GCE.asymmetric_decrypt_b64(tip_key, holder[k]).decode()
 
 
 def _decrypt_value(tip_key, value):
     """
-    Decrypt one datum of a report, encrypted to the key of the report
+    Decrypt one datum of the content of a report, encrypted with the key of the report
     """
-    return GCE.asymmetric_decrypt(tip_key, Base64Encoder.decode(value.encode())).decode()
+    return GCE.content_decrypt_b64(tip_key, value).decode()
 
 
 def _decrypt_keys(tip_key, obj, keys):
@@ -213,8 +113,9 @@ def _decrypt_tip_receipt(tip_key, tip):
     if not tip['data'].get('receipt'):
         return
 
+    # Encrypted to the public key of the report by the site that issued it
     with contextlib.suppress(CryptoError, ValueError):
-        tip['data']['receipt'] = _decrypt_value(tip_key, tip['data']['receipt'])
+        tip['data']['receipt'] = GCE.asymmetric_decrypt_b64(tip_key, tip['data']['receipt']).decode()
         decrypt_hashes(tip_key, tip['data'], 'receipt_')
 
 
@@ -230,7 +131,7 @@ def _decrypt_tip_identity_access_request(tip_key, tip):
             continue
 
         with contextlib.suppress(CryptoError, ValueError):
-            tip['iar'][k] = GCE.asymmetric_decrypt(tip_key, Base64Encoder.decode(tip['iar'][k])).decode()
+            tip['iar'][k] = _decrypt_value(tip_key, tip['iar'][k])
 
 
 def _decrypt_tip_attachments(tip_key, tip):
@@ -238,14 +139,20 @@ def _decrypt_tip_attachments(tip_key, tip):
     Decrypt the metadata of the attachments of a report
     """
     for x in tip['wbfiles'] + tip['rfiles']:
-        _decrypt_keys(tip_key, x, ['name', 'description', 'type', 'size', 'hash_sha256', 'hash_sha512'])
+        _decrypt_keys(tip_key, x, ['name', 'description', 'type', 'size'])
+        decrypt_hashes(tip_key, x)
 
         if x.get('size'):
             x['size'] = int(x['size'])
 
 
-def decrypt_tip(user_key, tip_prv_key, tip):
-    tip_key = GCE.asymmetric_decrypt(user_key, tip_prv_key)
+def decrypt_tip(user_key, tip_prv_key, tip, tip_key=None):
+    """
+    :param tip_prv_key: The copy of the key of the report held by the user
+    :param tip_key: The key of the report, if already decrypted by the caller
+    """
+    if tip_key is None:
+        tip_key = GCE.asymmetric_decrypt_b64(user_key, tip_prv_key)
 
     _decrypt_keys(tip_key, tip, ['label'])
 
@@ -258,16 +165,22 @@ def decrypt_tip(user_key, tip_prv_key, tip):
     _decrypt_tip_identity_access_request(tip_key, tip)
 
     for x in tip['comments']:
-        _decrypt_keys(tip_key, x, ['content', 'hash_sha256', 'hash_sha512'])
+        _decrypt_keys(tip_key, x, ['content'])
+        decrypt_hashes(tip_key, x)
 
     _decrypt_tip_attachments(tip_key, tip)
 
     return tip
 
 
-def data_hashes(value, crypto_tip_pub_key=''):
+def data_hashes(value, crypto_tip_pub_key='', crypto_tip_prv_key=None):
     """
     The fingerprints of a datum of a report, computed on the value as it was
+
+    :param crypto_tip_pub_key: The public key of the report, if encrypted
+    :param crypto_tip_prv_key: The key of the report, when available: the fingerprints are
+                               encrypted with its content key as the content of the report
+                               (see GCE.content_encrypt), otherwise to its public key
     """
     if value is None:
         return '', ''
@@ -280,11 +193,15 @@ def data_hashes(value, crypto_tip_pub_key=''):
     if not crypto_tip_pub_key:
         return hash_sha256.decode(), hash_sha512.decode()
 
-    return Base64Encoder.encode(GCE.asymmetric_encrypt(crypto_tip_pub_key, hash_sha256)).decode(), \
-           Base64Encoder.encode(GCE.asymmetric_encrypt(crypto_tip_pub_key, hash_sha512)).decode()
+    if crypto_tip_prv_key is not None:
+        return GCE.content_encrypt_b64(crypto_tip_pub_key, hash_sha256, crypto_tip_prv_key), \
+               GCE.content_encrypt_b64(crypto_tip_pub_key, hash_sha512, crypto_tip_prv_key)
+
+    return GCE.asymmetric_encrypt_b64(crypto_tip_pub_key, hash_sha256), \
+           GCE.asymmetric_encrypt_b64(crypto_tip_pub_key, hash_sha512)
 
 
-def db_set_internaltip_answers(session, itip_id, questionnaire_id, questionnaire_hash, answers, stat_answers, date=None, plaintext=None, crypto_tip_pub_key=''):
+def db_set_internaltip_answers(session, itip_id, questionnaire_id, questionnaire_hash, answers, date=None, plaintext=None, crypto_tip_pub_key='', crypto_tip_prv_key=None):
     x = session.query(models.InternalTipAnswers) \
                .filter(models.InternalTipAnswers.internaltip_id == itip_id,
                        models.InternalTipAnswers.questionnaire_hash == questionnaire_hash).one_or_none()
@@ -297,8 +214,7 @@ def db_set_internaltip_answers(session, itip_id, questionnaire_id, questionnaire
     ita.questionnaire_id = questionnaire_id
     ita.questionnaire_hash = questionnaire_hash
     ita.answers = answers
-    ita.stat_answers = stat_answers
-    ita.hash_sha256, ita.hash_sha512 = data_hashes(answers if plaintext is None else plaintext, crypto_tip_pub_key)
+    ita.hash_sha256, ita.hash_sha512 = data_hashes(answers if plaintext is None else plaintext, crypto_tip_pub_key, crypto_tip_prv_key)
 
     if date:
         ita.creation_date = date
@@ -308,7 +224,7 @@ def db_set_internaltip_answers(session, itip_id, questionnaire_id, questionnaire
     return ita
 
 
-def db_set_internaltip_data(session, itip_id, key, value, date=None, plaintext=None, crypto_tip_pub_key=''):
+def db_set_internaltip_data(session, itip_id, key, value, date=None, plaintext=None, crypto_tip_pub_key='', crypto_tip_prv_key=None):
     x = session.query(models.InternalTipData) \
                .filter(models.InternalTipData.internaltip_id == itip_id,
                        models.InternalTipData.key == key).one_or_none()
@@ -320,7 +236,7 @@ def db_set_internaltip_data(session, itip_id, key, value, date=None, plaintext=N
     itd.internaltip_id = itip_id
     itd.key = key
     itd.value = value
-    itd.hash_sha256, itd.hash_sha512 = data_hashes(value if plaintext is None else plaintext, crypto_tip_pub_key)
+    itd.hash_sha256, itd.hash_sha512 = data_hashes(value if plaintext is None else plaintext, crypto_tip_pub_key, crypto_tip_prv_key)
 
     if date:
         itd.creation_date = date
@@ -1097,11 +1013,17 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
 
     # Evaluate if the whistleblower tip should be encrypted
     if crypto_is_available:
-        crypto_tip_prv_key, itip.crypto_tip_pub_key = GCE.generate_keypair()
-        itip.crypto_pub_key = PrivateKey(user_session.cc, Base64Encoder).public_key.encode(Base64Encoder)
-        itip.crypto_prv_key = Base64Encoder.encode(GCE.symmetric_encrypt(key, user_session.cc))
-        itip.crypto_tip_prv_key = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_pub_key, crypto_tip_prv_key))
+        itip.crypto_tip_pub_key = crypto_tip_pub_key
+        itip.crypto_pub_key = crypto_pub_key
+        itip.crypto_prv_key = GCE.symmetric_encrypt_b64(key, user_session.cc)
+        itip.crypto_tip_prv_key = tip_keys[None]
         db_escrow_key(session, tid, itip, crypto_tip_prv_key)
+        db_stat_key(session, itip, crypto_tip_prv_key)
+    else:
+        crypto_tip_prv_key = None
+
+    # The answers and the files are encrypted in copies: the transaction may be performed again
+    answers = dict(answers)
 
     # Apply special handling to the whistleblower identity question
     identity_provided = False
@@ -1117,18 +1039,13 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
 
         answers[whistleblower_identity.id] = ''
 
-        db_set_internaltip_data(session, itip.id, 'whistleblower_identity', wbi, itip.creation_date, identity_data, itip.crypto_tip_pub_key)
+        db_set_internaltip_data(session, itip.id, 'whistleblower_identity', wbi, itip.creation_date, identity_data, itip.crypto_tip_pub_key, crypto_tip_prv_key)
 
-    stat_data = extract_statistical_data(session, tid, answers)
     plaintext_answers = answers
     if crypto_is_available:
-        if stat_data:
-            crypto_stat_pub_key = db_get(session, models.Config.value, (models.Config.tid == tid, models.Config.var_name == 'crypto_stat_pub_key'))[0]
-            stat_data = Base64Encoder.encode(GCE.asymmetric_encrypt(crypto_stat_pub_key, json.dumps(stat_data, cls=JSONEncoder).encode())).decode()
+        answers = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, json.dumps(answers, cls=JSONEncoder).encode(), crypto_tip_prv_key)
 
-        answers = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, json.dumps(answers, cls=JSONEncoder).encode())).decode()
-
-    db_set_internaltip_answers(session, itip.id, context.questionnaire_id, questionnaire_hash, answers, stat_data, itip.creation_date, plaintext_answers, itip.crypto_tip_pub_key)
+    db_set_internaltip_answers(session, itip.id, context.questionnaire_id, questionnaire_hash, answers, itip.creation_date, plaintext_answers, itip.crypto_tip_pub_key, crypto_tip_prv_key)
 
     operator_id = user_session.properties.get('operator_session', '')
     if operator_id:
@@ -1147,8 +1064,9 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
 
     for uploaded_file in user_session.files:
         if crypto_is_available:
+            uploaded_file = dict(uploaded_file)  # noqa: PLW2901
             for k in ['name', 'type', 'size', 'hash_sha256', 'hash_sha512']:
-                uploaded_file[k] = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, str(uploaded_file[k])))
+                uploaded_file[k] = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, str(uploaded_file[k]), crypto_tip_prv_key)
 
         new_file = models.InternalFile()
         new_file.tid = tid
