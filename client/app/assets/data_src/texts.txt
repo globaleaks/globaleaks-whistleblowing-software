@@ -20,6 +20,7 @@ Address
 Admin
 Administrators authorized to change user passwords:
 Advanced
+After the change the current key will be invalidated and a new key will be generated.
 All
 Allow the recipient to edit the reports' expiration date
 Allow the recipient to delete reports
@@ -159,7 +160,6 @@ Files
 Files attached by recipients
 Fill the additional questionnaire
 Filters
-Fingerprint
 First
 Fiscal code
 Footer
@@ -476,7 +476,6 @@ Type your new password again
 URL redirects
 Unhide
 Unread
-Unselect
 Updated
 Upload
 Upload a file:
@@ -698,3 +697,4 @@ Not customizable
 Enable login by access code
 Not in use
 Colors
+The search on the contents of the reports is not available.
