@@ -929,7 +929,7 @@ def db_user_can_bypass_masking(session, user_id):
 
 
 @transact
-def redact_report(session, user_id, report):
+def redact_report(session, user_id, report, enforce=False):
     # The answers of a report without a key are not indexed at their reading,
     # as the ones decrypted are (see decrypt_tip): every reader needs the index,
     # also the ones holding the permission to redact, to refer to an answer
@@ -945,7 +945,8 @@ def redact_report(session, user_id, report):
     # without the masking/redaction permission (recipients without it and the
     # whistleblower); the content of a masked file is instead never downloadable
     # by anyone, so masked files are flagged and their name is hidden for everyone.
-    privileged = db_user_can_bypass_masking(session, user_id)
+    # An export enforces the redactions regardless of the viewer's permission.
+    privileged = not enforce and db_user_can_bypass_masking(session, user_id)
 
     if not privileged:
         redactions_by_reference_id = {}

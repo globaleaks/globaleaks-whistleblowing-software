@@ -215,9 +215,10 @@ def prepare_tip_export(user_session, tip_export):
         tip_prv_key = yield deferToThread(GCE.asymmetric_decrypt_b64, user_session.cc, tip_export['crypto_tip_prv_key'])
         tip_export['tip'] = yield deferToThread(decrypt_tip, user_session.cc, tip_export['crypto_tip_prv_key'], tip_export['tip'], tip_prv_key)
 
-    # Flag masked files (and mask redacted text) before assembling the archive
-    # so that masked content is never exported, regardless of encryption.
-    tip_export['tip'] = yield redact_report(user_session.user_id, tip_export['tip'])
+    # Flag masked files and mask the masked text before assembling the archive,
+    # for every recipient: the masked content is never exported, regardless of
+    # encryption and of the permission to mask of who exports.
+    tip_export['tip'] = yield redact_report(user_session.user_id, tip_export['tip'], enforce=True)
 
     # The files of the reports of the previous encryption models are
     # encrypted for the key of their files, the ones delivered afterwards
