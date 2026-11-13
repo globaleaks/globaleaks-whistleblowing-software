@@ -48,7 +48,7 @@
                 }
               </button>
               <div [hidden]="!datePicker" tabindex="-1" (click)="$event.stopPropagation()" (keydown.enter)="$event.stopPropagation()">
-                <src-date-selector class="position-absolute d-block" [currentDates]="dateModel" (emitDateSelection)="onDateFilterChange($event)">
+                <src-date-selector class="position-absolute d-block" [currentDates]="dateModel" (emitDateSelection)="onDateFilterChange($event)" (closed)="datePicker=false">
                 </src-date-selector>
               </div>
             </span>

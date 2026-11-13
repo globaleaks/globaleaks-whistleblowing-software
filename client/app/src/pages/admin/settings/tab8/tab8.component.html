@@ -258,7 +258,7 @@
         <span>{{ 'Save' | translate }}</span>
       </button>
       @if (nodeResolver.dataModel.root_tenant || authenticationService.session?.properties?.management_session) {
-        <button type="button" class="btn btn-danger" (click)="resetSubmissions()">
+        <button type="button" class="btn btn-outline-danger" (click)="resetSubmissions()">
           <i class="fa-solid fa-trash"></i>
           <span>{{ 'Reset reports' | translate }}</span>
         </button>
