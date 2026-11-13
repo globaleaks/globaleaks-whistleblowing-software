@@ -24,6 +24,8 @@ export class nodeResolverModel {
   mode: string;
   name: string;
   password_change_period: number;
+  pgp: boolean;
+  primary_color: string;
   rootdomain: string;
   signup_tos1_enable: boolean;
   signup_tos2_enable: boolean;
