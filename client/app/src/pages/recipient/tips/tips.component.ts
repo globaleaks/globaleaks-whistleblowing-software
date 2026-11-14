@@ -14,7 +14,6 @@ import {Router, RouterLink} from "@angular/router";
 import {rtipResolverModel} from "@app/models/resolvers/rtips-resolver-model";
 import {AuthenticationService} from "@app/services/helper/authentication.service";
 import {Subject, catchError, concatMap, debounceTime, delay, from, map, of, retry, switchMap, tap, throwError, timer} from "rxjs";
-import {HttpService} from "@app/shared/services/http.service";
 import {RenderSchedulerService} from "@app/shared/services/render-scheduler.service";
 import {formatDate, DatePipe} from "@angular/common";
 import {FormsModule} from "@angular/forms";
@@ -54,6 +53,8 @@ export class TipsComponent implements OnInit {
   private readonly searchText = new Subject<string>();
 
   selectedTips: string[] = [];
+  // On a phone the headers that sort and filter are a panel shown on request
+  showListControls = false;
   index: number;
   date: { year: number; month: number };
 
