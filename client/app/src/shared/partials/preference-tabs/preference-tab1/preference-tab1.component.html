@@ -22,7 +22,7 @@
               <div class="input-group input-group-sm inline-edit">
                 <input id="pref-name-input" class="form-control" name="name" #nameInput="ngModel" [(ngModel)]="draft.name" type="text" required (keydown.enter)="saveField('name'); $event.preventDefault();" (keydown.escape)="cancelEditing('name')" />
                 <button id="pref-name-save" type="button" class="btn btn-primary" (click)="saveField('name')" [disabled]="nameInput.invalid">
-                  <i class="fa-solid fa-check" aria-hidden="true"></i>
+                  <i class="fa-solid fa-floppy-disk" aria-hidden="true"></i>
                   <span>{{'Save'|translate}}</span>
                 </button>
                 <button id="pref-name-cancel" type="button" class="btn btn-outline-secondary" (click)="cancelEditing('name')" [attr.aria-label]="'Cancel'|translate" [title]="'Cancel'|translate">
@@ -45,7 +45,7 @@
                 <div class="input-group input-group-sm inline-edit">
                   <input id="pref-public-name-input" class="form-control" name="public_name" #publicNameInput="ngModel" [(ngModel)]="draft.public_name" type="text" required (keydown.enter)="saveField('public_name'); $event.preventDefault();" (keydown.escape)="cancelEditing('public_name')" />
                   <button id="pref-public-name-save" type="button" class="btn btn-primary" (click)="saveField('public_name')" [disabled]="publicNameInput.invalid">
-                    <i class="fa-solid fa-check" aria-hidden="true"></i>
+                    <i class="fa-solid fa-floppy-disk" aria-hidden="true"></i>
                     <span>{{'Save'|translate}}</span>
                   </button>
                   <button id="pref-public-name-cancel" type="button" class="btn btn-outline-secondary" (click)="cancelEditing('public_name')" [attr.aria-label]="'Cancel'|translate" [title]="'Cancel'|translate">
@@ -68,7 +68,7 @@
                   <div class="input-group input-group-sm inline-edit">
                     <input id="pref-email-input" class="form-control" name="mail_address" #emailInput="ngModel" [(ngModel)]="draft.mail_address" [pattern]="Constants.emailRegexp" type="email" [class.is-invalid]="emailInput.errors?.['pattern']" (keydown.enter)="saveField('mail_address'); $event.preventDefault();" (keydown.escape)="cancelEditing('mail_address')" />
                     <button id="pref-email-save" type="button" class="btn btn-primary" (click)="saveField('mail_address')" [disabled]="emailInput.invalid">
-                      <i class="fa-solid fa-check" aria-hidden="true"></i>
+                      <i class="fa-solid fa-floppy-disk" aria-hidden="true"></i>
                       <span>{{'Save'|translate}}</span>
                     </button>
                     <button id="pref-email-cancel" type="button" class="btn btn-outline-secondary" (click)="cancelEditing('mail_address')" [attr.aria-label]="'Cancel'|translate" [title]="'Cancel'|translate">
@@ -127,11 +127,56 @@
                   <span>{{'Enable two factor authentication'|translate}}</span>
                 </label>
               </div>
-              <button type="submit" class="btn btn-primary" (click)="save()" [disabled]="preferenceForm.invalid">
-                <i class="fa-solid fa-check"></i>
-                <span>{{'Save'|translate}}</span>
-              </button>
-              @if (preferenceResolver.dataModel.encryption) {
+              @if (appDataService.public.node.pgp) {
+                <div id="EditPGP" ngForm #pgpkeyForm="ngForm">
+                  @if (preferenceResolver.dataModel.pgp_key_fingerprint) {
+                    <div>
+                      <div class="form-group">
+                        <label>{{'Details of the PGP key:'|translate}}</label>
+                        <div>
+                          <span>{{'Fingerprint'|translate}}</span>: <span>{{preferenceResolver.dataModel.pgp_key_fingerprint}}</span>
+                        </div>
+                        <div>
+                          <span>{{'Expiration date'|translate}}</span>: {{preferenceResolver.dataModel.pgp_key_expiration | date:"dd/MM/yyyy"}}
+                        </div>
+                      </div>
+                      <div class="form-group">
+                        <input id="pref-pgp-remove-checkbox" class="form-check-input" name="pgp" [(ngModel)]="preferenceResolver.dataModel.pgp_key_remove" type="checkbox">
+                        <label for="pref-pgp-remove-checkbox">{{'Remove'|translate}}</label>
+                      </div>
+                    </div>
+                  }
+                  @if (!preferenceResolver.dataModel.pgp_key_fingerprint) {
+                    <div>
+                      <div class="position-relative">
+                        <label>{{'Set up encryption by providing a PGP public key'|translate}}</label>
+                        <div>
+                          <input #uploader id="customFile" type="file" [style.display]="'none'" (change)="loadPublicKeyFile(uploader.files)" />
+                          <button type="button" class="btn btn-sm btn-outline-secondary" (click)="uploader.click()">
+                            <i class="fa-solid fa-upload" aria-hidden="true"></i>
+                            <span>{{ 'Upload' | translate }}</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  }
+                  <br />
+                  <button type="submit" class="btn btn-primary" (click)="save()" [disabled]="preferenceForm.invalid || pgpkeyForm.invalid">
+                    <i class="fa-solid fa-floppy-disk"></i>
+                    <span>{{'Save'|translate}}</span>
+                  </button>
+                  @if (preferenceResolver.dataModel.encryption) {
+                    <button class="btn btn-outline-secondary" id="account_recovery_key" (click)="getEncryptionRecoveryKey($event)">{{'Account recovery key'|translate}}</button>
+                  }
+                </div>
+              }
+              @if (!appDataService.public.node.pgp) {
+                <button type="submit" class="btn btn-primary" (click)="save()" [disabled]="preferenceForm.invalid">
+                  <i class="fa-solid fa-floppy-disk"></i>
+                  <span>{{'Save'|translate}}</span>
+                </button>
+              }
+              @if (!appDataService.public.node.pgp && preferenceResolver.dataModel.encryption) {
                 <button id="account_recovery_key" class="btn btn-outline-secondary" (click)="getEncryptionRecoveryKey($event)">{{'Account recovery key'|translate}}</button>
               }
             </form>

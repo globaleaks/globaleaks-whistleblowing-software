@@ -75,10 +75,10 @@
         <button type="button" class="btn btn-sm btn-primary" data-action="move-right" (click)="moveRightAndSave(field()); $event.stopPropagation();" ngbTooltip="{{'Move right' | translate}}">
           <i class="fa-solid fa-chevron-right"></i>
         </button>
-        <button type="button" class="btn btn-sm btn-primary" data-action="move-up" (click)="moveUpAndSave(field()); $event.stopPropagation();" ngbTooltip="{{'Move up' | translate}}">
+        <button type="button" class="btn btn-sm btn-outline-secondary" data-action="move-up" (click)="moveUpAndSave(field()); $event.stopPropagation();" ngbTooltip="{{'Move up' | translate}}">
           <i class="fa-solid fa-chevron-up"></i>
         </button>
-        <button type="button" class="btn btn-sm btn-primary" data-action="move-down" (click)="moveDownAndSave(field()); $event.stopPropagation();" ngbTooltip="{{'Move down' | translate}}">
+        <button type="button" class="btn btn-sm btn-outline-secondary" data-action="move-down" (click)="moveDownAndSave(field()); $event.stopPropagation();" ngbTooltip="{{'Move down' | translate}}">
           <i class="fa-solid fa-chevron-down"></i>
         </button>
       }
@@ -277,8 +277,8 @@
                 @if (field().attrs.min_date.value) {
                   <span>
                     <span>{{minDateFormat(field().attrs.min_date.value) | date:'dd-MM-yyyy'}}</span>
-                    <button class="btn btn-sm btn-danger" (click)="field().attrs.min_date.value = ''; $event.stopPropagation();">
-                      <i class="fa-solid fa-xmark"></i>
+                    <button class="btn btn-sm btn-outline-danger" (click)="field().attrs.min_date.value = ''; $event.stopPropagation();">
+                      <i class="fas fa-xmark"></i>
                     </button>
                   </span>
                 }
@@ -295,8 +295,8 @@
                 @if (field().attrs.max_date.value) {
                   <span>
                     <span>{{maxDateFormat(field().attrs.max_date.value) | date:'dd-MM-yyyy' }}</span>
-                    <button class="btn btn-sm btn-danger" (click)="field().attrs.max_date.value = ''">
-                      <i class="fa-solid fa-xmark"></i>
+                    <button class="btn btn-sm btn-outline-danger" (click)="field().attrs.max_date.value = ''">
+                      <i class="fas fa-xmark"></i>
                     </button>
                   </span>
                 }
@@ -387,8 +387,8 @@
         }
         @for (trigger of field().triggered_by_options; track trigger) {
           <div class="nested">
-            <button class="btn btn-sm btn-danger" (click)="delTrigger(trigger)">
-              <i class="fa-solid fa-xmark"></i>
+            <button class="btn btn-sm btn-outline-danger" (click)="delTrigger(trigger)">
+              <i class="fas fa-xmark"></i>
             </button>
             <span>{{parsedFields().fields_by_id[trigger.field].label}}</span>: <span>{{parsedFields().options_by_id[trigger.option].label}}</span>
             @if (trigger.sufficient) {
@@ -463,8 +463,8 @@
                       </button>
                     </span>
                     <span>
-                      <button class="btn btn-sm" id="option_block_submission" [class.btn-danger]="entry.option.block_submission" [class.btn-outline-secondary]="!entry.option.block_submission" (click)="flipBlockSubmission(entry.option)" ngbTooltip="{{'Block the submission' | translate}}">
-                        <i class="fa-solid fa-ban"></i>
+                      <button class="btn btn-sm" id="option_block_submission" [class.btn-outline-danger]="option.block_submission" [class.btn-outline-secondary]="!option.block_submission" (click)="flipBlockSubmission(option)" ngbTooltip="{{'Block the submission' | translate}}">
+                        <i class="fas fa-ban"></i>
                       </button>
                     </span>
                     <span>
@@ -494,14 +494,14 @@
                         </button>
                       </span>
                     }
-                    <button type="button" name="delOption" class="btn btn-sm btn-danger" (click)="delOption(entry.option)" [attr.aria-label]="'Delete' | translate">
-                      <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+                    <button name="delOption" class="btn btn-sm btn-outline-danger" (click)="delOption(option)">
+                      <i class="fas fa-xmark"></i>
                     </button>
-                    <button type="button" [disabled]="entry.index === 0" class="btn btn-sm btn-primary" (click)="moveOptionUp(entry.index)" [attr.aria-label]="'Move up' | translate" ngbTooltip="{{'Move up' | translate}}">
-                      <i class="fa-solid fa-chevron-up" aria-hidden="true"></i>
+                    <button [disabled]="i === 0" class="btn btn-sm btn-outline-secondary" (click)="moveOptionUp(i);" ngbTooltip="{{'Move up' | translate}}">
+                      <i class="fa-solid fa-chevron-up"></i>
                     </button>
-                    <button type="button" [disabled]="entry.index === field().options.length - 1" class="btn btn-sm btn-primary" (click)="moveOptionDown(entry.index)" [attr.aria-label]="'Move down' | translate" ngbTooltip="{{'Move down' | translate}}">
-                      <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
+                    <button [disabled]="i === field().options.length - 1" class="btn btn-sm btn-outline-secondary" (click)="moveOptionDown(i);" ngbTooltip="{{'Move down' | translate}}">
+                      <i class="fa-solid fa-chevron-down"></i>
                     </button>
                   </div>
                 </div>
