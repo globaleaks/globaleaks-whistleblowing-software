@@ -7,7 +7,7 @@ export class nodeResolverModel {
   default_questionnaire: string;
   default_tip_timetolive: number;
   demo: boolean;
-  enable_onion: boolean;
+  onionservice_enable: boolean;
   description: string;
   disable_privacy_badge: boolean;
   disable_submissions: boolean;
@@ -35,7 +35,6 @@ export class nodeResolverModel {
   maximum_filesize: number;
   name: string;
   password_change_period: number;
-  pgp: boolean;
   primary_color: string;
   rootdomain: string;
   signup_tos1_enable: boolean;

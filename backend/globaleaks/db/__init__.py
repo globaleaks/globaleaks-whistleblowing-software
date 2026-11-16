@@ -224,12 +224,12 @@ def db_get_tenants_using_voice(session, tids):
                                  .distinct()}
 
 
-def update_cache(tid, cfg):
+def update_cache(tid, var_name, value):
     tenant_cache = State.tenants[tid].cache
-    if cfg.var_name in ['https_cert', 'tor_onion_key'] or cfg.var_name in ConfigFilters['node']:
-        tenant_cache[cfg.var_name] = cfg.value
-    elif cfg.var_name in ConfigFilters['notification']:
-        tenant_cache.setdefault('notification', {})[cfg.var_name] = cfg.value
+    if var_name in ['https_cert', 'tor_onion_key'] or var_name in ConfigFilters['node']:
+        tenant_cache[var_name] = value
+    elif var_name in ConfigFilters['notification']:
+        tenant_cache.setdefault('notification', {})[var_name] = value
 
 
 def db_unload_tenants(tids):
@@ -258,7 +258,7 @@ def db_unload_tenants(tids):
         del State.tenants[tid]
 
 
-def db_get_tids_to_refresh(session, to_refresh, active_tids):
+def db_get_tids_to_refresh(session, to_refresh, active_tids, tenant_only=False):
     """
     Return the tenants a change touches the cache of: every tenant, the tenant changed with its
     profile, or the profile changed with the tenants using it
@@ -266,9 +266,10 @@ def db_get_tids_to_refresh(session, to_refresh, active_tids):
     :param session: An ORM session
     :param to_refresh: The tenant changed, None for every tenant
     :param active_tids: The tenants that exist
+    :param tenant_only: Refresh only the root tenant and not, with it, all the others
     :return: The tenants to refresh
     """
-    if to_refresh is None or to_refresh == 1:
+    if to_refresh is None or (to_refresh == 1 and not tenant_only):
         return active_tids
 
     if to_refresh not in active_tids:
@@ -336,16 +337,23 @@ def db_load_tenant_configs(session, tids, pids):
 
     lookup_tids = set(tids) | set(pids.values()) | {DEFAULT_PROFILE_ID}
 
-    for cfg in session.query(Config).filter(Config.tid.in_(lookup_tids)):
-        configs[cfg.tid][cfg.var_name] = cfg
+    node_variables = set(ConfigFilters['node']) | {'https_cert', 'tor_onion_key'}
+    notification_variables = set(ConfigFilters['notification'])
+
+    # The rows, a hundred for each tenant, are read as text and decoded here:
+    # through the type of the column each one costs twice as much
+    for cfg_tid, var_name, value in session.query(Config.tid, Config.var_name, type_coerce(Config.value, UnicodeText)) \
+                                           .filter(Config.tid.in_(lookup_tids),
+                                                   Config.var_name.in_(node_variables | notification_variables)):
+        configs[cfg_tid][var_name] = value
 
     for tid in tids:
         resolved = dict(configs[DEFAULT_PROFILE_ID])
         resolved.update(configs[pids[tid]])
         resolved.update(configs[tid])
 
-        for cfg in resolved.values():
-            update_cache(tid, cfg)
+        for var_name, value in resolved.items():
+            update_cache(tid, var_name, json.loads(value))
 
 
 def db_load_tenant_users(session, tids):
@@ -356,7 +364,7 @@ def db_load_tenant_users(session, tids):
     :param session: An ORM session
     :param tids: The tenants
     """
-    query = (session.query(models.User.tid, models.User.mail_address, models.User.pgp_key_public)
+    query = (session.query(models.User.tid, models.User.mail_address)
             .join(models.UserProfileRole, models.User.profile_id == models.UserProfileRole.profile_id)
             .filter(models.UserProfileRole.role == 'admin',
                     models.User.enabled.is_(True),
@@ -365,8 +373,8 @@ def db_load_tenant_users(session, tids):
             .distinct())
     results = query.all()
 
-    for tid, mail, pub_key in results:
-        State.tenants[tid].cache.notification.admin_list.extend([(mail, pub_key)])
+    for tid, mail in results:
+        State.tenants[tid].cache.notification.admin_list.append(mail)
 
     for (tid,) in session.query(models.User.tid) \
                          .filter(models.User.role == 'custodian',
@@ -394,25 +402,36 @@ def load_tenant_names(tid, root_tenant_cache):
     if tenant_cache.hostname and tenant_cache.reachable_via_web:
         tenant_cache.hostnames.append(tenant_cache.hostname.encode())
 
+    # A site withdrawing its onion service is reached as a subdomain of the one of the first site,
+    # while that one is published
+    if not tenant_cache.onionservice_enable:
+        tenant_cache.onionservice = ''
+
+    root_onionservice = root_tenant_cache.onionservice if root_tenant_cache.onionservice_enable else ''
+
     if tenant_cache.onionservice:
         tenant_cache.onionnames.append(tenant_cache.onionservice.encode())
 
     if tenant_cache.subdomain:
         State.tenant_subdomain_id_map[tenant_cache.subdomain] = tid
 
-        if not tenant_cache.onionservice and root_tenant_cache.onionservice:
-            tenant_cache.onionservice = tenant_cache.subdomain + '.' + root_tenant_cache.onionservice
+        if not tenant_cache.onionservice and root_onionservice:
+            tenant_cache.onionservice = tenant_cache.subdomain + '.' + root_onionservice
 
         if root_tenant_cache.rootdomain and tenant_cache.reachable_via_web:
             tenant_cache.hostnames.append(f'{tenant_cache.subdomain}.{root_tenant_cache.rootdomain}'.encode())
 
-        if root_tenant_cache.onionservice:
-            tenant_cache.onionnames.append(f'{tenant_cache.subdomain}.{root_tenant_cache.onionservice}'.encode())
+        if root_onionservice:
+            tenant_cache.onionnames.append(f'{tenant_cache.subdomain}.{root_onionservice}'.encode())
 
     State.tenant_hostname_id_map.update({h: tid for h in tenant_cache.hostnames + tenant_cache.onionnames})
 
 
-def db_refresh_tenant_cache(session, to_refresh=None):
+def db_refresh_tenant_cache(session, to_refresh=None, tenant_only=False):
+    """
+    :param to_refresh: The tenant to refresh; all of them if None or if the root one
+    :param tenant_only: Refresh only the root tenant and not, with it, all the others
+    """
     active_tids = set([tid[0] for tid in session.query(models.Tenant.id)])#.filter(models.Tenant.active.is_(True))])
 
     cached_tids = set(State.tenants.keys())
@@ -420,7 +439,7 @@ def db_refresh_tenant_cache(session, to_refresh=None):
     # Remove tenants that have been disabled
     db_unload_tenants(cached_tids - active_tids)
 
-    tids = db_get_tids_to_refresh(session, to_refresh, active_tids)
+    tids = db_get_tids_to_refresh(session, to_refresh, active_tids, tenant_only)
     if not tids:
         return
 

@@ -101,6 +101,15 @@ class TestNodeInstance(helpers.TestHandlerWithPopulatedDB):
         self.assertEqual(response['primary_color'], '#0978CF')
 
     @inlineCallbacks
+    def test_a_site_leaves_its_onion_service_to_the_network_settings(self):
+        self.dummy_node['onionservice_enable'] = False
+        handler = self.request(self.dummy_node, role='admin')
+        yield handler.put()
+
+        value = yield tw(db_get_config_variable, 1, 'onionservice_enable')
+        self.assertTrue(value)
+
+    @inlineCallbacks
     def test_the_primary_color_is_saved_in_uppercase(self):
         self.dummy_node['primary_color'] = '#2e7d32'
 
@@ -158,6 +167,17 @@ class TestNodeInstance(helpers.TestHandlerWithPopulatedDB):
         resp = yield handler.put()
 
         self.assertNotEqual('version', resp['version'])
+
+    @inlineCallbacks
+    def test_get_derives_what_is_possible_from_the_root_tenant(self):
+        for root_value in (False, True):
+            for var in ('reachable_via_web', 'encryption'):
+                yield tw(db_set_config_variable, 1, var, root_value)
+                yield tw(db_set_config_variable, 2, var, not root_value)
+
+            response = yield tw(node.db_admin_serialize_node, 2, 'en')
+            self.assertEqual(response['https_possible'], root_value)
+            self.assertEqual(response['encryption_possible'], root_value)
 
     @inlineCallbacks
     def test_the_identity_provider_of_the_primary_tenant_is_not_changed_while_enabled(self):
