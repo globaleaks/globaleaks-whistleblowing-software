@@ -510,4 +510,5 @@ Skip to content
 Toggle navigation
 Main navigation
 Copied to clipboard
-The search on the contents of the reports is not available.
+Switch to the light theme
+Switch to the dark theme

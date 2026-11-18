@@ -1673,8 +1673,11 @@ msgstr "Main navigation"
 msgid "Copied to clipboard"
 msgstr "Copied to clipboard"
 
-msgid "The search on the contents of the reports is not available."
-msgstr "The search on the contents of the reports is not available."
+msgid "Switch to the light theme"
+msgstr "Switch to the light theme"
+
+msgid "Switch to the dark theme"
+msgstr "Switch to the dark theme"
 
 msgid "Select a reporting channel:"
 msgstr "Select a reporting channel:"
