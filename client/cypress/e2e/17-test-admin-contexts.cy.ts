@@ -11,11 +11,11 @@ describe("admin configure, add, and delete channels", () => {
       // the identifier of the channel, introduced by this version
       cy.takeScreenshot("admin/channel_slug_detail", '.form-group:has(#context-slug-input)');
 
-      // A channel names user profiles, not users: the recipients of the suite hold a profile
+      // A channel of a site names its recipients one by one
       const add_receiver = (name: string) => {
         cy.get(".selection-list").then(($list) => {
-          // the names are compared whole: "Profile1" is a piece of
-          // "Profile10", and a substring would find one in the other
+          // the names are compared whole: "Recipient" is a piece of
+          // "Recipient2", and a substring would find one in the other
           const present = $list.find("li > span:last-child").toArray()
             .some((item) => item.textContent.trim() === name);
 
@@ -25,12 +25,13 @@ describe("admin configure, add, and delete channels", () => {
 
           cy.get(".add-receiver-btn").click();
           cy.get('ng-select[name="selected.value"]').click();
-          cy.get('ng-select[name="selected.value"]').contains(name).click();
+          // "Recipient" is a piece of "Recipient2": the option is matched whole
+          cy.get('ng-select[name="selected.value"] .ng-option').contains(new RegExp(`^\\s*${name}\\s*$`)).click();
         });
       };
 
-      add_receiver("Profile1");
-      add_receiver("Profile2");
+      add_receiver("Recipient");
+      add_receiver("Recipient2");
 
       // Declared available to the users of the site: it lets a recipient enter a report on it
       cy.get("#context-internally-available").then(($i) => {

@@ -6,16 +6,16 @@ from sqlalchemy import func
 from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
-from globaleaks.handlers.admin.operation import derive_tmp_key, set_tmp_key, db_get_session_escrow_key
-from globaleaks.handlers.admin.user_profile import db_attach_user_to_profile_contexts, db_create_user_profile, db_detach_user_from_profile_contexts, db_update_user_profile, sync_permissions, db_enforce_administrable, db_enforce_assignable_profile, db_enforce_grantable, sync_contexts
+from globaleaks.handlers.admin.operation import db_get_session_escrow_key, derive_tmp_key, set_tmp_key
+from globaleaks.handlers.admin.user_profile import db_attach_user_to_profile_contexts, db_create_user_profile, db_enforce_administrable, db_enforce_assignable_profile, db_enforce_grantable, sync_permissions
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.support import db_reconcile_support_user_access, \
                                          decrypt_tenant_support_private_key, \
                                          is_support_admin
-from globaleaks.handlers.user import parse_pgp_options, \
-                                     serialize_user, \
+from globaleaks.handlers.user import serialize_user, \
                                      user_permissions
 from globaleaks.handlers.user.keys import db_check_site_keys, db_share_site_keys
+from globaleaks.handlers.user.operation import decode_password_key
 from globaleaks.handlers.user.reset_password import db_generate_password_reset_token
 from globaleaks.models import fill_localized_keys
 from globaleaks.models.config import db_get_protected_users
@@ -25,7 +25,7 @@ from globaleaks.rest import errors, requests
 from globaleaks.sessions import Sessions
 from globaleaks.state import State
 from globaleaks.transactions import db_escrow_key, db_get_user
-from globaleaks.utils.crypto import GCE, generateRandomPassword, sha256
+from globaleaks.utils.crypto import GCE, generateRandomKey, generateRandomPassword, sha256
 from globaleaks.utils.utility import datetime_null, uuid4
 
 
@@ -86,7 +86,7 @@ def db_user_key(user, request, defer_password_setup):
         password = generateRandomPassword(16)
         key = Base64Encoder.decode(GCE.derive_key(password, user.salt).encode())
     else:
-        key = Base64Encoder.decode(password)
+        key = decode_password_key(password)
 
     user.hash = sha256(key)
 
@@ -95,7 +95,8 @@ def db_user_key(user, request, defer_password_setup):
 
 def db_attach_to_shared_profile(session, user):
     """
-    A receiver bound to a shared profile is a recipient of the channels the profile is associated to
+    A receiver created with a shared profile starts as a recipient of the channels the profile is
+    associated to: the association is read only here, at the creation of the account
 
     :param session: An ORM session
     :param user: The account
@@ -109,26 +110,20 @@ def db_attach_to_shared_profile(session, user):
         db_attach_user_to_profile_contexts(session, user, profile)
 
 
-def db_activation_token(session, tid, user, user_session, request):
+def db_activation_token(session, tid, user, user_session, token):
     """
-    Issue the token of the activation link of an account, when asked
+    Issue the token of the activation link of an account
 
     :param session: An ORM session
     :param tid: A tenant ID
     :param user: The account
     :param user_session: The session of the user performing the operation
-    :param request: The request data
-    :return: The token, None when no link is sent
+    :param token: The token, generated before the write lock (see db_create_user)
     """
-    if not request.get('send_activation_link', False):
-        return None
-
-    token = db_generate_password_reset_token(session, user)
+    db_generate_password_reset_token(session, user, token)
 
     if user_session:
         db_log(session, tid=tid, type='send_password_reset_email', user_id=user_session.user_id, object_id=user.id)
-
-    return token
 
 
 def db_user_needs_keys(defer_password_setup, encryption, request, escrow_pub_key_1, escrow_pub_key_n, support_pub_key):
@@ -142,34 +137,29 @@ def db_user_needs_keys(defer_password_setup, encryption, request, escrow_pub_key
     return (encryption and escrow_pub_key_1) or escrow_pub_key_n or support_pub_key or (encryption and request.get('password'))
 
 
-def db_generate_user_keys(session, tid, user, user_session, key, token):
+def db_generate_user_keys(session, tid, user, key):
     """
-    Generate the key pair of an account and its recovery key; the creating user keeps a copy for
-    the activation link and gives the keys of the site it reaches
+    Generate the key pair of an account, its recovery key and its escrow copies, before the account
+    is written: once set, its credentials are changed only by the user itself (see
+    orm.USER_CREDENTIALS). To be called under the write lock
 
     :param session: An ORM session
     :param tid: A tenant ID
     :param user: The account
-    :param user_session: The session of the user performing the operation
     :param key: The key derived from the password
-    :param token: The token of the activation link, if any
     :return: The private key of the account
     """
-    cc, user.crypto_pub_key = GCE.generate_keypair()
-    user.crypto_prv_key = Base64Encoder.encode(GCE.symmetric_encrypt(key, cc))
+    cc, user.crypto_pub_key = GCE.generate_keypair(pq=db_pq_user_key(session, tid))
+    user.crypto_prv_key = GCE.symmetric_encrypt_b64(key, cc)
     user.crypto_bkp_key, user.crypto_rec_key = GCE.generate_recovery_key(cc)
 
-    if user_session:
-        if token:
-            set_tmp_key(session, user_session, user, token, cc)
-
-        current_user = db_get(session, models.User, models.User.id == user_session.user_id)
-        db_share_site_keys(session, tid, current_user, user_session.cc)
+    db_escrow_key(session, tid, user, cc)
 
     return cc
 
 
-def db_create_user(session, tid, user_session, request, language, defer_password_setup=False):
+def db_create_user(session, tid, user_session, request, language, defer_password_setup=False,
+                   profile_contexts=True):
     """
     Transaction for creating a new user
 
@@ -181,6 +171,8 @@ def db_create_user(session, tid, user_session, request, language, defer_password
     :param defer_password_setup: Whether the account is created holding no
                                  password, its user being required to set one
                                  before proceeding
+    :param profile_contexts: Whether the account starts as a recipient of the
+                             channels associated to its shared profile
     :return: The serialized descriptor of the created object
     """
     existing_user = session.query(models.User).filter(models.User.tid == tid, models.User.username == request['username']).first()
@@ -198,8 +190,11 @@ def db_create_user(session, tid, user_session, request, language, defer_password
     if not request['username']:
         request['username'] = request['id']
 
-    if not request['profile_id'] or request['profile_id'] == 'none':
-        db_new_user_profile(session, tid, request, user_session)
+    # The personal profile is written after the derivation of the key of the
+    # activation token, that no write must precede (see below)
+    personal_profile = not request['profile_id'] or request['profile_id'] == 'none'
+    if personal_profile:
+        request['profile_id'] = request['id']
 
     if not request['public_name']:
         request['public_name'] = request['name']
@@ -208,13 +203,14 @@ def db_create_user(session, tid, user_session, request, language, defer_password
     user.salt = GCE.generate_salt(config.get_val('receipt_salt') + ":" + user.username)
     user.language = request['language']
 
-    # The various options related in manage PGP keys are used here.
-    parse_pgp_options(user, request)
-
     key = db_user_key(user, request, defer_password_setup)
 
     crypto_escrow_pub_key_tenant_1 = models.config.ConfigFactory(session, 1).get_val('crypto_escrow_pub_key')
     crypto_escrow_pub_key_tenant_n = config.get_val('crypto_escrow_pub_key')
+    crypto_support_pub_key = config.get_val('crypto_support_pub_key')
+
+    needs_keys = db_user_needs_keys(defer_password_setup, encryption, request,
+                                    crypto_escrow_pub_key_tenant_1, crypto_escrow_pub_key_tenant_n, crypto_support_pub_key)
 
     # The activation token and the key encrypting with it the private key of
     # the user are prepared before the write lock: the derivation of the key
@@ -222,28 +218,22 @@ def db_create_user(session, tid, user_session, request, language, defer_password
     token = tmp_key = None
     if request.get('send_activation_link', False):
         token = generateRandomKey()
-        if user_session and (encryption and crypto_escrow_pub_key_tenant_1 or crypto_escrow_pub_key_tenant_n):
+        if user_session and needs_keys:
             tmp_key = derive_tmp_key(token, user.salt)
 
-    cc = ''
-    if encryption and crypto_escrow_pub_key_tenant_1 or crypto_escrow_pub_key_tenant_n:
+    if personal_profile:
+        db_new_user_profile(session, tid, request, user_session)
+
+    # The keys are generated with the user: once set, its credentials are
+    # changed only by the user itself (see orm.USER_CREDENTIALS)
+    cc = None
+    if needs_keys:
         # The kind of the key depends on the escrow keys, read under the lock
         # as the hybrid keys of the reports rely on the keys of the users
         # being created hybrid whenever they can be (see globaleaks.rekeying.db_pq_tip_key)
         db_write_lock(session)
 
-        crypto_escrow_pub_key_tenant_1 = models.config.ConfigFactory(session, 1).get_val('crypto_escrow_pub_key')
-        crypto_escrow_pub_key_tenant_n = config.get_val('crypto_escrow_pub_key')
-
-        cc, user.crypto_pub_key = GCE.generate_keypair(pq=db_pq_user_key(session, tid))
-        user.crypto_prv_key = GCE.symmetric_encrypt_b64(key, cc)
-        user.crypto_bkp_key, user.crypto_rec_key = GCE.generate_recovery_key(cc)
-
-        if crypto_escrow_pub_key_tenant_1:
-            user.crypto_escrow_bkp1_key = GCE.asymmetric_encrypt_b64(crypto_escrow_pub_key_tenant_1, cc)
-
-        if tid != 1 and crypto_escrow_pub_key_tenant_n:
-            user.crypto_escrow_bkp2_key = GCE.asymmetric_encrypt_b64(crypto_escrow_pub_key_tenant_n, cc)
+        cc = db_generate_user_keys(session, tid, user, key)
 
     session.add(user)
 
@@ -252,33 +242,28 @@ def db_create_user(session, tid, user_session, request, language, defer_password
     # After flush align date to user.creation_date
     user.password_change_date = user.creation_date
 
-    db_attach_to_shared_profile(session, user)
+    if profile_contexts:
+        db_attach_to_shared_profile(session, user)
 
     if user_session:
         db_log(session, tid=tid, type='create_user', user_id=user_session.user_id, object_id=user.id)
 
-    token = db_activation_token(session, tid, user, user_session, request)
+    if token is not None:
+        db_activation_token(session, tid, user, user_session, token)
 
-    crypto_escrow_pub_key_tenant_1 = models.config.ConfigFactory(session, 1).get_val('crypto_escrow_pub_key')
-    crypto_escrow_pub_key_tenant_n = config.get_val('crypto_escrow_pub_key')
-    crypto_support_pub_key = config.get_val('crypto_support_pub_key')
+        if user_session and cc:
+            set_tmp_key(session, user_session, user, token, cc, tmp_key)
 
-    cc = None
-    if db_user_needs_keys(defer_password_setup, encryption, request,
-                          crypto_escrow_pub_key_tenant_1, crypto_escrow_pub_key_tenant_n, crypto_support_pub_key):
-        cc = db_generate_user_keys(session, tid, user, user_session, key, token)
+    if cc is not None and user_session:
+        # The creating user gives the keys of the site it reaches
+        current_user = db_get(session, models.User, models.User.id == user_session.user_id)
+        db_share_site_keys(session, tid, current_user, user_session.cc)
 
     if crypto_support_pub_key and user_session:
         support_private_key = decrypt_tenant_support_private_key(user_session, tid, session)
         db_reconcile_support_user_access(
             session, tid, user, support_private_key
         )
-
-    # No password, no encryption material yet: keys and escrow copies are generated on setup
-    if defer_password_setup or (not crypto_escrow_pub_key_tenant_1 and not crypto_escrow_pub_key_tenant_n):
-        return user
-
-    db_escrow_key(session, tid, user, cc)
 
     return user
 
@@ -346,8 +331,6 @@ def db_clone_user(session, tid, user_session, user_id, request, language):
         'public_name': '',
         'role': source.role,
         'mail_address': request['mail_address'],
-        'pgp_key_public': '',
-        'pgp_key_remove': False,
         'profile_id': source.profile_id if shared_profile else 'none',
         'send_activation_link': request['send_activation_link']
     }
@@ -355,7 +338,8 @@ def db_clone_user(session, tid, user_session, user_id, request, language):
     for key in CLONED_USER_KEYS:
         user_request[key] = getattr(source, key)
 
-    user = db_create_user(session, tid, user_session, user_request, language)
+    # The profile is not read for the channels: the clone takes those of the source at this moment
+    user = db_create_user(session, tid, user_session, user_request, language, profile_contexts=False)
 
     if not shared_profile:
         session.flush()
@@ -377,11 +361,6 @@ def db_clone_user(session, tid, user_session, user_id, request, language):
         session.add(models.ReceiverContext({'context_id': context_id,
                                             'receiver_id': user.id,
                                             'order': order + 1}))
-
-    # and the channels name it through its personal profile, as the channel editor does
-    if not shared_profile:
-        session.flush()
-        sync_contexts(session, user.profile, {'contexts': context_ids})
 
     for option in session.query(models.FieldOption) \
                          .filter(models.FieldOption.field_id == models.Field.id,
@@ -466,15 +445,20 @@ def db_get_user_stats(session, tid, user_id):
 
 
 def db_delete_user(session, tid, user_session, user_id, check):
+    db_write_lock(session)
+
     db_get(session, models.User, models.User.id == user_session.user_id)
 
-    user = db_get(session, models.User, models.User.id == user_id)
+    user = db_get(session, models.User, (models.User.tid == tid, models.User.id == user_id))
 
-    # A user is never deleted when it is the one asking, when its escrow key would be
-    # lost together with it, or when it is one of the protected users of the site
-    if (user_session.user_id == user_id
-            or (user.crypto_escrow_prv_key and not user_session.ek)
-            or user.id in db_get_protected_users(session, tid)):
+    if user_session.user_id == user_id:
+        # Prevent users to delete themeselves
+        raise errors.ForbiddenOperation
+    elif user.crypto_escrow_prv_key and not user_session.ek:
+        # Prevent users to delete privileged users when escrow keys could be invalidated
+        raise errors.ForbiddenOperation
+    elif user.id in db_get_protected_users(session, tid):
+        # Prevent deletion of protected users
         raise errors.ForbiddenOperation
 
     db_enforce_administrable(session, tid, user_session, user.permissions_list, [user.id])
@@ -577,30 +561,6 @@ def db_switch_standard_profile(session, tid, user, request, user_session):
         db_create_user_profile(session, tid, profile)
 
 
-def db_realign_profile_contexts(session, user, old_profile_id):
-    """
-    A change of profile realigns the channels of an account: detached from the old one, attached
-    to the new one
-
-    :param session: An ORM session
-    :param user: The account
-    :param old_profile_id: The profile the account was bound to
-    """
-    if old_profile_id == user.profile_id:
-        return
-
-    old_profile = session.query(models.UserProfile) \
-                         .filter(models.UserProfile.id == old_profile_id).one_or_none()
-    if old_profile is not None:
-        db_detach_user_from_profile_contexts(session, user, old_profile)
-
-    if user.profile_id != user.id:
-        new_profile = session.query(models.UserProfile) \
-                             .filter(models.UserProfile.id == user.profile_id).one_or_none()
-        if new_profile is not None:
-            db_attach_user_to_profile_contexts(session, user, new_profile)
-
-
 def db_update_user(session, tid, user_session, user_id, request, language):
     """
     Transaction for updating an existing user
@@ -654,8 +614,6 @@ def db_update_user(session, tid, user_session, user_id, request, language):
     user.update(request)
     session.flush()
     session.expire(user, ['profile'])
-
-    db_realign_profile_contexts(session, user, old_profile_id)
 
     permissions_changed = db_update_user_permissions(session, user, request)
 

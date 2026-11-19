@@ -1,15 +1,19 @@
+import sqlite3
+
 from nacl.encoding import Base64Encoder
 from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
-from globaleaks.handlers.admin import user
-from globaleaks.handlers.admin.user_profile import db_create_user_profile
+from globaleaks.handlers.admin import operation, user
+from globaleaks.handlers.admin.context import db_associate_context_profiles
+from globaleaks.handlers.admin.user_profile import db_create_user_profile, sync_contexts
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.recipient import rtip
 from globaleaks.handlers.user import serialize_user
 from globaleaks.handlers.user.keys import db_share_site_keys
 from globaleaks.models.config import db_set_config_variable
-from globaleaks.orm import transact, tw
+from globaleaks.orm import transact
+from globaleaks.handlers.user import reset_password
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.settings import Settings
@@ -122,7 +126,6 @@ class TestAdminCollection(helpers.TestCollectionHandler):
         data = helpers.TestCollectionHandler.get_dummy_request(self)
         data['role'] = self._test_desc['data']['role']
         data['roles'] = [self._test_desc['data']['role']]
-        data['pgp_key_remove'] = False
         return data
 
 
@@ -160,6 +163,7 @@ class TestActivationLink(helpers.TestHandlerWithPopulatedDB):
         desc = self.get_dummy_user('receiver', 'activated')
         desc['password'] = ''
         desc['send_activation_link'] = True
+        desc['profile'] = {}
 
         yield self.request(desc, role='admin').post()
 
@@ -187,7 +191,6 @@ class TestAdminInstance(helpers.TestInstanceHandler):
         data = helpers.TestInstanceHandler.get_dummy_request(self)
         data['role'] = self._test_desc['data']['role']
         data['roles'] = [self._test_desc['data']['role']]
-        data['pgp_key_remove'] = False
         return data
 
     @inlineCallbacks
@@ -279,7 +282,7 @@ class TestProtectedUserDeletion(helpers.TestHandlerWithPopulatedDB):
 
     @inlineCallbacks
     def test_delete_forbidden_for_protected_user(self):
-        yield tw(db_set_config_variable, 1, 'protected_users', [self.dummy_receiver_1['id']])
+        helpers.set_protected_users(1, [self.dummy_receiver_1['id']])
 
         handler = self.request(None, role='admin')
 
@@ -335,7 +338,6 @@ class TestGrantEnforcement(helpers.TestHandlerWithPopulatedDB):
         request['name'] = 'Created User'
         request['mail_address'] = 'created@example.org'
         request['language'] = 'en'
-        request['pgp_key_remove'] = False
         request['send_activation_link'] = False
         return request
 
@@ -369,10 +371,6 @@ class TestUserCloning(helpers.TestHandlerWithPopulatedDB):
             return sorted(x[0] for x in session.query(models.ReceiverContext.context_id)
                                                .filter(models.ReceiverContext.receiver_id == uid))
 
-        def profile_contexts(profile_id):
-            return sorted(x[0] for x in session.query(models.UserProfileContext.context_id)
-                                               .filter(models.UserProfileContext.profile_id == profile_id))
-
         triggered = [o.id for o in session.query(models.FieldOption) if user_id in o.trigger_receiver]
 
         rtips = {}
@@ -388,11 +386,44 @@ class TestUserCloning(helpers.TestHandlerWithPopulatedDB):
             'settings': ([getattr(clone, k) for k in user.CLONED_USER_KEYS],
                          [getattr(source, k) for k in user.CLONED_USER_KEYS]),
             'contexts': (contexts(clone.id), contexts(source.id)),
-            'profile_contexts': (profile_contexts(clone.profile_id), profile_contexts(source.profile_id)),
             'triggered': triggered,
             'escrow_bkp1_key': clone.crypto_escrow_bkp1_key,
             'rtips': (rtips.get(clone.id, {}), rtips.get(source.id, {}))
         }
+
+    @transact
+    def bind_source_to_profile(self, session, keep_channel):
+        """
+        The source is created with a profile naming the channels it receives on, and then left
+        on another channel only, or on none
+        """
+        source = session.query(models.User).filter(models.User.id == self.dummy_receiver_1['id']).one()
+
+        profile_channels = [x[0] for x in session.query(models.ReceiverContext.context_id)
+                                                 .filter(models.ReceiverContext.receiver_id == source.id)]
+
+        profile = db_create_user_profile(session, 1, {'name': 'Profile1',
+                                                      'role': 'receiver',
+                                                      'roles': ['receiver'],
+                                                      'contexts': profile_channels,
+                                                      'permissions': {}})
+        source.profile_id = profile['id']
+
+        session.query(models.ReceiverContext).filter(models.ReceiverContext.receiver_id == source.id).delete()
+
+        if not keep_channel:
+            return None
+
+        context = models.Context()
+        context.tid = 1
+        context.name = {'en': 'Channel3'}
+        context.questionnaire_id = 'default'
+        session.add(context)
+        session.flush()
+
+        session.add(models.ReceiverContext({'context_id': context.id, 'receiver_id': source.id, 'order': 0}))
+
+        return context.id
 
     def clone_request(self, reports):
         return {
@@ -420,11 +451,29 @@ class TestUserCloning(helpers.TestHandlerWithPopulatedDB):
             self.assertEqual(clone['profile_id'][0], response['id'])
         self.assertTrue(clone['contexts'][1])
         self.assertEqual(clone['contexts'][0], clone['contexts'][1])
-        # the channels come from those the source receives on, and name the clone on its profile
-        if not clone['shared_profile']:
-            self.assertEqual(clone['profile_contexts'][0], clone['contexts'][1])
         self.assertEqual(len(clone['triggered']), 1)
         self.assertEqual(clone['rtips'][0], {})
+
+    @inlineCallbacks
+    def test_clone_takes_the_channels_of_the_source_and_not_of_its_profile(self):
+        channel = yield self.bind_source_to_profile(True)
+
+        handler = self.request(self.clone_request(False), role='admin')
+        response = yield handler.post()
+
+        clone = yield self.get_clone(response['id'])
+        self.assertEqual(clone['profile_id'][0], clone['profile_id'][1])
+        self.assertEqual(clone['contexts'], ([channel], [channel]))
+
+    @inlineCallbacks
+    def test_clone_of_a_source_on_no_channel_is_on_no_channel(self):
+        yield self.bind_source_to_profile(False)
+
+        handler = self.request(self.clone_request(False), role='admin')
+        response = yield handler.post()
+
+        clone = yield self.get_clone(response['id'])
+        self.assertEqual(clone['contexts'], ([], []))
 
     @inlineCallbacks
     def test_clone_with_reports_reaches_the_reports_of_the_source(self):
@@ -451,6 +500,83 @@ class TestUserCloning(helpers.TestHandlerWithPopulatedDB):
         handler = self.request(self.clone_request(False), role='admin')
         handler.session.ek = False
         yield handler.post()
+
+
+class TestProfileChannels(helpers.TestHandlerWithPopulatedDB):
+    """
+    The channels of a user profile are read only at the creation of an account
+    """
+    @transact
+    def create_account_with_profile(self, session):
+        context_id = session.query(models.Context.id).filter(models.Context.tid == 1).first()[0]
+
+        profile = db_create_user_profile(session, 1, {'name': 'Profile1',
+                                                      'role': 'receiver',
+                                                      'roles': ['receiver'],
+                                                      'contexts': [context_id],
+                                                      'permissions': {}})
+
+        account = user.db_create_user(session, 1, None, {
+            'username': 'mario',
+            'name': 'Mario',
+            'description': '',
+            'public_name': '',
+            'role': 'receiver',
+            'mail_address': 'mario@example.org',
+            'profile_id': profile['id'],
+            'send_activation_link': False,
+            'language': 'en'
+        }, 'en')
+
+        return context_id, profile['id'], account.id
+
+    @transact
+    def channels_of(self, session, user_id):
+        return [x[0] for x in session.query(models.ReceiverContext.context_id)
+                                     .filter(models.ReceiverContext.receiver_id == user_id)]
+
+    @transact
+    def update_profile_channels(self, session, profile_id, contexts):
+        profile = session.query(models.UserProfile).filter(models.UserProfile.id == profile_id).one()
+        sync_contexts(session, profile, {'contexts': contexts})
+
+    @transact
+    def name_profile_on_channel(self, session, context_id):
+        profile_id = db_create_user_profile(session, 1, {'name': 'Profile2',
+                                                         'role': 'receiver',
+                                                         'roles': ['receiver'],
+                                                         'permissions': {}})['id']
+
+        context = session.query(models.Context).filter(models.Context.id == context_id).one()
+        db_associate_context_profiles(session, context, [profile_id])
+
+        named = [x[0] for x in session.query(models.UserProfileContext.profile_id)
+                                      .filter(models.UserProfileContext.context_id == context_id)]
+
+        return profile_id, named
+
+    @inlineCallbacks
+    def test_an_account_starts_on_the_channels_of_its_profile(self):
+        context_id, _, user_id = yield self.create_account_with_profile()
+
+        channels = yield self.channels_of(user_id)
+        self.assertEqual(channels, [context_id])
+
+    @inlineCallbacks
+    def test_a_change_of_the_profile_leaves_the_accounts_as_they_are(self):
+        context_id, profile_id, user_id = yield self.create_account_with_profile()
+
+        yield self.update_profile_channels(profile_id, [])
+
+        channels = yield self.channels_of(user_id)
+        self.assertEqual(channels, [context_id])
+
+    @inlineCallbacks
+    def test_a_channel_of_a_site_names_no_profile(self):
+        context_id, _, _ = yield self.create_account_with_profile()
+
+        profile_id, named = yield self.name_profile_on_channel(context_id)
+        self.assertNotIn(profile_id, named)
 
 
 class TestCustodianCloning(helpers.TestHandlerWithPopulatedDB):
@@ -530,7 +656,16 @@ class TestCustodianCloning(helpers.TestHandlerWithPopulatedDB):
         handler.session.ek = False
         response = yield handler.post()
 
+        # The reports requested in setUp hold a pending request, that keeps
+        # another one from being issued: the new requests are on a new report
+        requested = {rtip_desc['id'] for rtip_desc in (yield self.get_rtips())}
+        yield self.perform_minimal_submission_actions()
+
         for rtip_desc in (yield self.get_rtips()):
+            if rtip_desc['id'] in requested:
+                continue
+
+            requested.add(rtip_desc['id'])
             user_session = Sessions.new(1, rtip_desc['receiver_id'], 1, 'recipient', 'recipient', helpers.USER_PRV_KEY, '')
             yield rtip.create_identityaccessrequest(1, user_session, rtip_desc['id'], {'request_motivation': 'motivation'})
 

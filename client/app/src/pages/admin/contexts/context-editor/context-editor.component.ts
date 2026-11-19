@@ -9,7 +9,7 @@ import {SelectablesResolver} from "@app/shared/resolvers/selectables.resolver";
 import {UtilsService} from "@app/shared/services/utils.service";
 import {Observable} from "rxjs";
 import {contextResolverModel} from "@app/models/resolvers/context-resolver-model";
-import {SelectableEntry} from "@app/models/app/selectables";
+import {SelectableEntry, SelectableUser} from "@app/models/app/selectables";
 import {nodeResolverModel} from "@app/models/resolvers/node-resolver-model";
 import {ImageUploadDirective} from "@app/shared/directive/image-upload.directive";
 import {NgSelectComponent, NgOptionTemplateDirective} from "@ng-select/ng-select";
@@ -81,8 +81,12 @@ export class ContextEditorComponent implements OnInit {
 
   readonly questionnairesData = computed(() => this.selectablesResolver.dataModel.questionnaires);
 
-  // Users receive through their profile: a shared one carries all its accounts, a personal one its
-  // account
+  // A channel of a site names its recipients one by one
+  readonly receiversData = computed<SelectableUser[]>(() => this.selectablesResolver.dataModel.users.filter(user => user.role === "receiver"));
+  readonly receiversById = computed<Record<string, SelectableUser>>(() => this.utilsService.array_to_map(this.receiversData()));
+
+  // A channel of a tenant profile names the user profiles whose accounts, created on the sites
+  // using the profile, start on the channel derived from it
   readonly profilesData = computed<SelectableEntry[]>(() => this.selectablesResolver.dataModel.user_profiles);
   readonly profilesById = computed<Record<string, SelectableEntry>>(() => this.utilsService.array_to_map(this.profilesData()));
   nodeData: nodeResolverModel;
@@ -121,6 +125,33 @@ export class ContextEditorComponent implements OnInit {
     }
 
     return context.profiles;
+  }
+
+  swapReceiver(index: number, n: number): void {
+    const receivers = this.contextResolver().receivers;
+    const target = index + n;
+    if (target > -1 && target < receivers.length) {
+      receivers.splice(target, 0, ...receivers.splice(index, 1));
+    }
+  }
+
+  moveUpReceiver(index: number): void {
+    this.swapReceiver(index, -1);
+  }
+
+  moveDownReceiver(index: number): void {
+    this.swapReceiver(index, 1);
+  }
+
+  addReceiver(receiver: SelectableUser): void {
+    if (receiver && this.contextResolver().receivers.indexOf(receiver.id) === -1) {
+      this.contextResolver().receivers.push(receiver.id);
+      this.showSelect = false;
+    }
+  }
+
+  removeReceiver(index: number): void {
+    this.contextResolver().receivers.splice(index, 1);
   }
 
   toggleSelect(): void {

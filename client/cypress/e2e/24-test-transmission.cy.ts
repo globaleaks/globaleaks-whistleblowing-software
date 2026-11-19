@@ -34,13 +34,16 @@ describe("recipient exchange workflow", function () {
   // Answers can reveal further mandatory fields: the fields are re-read after every pass
   const fill_visible_fields = () => {
     cy.get("#TransmitForm").should("be.visible").then(($form) => {
-      const selects = $form.find("select:visible");
-      const inputs = $form.find('input:visible:not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"])');
+      // The questions with a single answer are drop-downs: the second option of each is chosen
+      const selects = $form.find("ng-select:visible:not(.ng-select-multiple)");
+      // the drop-downs hold an input of their own, which is not an answer to type
+      const inputs = $form.find('input:visible:not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"])')
+        .filter((_, el) => !el.closest("ng-select"));
       const textareas = $form.find("textarea:visible");
 
       if (selects.length) {
         cy.wrap(selects).each(($select) => {
-          cy.wrap($select).select(2);
+          cy.wrap($select).click().find(".ng-option").eq(1).click();
         });
       }
 
@@ -75,7 +78,7 @@ describe("recipient exchange workflow", function () {
   const submitCommunication = (platformUrl: string, alias = 'communicatedReport') => {
     cy.intercept("POST", `${platformUrl}/api/recipient/rtips/**/communication*`).as(alias);
     fill_transmit_form();
-    cy.get('#TransmitForm #step-0-field-4-0-input-0').select(1);
+    cy.get('#TransmitForm #step-0-field-4-0-input-0').click().find(".ng-option").eq(0).click();
     cy.get('#TransmitForm input[type="file"]').first().selectFile(
       './cypress/fixtures/files/test.txt', {force: true});
     cy.get('#TransmitForm #step-0-field-6-0-input-0').type('Attached evidence');
@@ -147,14 +150,13 @@ describe("recipient exchange workflow", function () {
     open_platform_f();
 
     cy.then(() => {
-      // the channel the communications of the Authority land on names who reads them: a channel
-      // names user profiles, and the recipient reads by belonging to one
+      // the channel the communications of the Authority land on names who reads them
       cy.visit(`${platformFUrl}/#/admin/channels`);
       cy.contains("form[name='editContext']", "Communications of the Authority").within(() => {
         cy.get("[data-action='edit']").click();
         cy.get(".add-receiver-btn").click();
         cy.get('ng-select[name="selected.value"]').click();
-        cy.get('ng-select[name="selected.value"]').contains("Platform F Transmission Profile").click();
+        cy.get('ng-select[name="selected.value"]').contains("Platform F Recipient").click();
         cy.get("[data-action='save']").click();
       });
       cy.logout();

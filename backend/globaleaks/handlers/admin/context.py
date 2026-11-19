@@ -15,7 +15,6 @@ from globaleaks.models.config import DEFAULT_PROFILE_ID, \
     db_get_pid, db_get_profile_children
 from globaleaks.orm import db_add, db_del, db_get, transact
 from globaleaks.rest import requests, errors
-from globaleaks.handlers.admin.user_profile import db_local_context_of
 
 
 # The configuration a derived channel inherits from its template
@@ -179,14 +178,17 @@ def get_contexts(session, tid, language):
 
 def db_associate_context_profiles(session, context, profile_ids):
     """
-    Name on a channel the user profiles whose users receive on it
+    Name on a channel of a tenant profile the user profiles it hands to the accounts created with
+    them on the sites using the profile
+
+    The association is read only when an account is created: the accounts that exist keep the
+    channels they have, which are set on each channel of the site, account by account.
 
     :param session: An ORM session
     :param context: The channel
-    :param profile_ids: The user profiles whose users receive on the channel
+    :param profile_ids: The user profiles naming the channel
     """
-
-    if profile_ids is None:
+    if profile_ids is None or context.tid < DEFAULT_PROFILE_ID:
         return
 
     requested = set(profile_ids)
@@ -210,27 +212,6 @@ def db_associate_context_profiles(session, context, profile_ids):
     for profile_id in requested - current:
         session.add(models.UserProfileContext({'profile_id': profile_id,
                                                'context_id': context.id}))
-
-    for profile_id in requested ^ current:
-        attaching = profile_id in requested
-
-        for user in session.query(models.User) \
-                           .filter(models.User.profile_id == profile_id,
-                                   models.User.role == 'receiver'):
-            local = db_local_context_of(session, user.tid, context.id)
-            if local is None:
-                continue
-
-            attached = session.query(models.ReceiverContext) \
-                              .filter(models.ReceiverContext.context_id == local.id,
-                                      models.ReceiverContext.receiver_id == user.id)
-
-            if attaching and not attached.count():
-                session.add(models.ReceiverContext({'context_id': local.id,
-                                                    'receiver_id': user.id,
-                                                    'order': 0}))
-            elif not attaching:
-                attached.delete()
 
 
 def db_associate_context_receivers(session, context, receiver_ids):
@@ -604,5 +585,5 @@ class ContextInstance(BaseHandler):
         """
         yield self.check_confirmation()
 
-        return delete_context(self.request.tid, context_id,
-                              self.root_or_management_session())
+        yield delete_context(self.request.tid, context_id,
+                             self.root_or_management_session())

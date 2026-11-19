@@ -160,17 +160,17 @@ describe("admin configure, add, configure and delete tenants", () => {
     });
   };
 
-  // A channel names user profiles, not users
-  const add_profile_to_channel = (tenantUrl: string, channelName: string, profileName: string) => {
+  // A channel of a site names its recipients one by one
+  const add_recipient_to_channel = (tenantUrl: string, channelName: string, recipientName: string) => {
     cy.visit(`${tenantUrl}/#/admin/channels`);
     // await the channel by name: a snapshot taken while rendering missed channels
     cy.contains("form[name='editContext']", channelName).should("exist").within(() => {
       cy.get("[data-action='edit']").click();
       cy.get(".selection-list").then(($list) => {
-        if (!$list.text().includes(profileName)) {
+        if (!$list.text().includes(recipientName)) {
           cy.get(".add-receiver-btn").click();
           cy.get('ng-select[name="selected.value"]').click();
-          cy.get('ng-select[name="selected.value"]').contains(profileName).click();
+          cy.get('ng-select[name="selected.value"]').contains(recipientName).click();
         }
       });
       cy.get("[data-action='save']").click();
@@ -183,7 +183,7 @@ describe("admin configure, add, configure and delete tenants", () => {
     set_recipient_password(tenantUrl, recipientName);
     // only a recipient receives on a channel
     if (role === "receiver") {
-      add_profile_to_channel(tenantUrl, "Default", profileName);
+      add_recipient_to_channel(tenantUrl, "Default", recipientName);
     }
     complete_recipient_first_login(tenantUrl, recipientName);
   };
@@ -293,7 +293,6 @@ describe("admin configure, add, configure and delete tenants", () => {
 
     cy.get('[data-cy="advanced"]').click();
     cy.get('input[name="disable_submissions"]').click();
-    cy.get('input[name="node.dataModel.pgp"]').click();
 
     // The profile leaves the sites naming it the address of their own support, and holds the
     // rest: the lock beside the field says which of the two, and says it where the field is
@@ -341,7 +340,6 @@ describe("admin configure, add, configure and delete tenants", () => {
       cy.get('[data-cy="advanced"]').click();
       // What the profile holds reaches the site, which reads it and does not write it
       cy.get('input[name="disable_submissions"]').should('be.checked').and('be.disabled');
-      cy.get('input[name="node.dataModel.pgp"]').should('be.checked').and('be.disabled');
 
       // What the profile leaves free the site writes, and keeps
       cy.get('input[name="customSupportURL"]').should('have.value', profileSupportURL)
@@ -694,7 +692,8 @@ describe("the life of a tenant profile", () => {
     cy.get("#add-btn").click();
     cy.contains(".profileList", userProfileName).should("exist");
 
-    // a channel names user profiles, not users
+    // a channel of a tenant profile names user profiles: the accounts created with them on the
+    // sites start on the channel derived from it
     cy.get("#admin_channels").click();
     cy.get(".show-add-context-btn").click();
     cy.get("[name='new_context.name']").type(channelName);
