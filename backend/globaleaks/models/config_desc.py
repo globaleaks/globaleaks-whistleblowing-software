@@ -52,6 +52,8 @@ ConfigDescriptor = {
     'counter_tenants': Int(default=0),
     'crypto_escrow_prv_key': Unicode(default=''),
     'crypto_escrow_pub_key': Unicode(default=''),
+    'crypto_log_prv_key': Unicode(default=''),
+    'crypto_log_pub_key': Unicode(default=''),
     'crypto_support_prv_key': Unicode(default=''),
     'crypto_support_pub_key': Unicode(default=''),
 
@@ -129,7 +131,6 @@ ConfigDescriptor = {
     'onionservice': Unicode(default=''),
     'onionservice_enable': Bool(default=True),
     'password_change_period': Int(default=365),  # Days
-    'pgp': Bool(default=False),
     'primary_color': Unicode(default='#0978CF'),  # The brand color the palette of the interface is computed from
     'protected_users': List(),  # List of ids of users protected from deletion and password reset
     'profile': Unicode(default=uuid4),
@@ -288,7 +289,6 @@ ConfigFilters = {
         'onionservice',
         'onionservice_enable',
         'password_change_period',
-        'pgp',
         'primary_color',
         'profile',
         'reachable_via_web',
@@ -382,7 +382,6 @@ ConfigFilters = {
         'onionservice',
         'onionservice_enable',
         'password_change_period',
-        'pgp',
         'primary_color',
         'receipt_salt',
         'rootdomain',
@@ -543,7 +542,6 @@ ConfigFilters = {
         'maximum_filesize',
         'name',
         'onionservice',
-        'pgp',
         'primary_color',
         'receipt_salt',
         'rootdomain',

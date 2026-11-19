@@ -4,7 +4,7 @@ from globaleaks import __version__, models
 from globaleaks.handlers.admin import node, tenant
 from globaleaks.models.config import db_get_config_variable, db_set_config_variable
 from globaleaks.orm import transact, tw
-from globaleaks.rest import errors
+from globaleaks.rest import errors, requests
 from globaleaks.rest.errors import InputValidationError
 from globaleaks.state import State
 from globaleaks.tests import helpers
@@ -62,6 +62,18 @@ class TestNodeInstance(helpers.TestHandlerWithPopulatedDB):
         response = yield handler.get()
 
         self.assertIn('name', response)
+
+    @inlineCallbacks
+    def test_a_recipient_with_the_settings_permission_writes_every_general_setting(self):
+        permissions = {'can_manage_settings': True}
+        settings = yield self.request(role='receiver', permissions=permissions).get()
+        body = {k: 'changed' if k in settings else '' for k in requests.SiteSettingsDesc}
+
+        response = yield self.request(body, role='receiver', permissions=permissions).put()
+
+        for k in settings:
+            if k in requests.SiteSettingsDesc:
+                self.assertEqual(response[k], 'changed')
 
     def test_an_analyst_never_reaches_the_settings(self):
         handler = self.request(role='analyst', permissions={'can_manage_settings': True})

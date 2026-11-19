@@ -7,7 +7,8 @@ from twisted.internet.threads import deferToThread
 from globaleaks import models
 from globaleaks.handlers.operation import OperationHandler
 from globaleaks.handlers.user.keys import db_check_site_keys, db_share_site_keys
-from globaleaks.orm import db_log, transact
+from globaleaks.orm import db_log, db_write_lock, transact
+from globaleaks.rekeying import db_pq_user_key, db_rekey_user, enqueue_user
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.state import State
@@ -75,10 +76,7 @@ def change_password(session, tid, user_session, new_password, current_password):
     user.password_change_needed = False
 
     cc = user_session.cc
-    # A user may have a key also on a tenant without encryption (e.g. having the
-    # escrow enabled): left encrypted with the previous password, it would not
-    # be readable anymore and no login would be possible
-    if user.crypto_pub_key or config.get_val('encryption') or config.get_val('crypto_support_pub_key'):
+    if config.get_val('encryption') or config.get_val('crypto_support_pub_key'):
         # Upgrade legacy keys (e.g. a key recovered via a password reset)
         cc = db_rekey_user(session, tid, user, cc)
 
@@ -93,9 +91,12 @@ def change_password(session, tid, user_session, new_password, current_password):
             if db_pq_user_key(session, tid) and not GCE.is_pq_key(cc):
                 cc = GCE.upgrade_private_key(cc)
 
+            # A new keypair invalidates the support key wrap and the statistical key one
             user.crypto_pub_key = GCE.get_public_key(cc)
             user.crypto_bkp_key, user.crypto_rec_key = GCE.generate_recovery_key(cc)
             user.crypto_support_prv_key = ''
+            user.crypto_global_stat_prv_key = ''
+            user.crypto_log_prv_key = ''
 
         if not GCE.check_public_key(cc, user.crypto_pub_key):
             raise ValueError("The key of the session does not match the key of the user")
@@ -104,19 +105,11 @@ def change_password(session, tid, user_session, new_password, current_password):
 
         db_escrow_key(session, tid, user, cc)
 
+        # The keys of the site are given to, and taken from, the other accounts and the
+        # configuration of the site, that the user does not write: written on behalf of the
+        # system, as the user proves holding them with its private key
         db_share_site_keys(session, tid, user, cc)
         db_check_site_keys(session, tid)
-
-    reset_token = user_session.properties.get('reset_token')
-    if reset_token:
-        filepath = os.path.abspath(os.path.join(State.settings.ramdisk_path, sha256(reset_token).decode()))
-        directory_traversal_check(State.settings.ramdisk_path, filepath)
-        srm(filepath)
-        del user_session.properties['reset_token']
-
-    # Once the forced/reset change is performed the session is no longer exempt
-    # from confirmation: a subsequent voluntary change must prove the credential.
-    user_session.properties.pop('password_change_needed', None)
 
     db_log(session, tid=tid, type='change_password', user_id=user.id, object_id=user.id)
 

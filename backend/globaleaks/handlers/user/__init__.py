@@ -1,5 +1,4 @@
 # Handlers dealing with user preferences
-from nacl.encoding import Base64Encoder
 from nacl.exceptions import CryptoError
 
 import globaleaks.handlers.user.auditlog
@@ -14,8 +13,7 @@ from globaleaks.state import State
 from globaleaks.transactions import db_get_user
 from globaleaks.utils.crypto import GCE, generateRandomKey, sha256
 from globaleaks.utils.objectdict import ObjectDict
-from globaleaks.utils.pgp import PGPContext
-from globaleaks.utils.utility import datetime_now, datetime_null
+from globaleaks.utils.utility import datetime_now
 from globaleaks.handlers.admin.notification import db_get_notification
 
 
@@ -46,13 +44,12 @@ def db_grant_statistical_key(session, tid, stat_prv_key):
 
     for user in users:
         if db_is_statistical_key_holder(user):
-            user.crypto_global_stat_prv_key = Base64Encoder.encode(
-                GCE.asymmetric_encrypt(user.crypto_pub_key, stat_prv_key))
+            user.crypto_global_stat_prv_key = GCE.asymmetric_encrypt_b64(user.crypto_pub_key, stat_prv_key)
 
     config = ConfigFactory(session, tid)
     escrow_pub_key = config.get_val('crypto_escrow_pub_key')
     if escrow_pub_key and not config.get_val('crypto_stat_prv_key'):
-        config.set_val('crypto_stat_prv_key', Base64Encoder.encode(GCE.asymmetric_encrypt(escrow_pub_key, stat_prv_key)))
+        config.set_val('crypto_stat_prv_key', GCE.asymmetric_encrypt_b64(escrow_pub_key, stat_prv_key))
 
 
 def db_get_statistical_prv_key(session, tid, user, cc):
@@ -67,12 +64,12 @@ def db_get_statistical_prv_key(session, tid, user, cc):
     """
     try:
         if user.crypto_global_stat_prv_key:
-            return GCE.asymmetric_decrypt(cc, Base64Encoder.decode(user.crypto_global_stat_prv_key))
+            return GCE.asymmetric_decrypt_b64(cc, user.crypto_global_stat_prv_key)
 
         escrow_copy = ConfigFactory(session, tid).get_val('crypto_stat_prv_key')
         if user.tid == tid and user.crypto_escrow_prv_key and escrow_copy:
-            escrow_prv_key = GCE.asymmetric_decrypt(cc, Base64Encoder.decode(user.crypto_escrow_prv_key))
-            return GCE.asymmetric_decrypt(escrow_prv_key, Base64Encoder.decode(escrow_copy))
+            escrow_prv_key = GCE.asymmetric_decrypt_b64(cc, user.crypto_escrow_prv_key)
+            return GCE.asymmetric_decrypt_b64(escrow_prv_key, escrow_copy)
     except (ValueError, CryptoError):
         pass
 
@@ -104,6 +101,33 @@ def db_reconcile_statistical_key(session, tid, user, cc):
         config.set_val('crypto_stat_pub_key', stat_pub_key)
 
     db_grant_statistical_key(session, tid, stat_prv_key)
+
+
+def db_create_statistical_key(session, tid):
+    """
+    Give a site that encrypts its statistical key when somebody can receive it, an analyst holding
+    a key or the escrow
+
+    :param session: An ORM session
+    :param tid: A tenant ID
+    :return: The statistical private key, None when the site gets none
+    """
+    config = ConfigFactory(session, tid)
+    if not config.get_val('encryption') or config.get_val('crypto_stat_pub_key'):
+        return None
+
+    holders = [user for user in session.query(models.User)
+                                       .filter(models.User.tid == tid, models.User.crypto_pub_key != '')
+               if db_is_statistical_key_holder(user)]
+
+    if not holders and not config.get_val('crypto_escrow_pub_key'):
+        return None
+
+    stat_prv_key, stat_pub_key = GCE.generate_keypair()
+    config.set_val('crypto_stat_pub_key', stat_pub_key)
+    db_grant_statistical_key(session, tid, stat_prv_key)
+
+    return stat_prv_key
 
 
 def db_check_statistical_key(session, tid):
@@ -236,29 +260,6 @@ def serialize_user(session, user, language):
         ret['require_two_factor'] = True
 
     return get_localized_values(ret, user, user.localized_keys, language)
-
-
-
-def parse_pgp_options(user, request):
-    """
-    Used for parsing PGP key infos and fill related user configurations.
-
-    :param user: A user model
-    :param request: A request to be parsed
-    """
-    pgp_key_public = request['pgp_key_public']
-    remove_key = request['pgp_key_remove']
-
-    if not remove_key and pgp_key_public:
-        pgpctx = PGPContext(pgp_key_public)
-        user.pgp_key_public = pgp_key_public
-        user.pgp_key_fingerprint = pgpctx.fingerprint
-        user.pgp_key_expiration = pgpctx.expiration
-    else:
-        user.pgp_key_public = ''
-        user.pgp_key_fingerprint = ''
-        user.pgp_key_expiration = datetime_null()
-
 
 
 # Compatibility alias: the codebase reaches the user serializer under both

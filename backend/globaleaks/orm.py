@@ -1,5 +1,8 @@
+import contextlib
+import functools
+import inspect
+import json
 import secrets
-import time
 import sqlite3
 import sys
 import threading
@@ -350,26 +353,18 @@ def get_engine(db_uri=None, foreign_keys=True, orm_lockdown=True, pooled=False):
     if db_uri is None:
         db_uri = get_db_uri()
 
-    engine = create_engine(db_uri, connect_args={'timeout': 30}, echo=_ORM['debug'])
-
-    def authorizer_callback(action, table, column, sql_location, ignore):
-        if action in [SQLITE_DELETE,
-                      SQLITE_INSERT,
-                      SQLITE_READ,
-                      SQLITE_SELECT,
-                      SQLITE_TRANSACTION,
-                      SQLITE_UPDATE] or \
-           (action == SQLITE_FUNCTION and column in ['count',
-                                                     'length',
-                                                     'lower',
-                                                     'min',
-                                                     'max',
-                                                     'substr']):
-            return sqlite3.SQLITE_OK
+    kwargs = {}
+    connect_args = {'timeout': 30}
+    if pooled and ':memory:' not in db_uri:
+        if sqlite3.threadsafety != 0:
+            # A connection is used by a thread at a time; when returned to
+            # the pool its transaction is rolled back, releasing its locks
+            connect_args['check_same_thread'] = False
+            kwargs = {'poolclass': QueuePool, 'pool_size': _POOL_SIZE, 'max_overflow': -1}
         else:
             kwargs = {'poolclass': NullPool}
 
-    engine = create_engine(db_uri, connect_args=connect_args, echo=_ORM_DEBUG, **kwargs)
+    engine = create_engine(db_uri, connect_args=connect_args, echo=_ORM['debug'], **kwargs)
 
     @event.listens_for(engine, "connect")
     def do_connect(conn, connection_record):
@@ -535,6 +530,10 @@ def db_log(session, **kwargs):
 
     for key, value in kwargs.items():
          setattr(entry, key, value)
+
+    # Imported here: the encryption of the entries reaches the configuration and the reports
+    from globaleaks.handlers.auditlog import db_encrypt_log_entry  # noqa: PLC0415
+    db_encrypt_log_entry(session, entry)
 
     session.add(entry)
 

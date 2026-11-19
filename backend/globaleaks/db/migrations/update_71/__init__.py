@@ -37,13 +37,26 @@ them, feature by feature:
   it any more forgets it, and its first analyst gives it a new one.
 - Redaction log: the entries of the audit log recording a change of the
   temporary redaction name the redaction it replaced by its correct key.
+- Key of the logs: the data of the entries of the audit log is encrypted, with
+  the key of the report for the entries pertaining to a report and with the
+  key of the logs of the site for the others; the column crypto_key of an
+  entry tells which. The key of the logs is held by the administrators and the
+  auditors and kept for the escrow. On a site that encrypts, the migration
+  gives the keys the site misses to whoever can receive them, the accounts
+  holding a key and the escrow: the key of the logs to the administrators and
+  the auditors, the statistical key to the analysts; then it encrypts the
+  entries. A site that does not encrypt keeps its logs in the clear and
+  receives the keys when the encryption or the escrow is enabled; a site where
+  nobody can receive a key yet receives it with its first holder.
 """
 from sqlalchemy import func
 
 from globaleaks.db.migrations.update import MigrationBase
 from globaleaks.handlers.admin import tenant
+from globaleaks.handlers.auditlog import db_encrypt_clear_logs
+from globaleaks.handlers.user.keys import db_create_site_keys
 from globaleaks.models import Model, admin_permissions
-from globaleaks.models.config import db_set_config_variable, get_default
+from globaleaks.models.config import ConfigFactory, db_set_config_variable, get_default
 from globaleaks.models.enums import EnumStateFile, EnumUserRole, EnumVisibility
 from globaleaks.models.properties import *
 from globaleaks.utils.utility import datetime_never, datetime_now, datetime_null
@@ -55,6 +68,19 @@ from globaleaks.utils.utility import datetime_never, datetime_now, datetime_null
 # platform keeps alerting on the same horizon it was set to: leaving them
 # untouched would read 72 hours as 72 days and silence the alert for good.
 EXPIRATION_ALERT_DAYS = [3, 7, 14, 28]
+
+
+class AuditLog_v_70(Model):
+    __tablename__ = 'auditlog'
+    __table_args__ = {'sqlite_autoincrement': True}
+
+    id = Column(Integer, primary_key=True)
+    tid = Column(Integer, default=1)
+    date = Column(DateTime, default=datetime_now, nullable=False)
+    type = Column(UnicodeText(24), default='', nullable=False)
+    user_id = Column(UnicodeText(36))
+    object_id = Column(UnicodeText(36))
+    data = Column(JSON)
 
 
 class ReceiverTip_v_70(Model):
@@ -563,6 +589,20 @@ class MigrationScript(MigrationBase):
             if config.value and config.tid not in holders and config.tid not in escrowed:
                 config.value = ''
 
+    def migrate_site_keys(self):
+        """
+        A site that encrypts receives the keys it misses, the key of the logs and the statistical
+        key, and its entries of the audit log are encrypted
+        """
+        self.session_new.flush()
+
+        for t in self.session_new.query(self.model_to['Tenant']).filter(self.model_to['Tenant'].id < tenant.DEFAULT_PROFILE_ID):
+            if not ConfigFactory(self.session_new, t.id).get_val('encryption'):
+                continue
+
+            db_create_site_keys(self.session_new, t.id)
+            db_encrypt_clear_logs(self.session_new, t.id)
+
     def epilogue(self):
         tenant.db_create(self.session_new, {'active': False, 'mode': 'default', 'profile': 'default', 'name': 'GLOBALEAKS', 'subdomain': ''}, False)
         self.entries_count['SubmissionStatus'] += 3
@@ -587,3 +627,5 @@ class MigrationScript(MigrationBase):
         self.migrate_redaction_logs()
 
         self.migrate_statistical_keys()
+
+        self.migrate_site_keys()

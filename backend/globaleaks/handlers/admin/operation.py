@@ -11,11 +11,12 @@ from globaleaks.handlers.analyst import set_default_statistical_template
 from globaleaks.handlers.operation import OperationHandler
 from globaleaks.handlers.user.reset_password import db_generate_password_reset_token
 from globaleaks.handlers.user import get_user
-from globaleaks.handlers.user.keys import db_check_site_keys
-from globaleaks.handlers.user.operation import disable_2fa, reset_idp_binding
+from globaleaks.handlers.user.keys import db_check_site_keys, db_create_site_keys, db_share_site_keys
+from globaleaks.handlers.user.operation import decode_password_key, disable_2fa, reset_idp_binding
 from globaleaks.models import Config, ConfigL10N, InternalTip, User
 from globaleaks.models.config import configurable_keys, db_get_protected_users, db_get_customizable_keys, db_get_profile_children, db_reset_key, db_set_config_variable, get_default, protected_keys, unlockable_keys, ConfigDescriptor, ConfigFactory, ConfigL10NFactory, DEFAULT_PROFILE_ID
-from globaleaks.orm import db_del, db_get, db_log, transact, tw
+from globaleaks.orm import allow_key_change, db_del, db_get, db_log, db_write_lock, transact, tw
+from globaleaks.rekeying import db_pq_escrow_key
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.state import State
@@ -34,6 +35,10 @@ def enable_encryption(session, tid, user_id):
         raise errors.ForbiddenOperation
 
     ConfigFactory(session, tid).set_val('encryption', True)
+
+    # The keys of the site are born now if somebody can receive them, otherwise with their first holder
+    db_create_site_keys(session, tid)
+
     db_log(session, tid=tid, type='enable_encryption', user_id=user_id)
 
 
@@ -212,6 +217,12 @@ def toggle_escrow(session, tid, user_session):
 
             session.query(models.User).filter(models.User.tid == tid, models.User.id != user_session.user_id).update({models.User.password_change_needed: True}, synchronize_session=False)
 
+        # The escrow receives the keys of the site: those the operator reaches, or new ones
+        if user.tid == tid:
+            db_share_site_keys(session, tid, user, user_session.cc)
+
+        db_create_site_keys(session, tid)
+
     else:
         # Only an operator holding the escrow key (see rekeying.db_has_escrow_key) may disable it
         if not user_session.ek:
@@ -224,6 +235,10 @@ def toggle_escrow(session, tid, user_session):
         if protected_users and user_session.user_id not in protected_users:
             raise errors.ForbiddenOperation
 
+        # Only an operator holding the escrow key (see rekeying.db_has_escrow_key) may disable it
+        if not user_session.ek:
+            raise errors.ForbiddenOperation
+
         # The copies of the keys of the accounts and of the reports go with the escrow key
         for model in (models.User, models.InternalTip):
             if tid == 1:
@@ -233,9 +248,12 @@ def toggle_escrow(session, tid, user_session):
 
         session.query(models.User).filter(models.User.tid == tid).update({'crypto_escrow_prv_key': ''}, synchronize_session=False)
 
-        config.set_val('crypto_escrow_pub_key', '')
-        config.set_val('crypto_escrow_prv_key', '')
+        with allow_key_change(session):
+            config.set_val('crypto_escrow_pub_key', '')
+            config.set_val('crypto_escrow_prv_key', '')
+
         config.set_val('crypto_stat_prv_key', '')
+        config.set_val('crypto_log_prv_key', '')
 
         # Without the escrow copy the statistical key is reached by the analysts alone, if any
         db_check_site_keys(session, tid)
@@ -408,8 +426,9 @@ def reset_key(session, tid, user_id, var_name):
     db_log(session, tid=tid, type='reset_key', user_id=user_id)
 
 
-def db_set_user_password(session, tid, user_session, user_id, key):
-    user = db_get_user(session, tid, user_id)
+def db_get_user_escrow_cc(session, user_session, user):
+    """
+    Return the key of the user recovered with the escrow key of the operator
 
     Refused, instead of failing, where the key cannot be recovered: e.g. no
     escrow backup yet, written at the next login of the user, or a session

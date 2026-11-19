@@ -258,6 +258,8 @@ class _AuditLog(Model):
     user_id = Column(UnicodeText(36))
     object_id = Column(UnicodeText(36), index=True)
     data = Column(JSON)
+    # The key that encrypts data: '' none, 'log' the key of the logs of the site, 'tip' the key of the report
+    crypto_key = Column(UnicodeText(3), default='', nullable=False)
 
 
 class _Comment(Model):
@@ -1105,6 +1107,7 @@ class _User(Model):
     crypto_rec_key = Column(UnicodeText(80), default='', nullable=False)
     crypto_bkp_key = Column(UnicodeText(84), default='', nullable=False)
     crypto_global_stat_prv_key = Column(UnicodeText(84), default='', nullable=True)
+    crypto_log_prv_key = Column(UnicodeText(84), default='', nullable=False)
     crypto_escrow_prv_key = Column(UnicodeText(84), default='', nullable=False)
     crypto_escrow_bkp1_key = Column(UnicodeText(84), default='', nullable=False)
     crypto_escrow_bkp2_key = Column(UnicodeText(84), default='', nullable=False)
@@ -1550,10 +1553,7 @@ class User(_User, Base):
 
 
 class WhistleblowerFile(_WhistleblowerFile, Base):
-    @declared_attr
-    def __table_args__(self):
-        return (ForeignKeyConstraint(['internalfile_id'], ['internalfile.id'], ondelete='CASCADE', deferrable=True, initially='DEFERRED'),
-                ForeignKeyConstraint(['receivertip_id'], ['receivertip.id'], ondelete='CASCADE', deferrable=True, initially='DEFERRED'))
+    pass
 
 
 class _StatisticalReportTemplate(Model):

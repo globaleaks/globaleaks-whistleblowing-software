@@ -2,6 +2,7 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.sql.expression import func, and_, false
 from nacl.encoding import Base64Encoder
 from globaleaks import models
+from globaleaks.handlers.auditlog import decrypt_log_data
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.models.config import DEFAULT_PROFILE_ID, db_get_config_variable, db_get_pid, db_set_config_variable
 from globaleaks.orm import transact, tw
@@ -667,18 +668,25 @@ def _average(values):
     return sum(values) / len(values) if values else 0
 
 
-def _db_first_status_dates(session, tid, filtered_tips_subquery):
+def _db_first_status_dates(session, tid, filtered_tips_subquery, stat_prv_key=None):
     """
-    Return, by report, the date of its first opening and the one of its first closure
+    Return, by report, the date of its first opening and the one of its first closure; the changes
+    of status encrypted with the key of the report are read through its copy kept for the
+    statistical key
     """
     first_opened_by_tip = {}
     first_closed_by_tip = {}
+    tip_keys = {}
     status_logs = session.query(
         models.AuditLog.object_id,
         models.AuditLog.date,
-        models.AuditLog.data
+        models.AuditLog.data,
+        models.AuditLog.crypto_key,
+        models.InternalTip.crypto_stat_tip_prv_key
     ).join(
         filtered_tips_subquery, filtered_tips_subquery.c.id == models.AuditLog.object_id
+    ).join(
+        models.InternalTip, models.InternalTip.id == models.AuditLog.object_id
     ).filter(
         and_(
             models.AuditLog.tid == tid,
@@ -686,7 +694,10 @@ def _db_first_status_dates(session, tid, filtered_tips_subquery):
         )
     ).order_by(models.AuditLog.date.asc()).all()
 
-    for object_id, log_date, log_data in status_logs:
+    for object_id, log_date, log_data, crypto_key, crypto_stat_tip_prv_key in status_logs:
+        if crypto_key == 'tip':
+            log_data = _decrypt_status_log_data(log_data, crypto_stat_tip_prv_key, stat_prv_key, tip_keys, object_id)
+
         status = _get_status_from_audit_log_data(log_data)
         if status == 'opened' and object_id not in first_opened_by_tip:
             first_opened_by_tip[object_id] = log_date
@@ -777,7 +788,24 @@ def _db_exchange_counts(session, tid, filtered_tips_subquery):
     ).group_by(models.Comment.internaltip_id).all()
 
 
-def calculate_time_based_metrics(session, tid, filtered_tips_subquery):
+def _decrypt_status_log_data(log_data, crypto_stat_tip_prv_key, stat_prv_key, tip_keys, itip_id):
+    """
+    Return the data of a change of status encrypted with the key of its report, None when it
+    cannot be read
+    """
+    if not crypto_stat_tip_prv_key or not stat_prv_key:
+        return None
+
+    try:
+        if itip_id not in tip_keys:
+            tip_keys[itip_id] = GCE.asymmetric_decrypt(stat_prv_key, Base64Encoder.decode(crypto_stat_tip_prv_key.encode()))
+    except (ValueError, CryptoError):
+        return None
+
+    return decrypt_log_data(tip_keys[itip_id], log_data)
+
+
+def calculate_time_based_metrics(session, tid, filtered_tips_subquery, stat_prv_key=None):
     tip_rows = session.query(
         models.InternalTip.id,
         models.InternalTip.creation_date
@@ -791,7 +819,7 @@ def calculate_time_based_metrics(session, tid, filtered_tips_subquery):
 
     tip_creation_map = {tip_id: creation_date for tip_id, creation_date in tip_rows}
 
-    first_opened_by_tip, first_closed_by_tip = _db_first_status_dates(session, tid, filtered_tips_subquery)
+    first_opened_by_tip, first_closed_by_tip = _db_first_status_dates(session, tid, filtered_tips_subquery, stat_prv_key)
     opening_times, closure_times = _processing_times(tip_creation_map, first_opened_by_tip, first_closed_by_tip)
 
     response_times = []
@@ -827,7 +855,8 @@ def db_get_stats(session, tid, filters=None, language='en', user_id=None, user_c
     num_initially_anonymous_tips = _count_identity_tips(session, tid, filtered_tips_subquery, equals_creation_date=False)
 
     num_anonymous_tips = max(0, reports_count - num_subscribed_tips - num_initially_anonymous_tips)
-    time_metrics = calculate_time_based_metrics(session, tid, filtered_tips_subquery)
+    time_metrics = calculate_time_based_metrics(session, tid, filtered_tips_subquery,
+                                                _get_user_stat_prv_key(session, tid, user_id, user_cc))
 
     stats = {
         "reports_count": reports_count,
