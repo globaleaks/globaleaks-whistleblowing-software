@@ -5,8 +5,9 @@ from globaleaks import models
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.support import db_reconcile_support_user_access, \
                                          decrypt_tenant_support_private_key
-from globaleaks.handlers.user import db_check_statistical_key, serialize_user_profile, \
+from globaleaks.handlers.user import serialize_user_profile, \
                                      user_permissions
+from globaleaks.handlers.user.keys import db_check_site_keys
 from globaleaks.models import config, UserProfile
 from globaleaks.models.config import DEFAULT_PROFILE_ID
 from globaleaks.orm import db_get, transact, tw
@@ -418,7 +419,7 @@ def update_user_profile(session, tid, user_session, profile_id, request):
 
     # The accounts of a profile that stops naming the analysts give the statistical key back
     for affected_tid in {user.tid for user in affected_users}:
-        db_check_statistical_key(session, affected_tid)
+        db_check_site_keys(session, affected_tid)
 
     return profile, [user.id for user in affected_users]
 

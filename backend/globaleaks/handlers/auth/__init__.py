@@ -14,8 +14,8 @@ import globaleaks.handlers.auth.token  # noqa: F401
 from globaleaks.handlers.admin.user import db_create_user
 from globaleaks.handlers.admin.user_profile import db_resolve_default_user_profile
 from globaleaks.handlers.base import connection_check, BaseHandler
-from globaleaks.handlers.support import db_reconcile_support_key
-from globaleaks.handlers.user import db_reconcile_statistical_key, user_permissions
+from globaleaks.handlers.user import user_permissions
+from globaleaks.handlers.user.keys import db_share_site_keys
 from globaleaks.models import InternalTip, User, UserProfile
 
 from globaleaks.models.config import ConfigFactory
@@ -242,7 +242,6 @@ def db_provision_idp_user(session, tid, claims, username):
     user_desc['profile_id'] = profile_id
     user_desc['idp_id'] = claims['sub']
     user_desc['password'] = ''  # nosec B105
-    user_desc['pgp_key_remove'] = False
     user_desc = user_desc | user_permissions
 
     user = db_create_user(session, tid, None, user_desc, language, defer_password_setup=True)
@@ -252,10 +251,13 @@ def db_provision_idp_user(session, tid, claims, username):
     return user
 
 
+def db_get_receipt_key(session, tid, receipt, keys=None):
+    """
+    Return the key of a receipt
 
-
-
-def db_set_receipt_hash(session, tid, itip, receipt):
+    :param keys: The keys derived by the previous attempts of a transaction,
+                 not to derive them again (seconds) when it is retried
+    """
     # In key mode the receipt must be the client-derived 32-byte key; rejecting
     # any other format prevents a submission from downgrading the tenant mode.
     if not db_receipt_auth_is_legacy(session, tid):
@@ -445,7 +447,26 @@ def db_resolve_login_user(session, tid, username, idp_subject):
     return query.filter(User.username == username).one_or_none()
 
 
-def db_check_password(session, tid, user, password):
+@transact
+def get_legacy_password_salt(session, tid, username, client_ip, client_using_tor, idp_subject=None):
+    """
+    Return the salt of a user if the key of its password is derived by the
+    server, None if the login is refused anyway by the network it comes from
+    (see connection_check): its derivation would take its turn for nothing
+    """
+    user = db_resolve_login_user(session, tid, username, idp_subject)
+    if user is None or not user.hash or len(user.hash) == 64:
+        return None
+
+    try:
+        connection_check(tid, user.role, client_ip, client_using_tor)
+    except errors.InvalidAuthentication:
+        return None
+
+    return user.salt
+
+
+def db_check_password(session, tid, user, password, derived=None):
     """
     Check the password of an account, failing the login on a mismatch
 
@@ -453,6 +474,7 @@ def db_check_password(session, tid, user, password):
     :param tid: A tenant ID
     :param user: The account
     :param password: A provided password
+    :param derived: The key derived before the transaction (see legacy_calculate_key_and_hash)
     :return: The key derived from the password
     """
     try:
@@ -460,7 +482,7 @@ def db_check_password(session, tid, user, password):
             key = Base64Encoder.decode(password.encode())
             hash = sha256(key).decode()
         else:
-            key, hash = GCE.calculate_key_and_hash(password, user.salt)
+            key, hash = db_get_legacy_key_and_hash(derived, password, user.salt)
     except Exception:
         db_login_failure(session, tid, 0, user_id=user.id)
 
@@ -482,11 +504,12 @@ def db_unlock_private_key(session, tid, user, key):
     :return: The private key, empty when the account holds none
     """
     if user.crypto_prv_key:
-        return GCE.symmetric_decrypt(key, Base64Encoder.decode(user.crypto_prv_key))
+        crypto_prv_key = GCE.symmetric_decrypt_b64(key, user.crypto_prv_key)
+        return db_rekey_user(session, tid, user, crypto_prv_key, key)
 
     if State.tenants[tid].cache.encryption or \
        ConfigFactory(session, tid).get_val('crypto_support_pub_key'):
-        crypto_prv_key, _ = GCE.generate_keypair()
+        crypto_prv_key, _ = GCE.generate_keypair(pq=db_pq_user_key(session, tid))
 
         user.password_change_needed = True
 
@@ -495,26 +518,9 @@ def db_unlock_private_key(session, tid, user, key):
     return ''
 
 
-def db_propagate_login_keys(session, tid, user, crypto_prv_key):
-    """
-    A logging-in account reaching the statistical key gives it to the analysts still missing it, and
-    the first analyst of a site gives the site its key (covers activation-link and legacy accounts);
-    the support key alike
-
-    :param session: An ORM session
-    :param tid: A tenant ID
-    :param user: The account
-    :param crypto_prv_key: The private key of the account
-    """
-    db_reconcile_statistical_key(session, tid, user, crypto_prv_key)
-
-    if crypto_prv_key and user.crypto_support_prv_key:
-        db_reconcile_support_key(session, tid, user, crypto_prv_key)
-
-
 @transact
-def login(session, tid, username, password, authcode, client_using_tor, client_ip, dpop_jkt='', idp_subject=None):
-
+def login(session, tid, username, password, authcode, client_using_tor, client_ip, dpop_jkt='', idp_subject=None,
+          derived=None):
     """
     Login transaction for users' access
 
@@ -526,8 +532,17 @@ def login(session, tid, username, password, authcode, client_using_tor, client_i
     :param client_using_tor: A boolean signaling Tor usage
     :param client_ip:  The client IP
     :param idp_subject: The subject of the token issued by the identity provider
+    :param derived: The key derived before the transaction (see legacy_calculate_key_and_hash)
     :return: Returns a user session in case of success
     """
+    # Its writes (e.g. the record of a failure) are those of an anonymous request on the tenant
+
+    # The user is read under the lock: a change of the user committed
+    # meanwhile (e.g. disabling it, setting its password) revokes its
+    # sessions before its commit, and the session opened here from what was
+    # read before it would remain
+    db_write_lock(session)
+
     user = db_resolve_login_user(session, tid, username, idp_subject)
 
     if user is None:
@@ -540,7 +555,7 @@ def login(session, tid, username, password, authcode, client_using_tor, client_i
 
     connection_check(tid, user.role, client_ip, client_using_tor)
 
-    key = db_check_password(session, tid, user, password)
+    key = db_check_password(session, tid, user, password, derived)
 
     if user.two_factor_secret:
         if authcode == '':
@@ -565,7 +580,10 @@ def login(session, tid, username, password, authcode, client_using_tor, client_i
 
     user.last_login = datetime_now()
 
-    db_propagate_login_keys(session, tid, user, crypto_prv_key)
+    # The keys of the site are given to the other accounts and to the configuration of the site,
+    # that the user does not write: written on behalf of the system, as the user proves holding
+    # them with its private key
+    db_share_site_keys(session, tid, user, crypto_prv_key)
 
     db_log(session, tid=tid, type='login', user_id=user.id)
 
@@ -573,7 +591,9 @@ def login(session, tid, username, password, authcode, client_using_tor, client_i
     for r in user_permissions:
         permissions[r] = r in user.profile.permissions_list
 
-    user_session = Sessions.new(tid, user.id, user.tid, user.username, user.role, crypto_prv_key, user.crypto_escrow_prv_key, user.profile.roles_list, permissions, sk=user.crypto_support_prv_key, dpop_jkt=dpop_jkt)
+    user_session = Sessions.new(tid, user.id, user.tid, user.username, user.role, crypto_prv_key,
+                                db_has_escrow_key(session, user, crypto_prv_key), user.profile.roles_list, permissions,
+                                sk=user.crypto_support_prv_key, dpop_jkt=dpop_jkt)
 
     user_session.properties['password_change_needed'] = user.password_change_needed
     user_session.properties['require_two_factor'] = State.tenants[tid].cache.two_factor and not user.two_factor_secret
@@ -595,6 +615,8 @@ def login_idp(session, tid, claims, client_using_tor, client_ip, dpop_jkt=''):
     :param client_ip: The client IP
     :return: Returns a user session in case of success
     """
+    # Its writes are those of an anonymous request on the tenant until the account is resolved
+
     subject = claims.get('sub')
     if not subject:
         raise errors.InvalidAuthentication
@@ -620,14 +642,17 @@ def login_idp(session, tid, claims, client_using_tor, client_ip, dpop_jkt=''):
         if not username:
             raise errors.InvalidAuthentication
 
+        # The provisioning, enabled by the administrators of the tenant, creates the account on
+        # their behalf: the request is not yet the one of a user
         user = db_provision_idp_user(session, tid, claims, username)
+
 
     connection_check(tid, user.role, client_ip, client_using_tor)
 
     crypto_prv_key = ''
     if State.tenants[tid].cache.encryption or \
        ConfigFactory(session, tid).get_val('crypto_support_pub_key'):
-        crypto_prv_key, _ = GCE.generate_keypair()
+        crypto_prv_key, _ = GCE.generate_keypair(pq=db_pq_user_key(session, tid))
 
     user.password_change_needed = True
     user.last_login = datetime_now()
@@ -638,7 +663,11 @@ def login_idp(session, tid, claims, client_using_tor, client_ip, dpop_jkt=''):
     for r in user_permissions:
         permissions[r] = r in user.profile.permissions_list
 
-    user_session = Sessions.new(tid, user.id, user.tid, user.username, user.role, crypto_prv_key, user.crypto_escrow_prv_key, user.profile.roles_list, permissions, sk=user.crypto_support_prv_key, dpop_jkt=dpop_jkt)
+    # The private key generated above is not the one of the account: the escrow key it holds is not
+    # reachable with it
+    user_session = Sessions.new(tid, user.id, user.tid, user.username, user.role, crypto_prv_key,
+                                user.crypto_escrow_prv_key != '', user.profile.roles_list, permissions,
+                                sk=user.crypto_support_prv_key, dpop_jkt=dpop_jkt)
 
     user_session.idp_id = user.idp_id
 
@@ -749,10 +778,6 @@ class AuthenticationHandler(BaseHandler):
         # The login is performed on the tenant of the request and on no other
         tid = self.request.tid
 
-        salt = yield get_legacy_password_salt(tid, request['username'], self.request.client_ip,
-                                              self.request.client_using_tor)
-        derived = yield legacy_calculate_key_and_hash(request['password'], salt)
-
         idp_subject = None
         session = None
 
@@ -772,6 +797,10 @@ class AuthenticationHandler(BaseHandler):
                                           self.get_dpop_thumbprint())
 
         if session is None:
+            salt = yield get_legacy_password_salt(tid, request['username'], self.request.client_ip,
+                                                  self.request.client_using_tor, idp_subject)
+            derived = yield legacy_calculate_key_and_hash(request['password'], salt)
+
             session = yield login(tid,
                                   request['username'],
                                   request['password'],
@@ -779,19 +808,11 @@ class AuthenticationHandler(BaseHandler):
                                   self.request.client_using_tor,
                                   self.request.client_ip,
                                   self.get_dpop_thumbprint(),
-                                  idp_subject)
+                                  idp_subject,
+                                  derived)
 
-
-        if tid != self.request.tid:
-            # The session is issued for the redirect login flow: a freshly loaded
-            # client on the target tenant adopts it via /api/auth/tokenauth with
-            # its own DPoP key. Flag it as presentable as an authtoken so that
-            # token login is restricted to such sessions and never accepts a
-            # primary session id.
-            session.properties['authtoken'] = True
-            return {
-                'redirect': f'https://{State.tenants[tid].cache.hostname}/#/login?token={session.id}'
-            }
+        if session.cc:
+            yield enqueue_user(session.user_tid, session.user_id, session.cc, escrow=bool(session.ek))
 
         return session.serialize()
 
@@ -847,10 +868,16 @@ class ReceiptAuthHandler(BaseHandler):
             if not self.state.tenants[self.request.tid].cache['enable_receipt_login']:
                 raise errors.ForbiddenOperation
 
+            salt = yield get_legacy_receipt_salt(self.request.tid)
+            derived = yield legacy_calculate_key_and_hash(request['receipt'], salt)
+
             session = yield login_whistleblower(self.request.tid, request['receipt'],
                                                 self.request.client_using_tor,
-                                                dpop_jkt=dpop_jkt)
+                                                dpop_jkt=dpop_jkt,
+                                                derived=derived)
 
+            if session.cc:
+                yield enqueue_whistleblower(session.tid, session.user_id, session.cc)
         else:
             if not self.state.accept_submissions or self.state.tenants[self.request.tid].cache['disable_submissions']:
                 raise errors.SubmissionDisabled
@@ -949,7 +976,8 @@ class TenantAuthSwitchHandler(BaseHandler):
                                self.session.ek,
                                permissions=self.session.permissions,
                                sk=self.session.sk,
-                               dpop_jkt=self.get_dpop_thumbprint())
+                               dpop_jkt=self.get_dpop_thumbprint(),
+                               parent=self.session.id)
 
 
         session.properties['management_session'] = True

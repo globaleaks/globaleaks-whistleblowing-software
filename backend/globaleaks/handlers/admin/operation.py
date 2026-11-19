@@ -10,7 +10,8 @@ from globaleaks.handlers.admin.notification import db_get_notification
 from globaleaks.handlers.analyst import set_default_statistical_template
 from globaleaks.handlers.operation import OperationHandler
 from globaleaks.handlers.user.reset_password import db_generate_password_reset_token
-from globaleaks.handlers.user import db_check_statistical_key, get_user
+from globaleaks.handlers.user import get_user
+from globaleaks.handlers.user.keys import db_check_site_keys
 from globaleaks.handlers.user.operation import disable_2fa, reset_idp_binding
 from globaleaks.models import Config, ConfigL10N, InternalTip, User
 from globaleaks.models.config import configurable_keys, db_get_protected_users, db_get_customizable_keys, db_get_profile_children, db_reset_key, db_set_config_variable, get_default, protected_keys, unlockable_keys, ConfigDescriptor, ConfigFactory, ConfigL10NFactory, DEFAULT_PROFILE_ID
@@ -237,7 +238,7 @@ def toggle_escrow(session, tid, user_session):
         config.set_val('crypto_stat_prv_key', '')
 
         # Without the escrow copy the statistical key is reached by the analysts alone, if any
-        db_check_statistical_key(session, tid)
+        db_check_site_keys(session, tid)
 
     db_log(session, tid=tid, type='toggle_escrow', user_id=user_session.user_id)
 

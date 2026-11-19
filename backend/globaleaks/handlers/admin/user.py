@@ -11,10 +11,10 @@ from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.support import db_reconcile_support_user_access, \
                                          decrypt_tenant_support_private_key, \
                                          is_support_admin
-from globaleaks.handlers.user import db_check_statistical_key, db_reconcile_statistical_key, \
-                                     parse_pgp_options, \
+from globaleaks.handlers.user import parse_pgp_options, \
                                      serialize_user, \
                                      user_permissions
+from globaleaks.handlers.user.keys import db_check_site_keys, db_share_site_keys
 from globaleaks.handlers.user.reset_password import db_generate_password_reset_token
 from globaleaks.models import fill_localized_keys
 from globaleaks.models.config import db_get_protected_users
@@ -144,7 +144,7 @@ def db_user_needs_keys(defer_password_setup, encryption, request, escrow_pub_key
 def db_generate_user_keys(session, tid, user, user_session, key, token):
     """
     Generate the key pair of an account and its recovery key; the creating user keeps a copy for
-    the activation link and reconciles the statistical key
+    the activation link and gives the keys of the site it reaches
 
     :param session: An ORM session
     :param tid: A tenant ID
@@ -163,7 +163,7 @@ def db_generate_user_keys(session, tid, user, user_session, key, token):
             set_tmp_key(session, user_session, user, token, cc)
 
         current_user = db_get(session, models.User, models.User.id == user_session.user_id)
-        db_reconcile_statistical_key(session, tid, current_user, user_session.cc)
+        db_share_site_keys(session, tid, current_user, user_session.cc)
 
     return cc
 
@@ -356,7 +356,7 @@ def db_delete_user(session, tid, user_session, user_id, check):
         # Delete the personal profile of the users configured with a standard role
         db_del(session, models.UserProfile, models.UserProfile.id == user_id)
 
-    db_check_statistical_key(session, tid)
+    db_check_site_keys(session, tid)
 
     db_log(session, tid=tid, type='delete_user', user_id=user_session.user_id, object_id=user_id, data=stats)
 
@@ -519,7 +519,7 @@ def db_update_user(session, tid, user_session, user_id, request, language):
     permissions_changed = db_update_user_permissions(session, user, request)
 
     # An account that stops being an analyst gives the statistical key back
-    db_check_statistical_key(session, tid)
+    db_check_site_keys(session, tid)
 
     is_now_support_admin = is_support_admin(user)
     db_reconcile_support_user_access(session, tid, user, support_private_key, admin_capable=is_now_support_admin)

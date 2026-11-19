@@ -6,7 +6,7 @@ from twisted.internet.threads import deferToThread
 
 from globaleaks import models
 from globaleaks.handlers.operation import OperationHandler
-from globaleaks.handlers.user import db_check_statistical_key, db_reconcile_statistical_key
+from globaleaks.handlers.user.keys import db_check_site_keys, db_share_site_keys
 from globaleaks.orm import db_log, transact
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
@@ -104,8 +104,8 @@ def change_password(session, tid, user_session, new_password, current_password):
 
         db_escrow_key(session, tid, user, cc)
 
-        db_reconcile_statistical_key(session, tid, user, cc)
-        db_check_statistical_key(session, tid)
+        db_share_site_keys(session, tid, user, cc)
+        db_check_site_keys(session, tid)
 
     reset_token = user_session.properties.get('reset_token')
     if reset_token:
