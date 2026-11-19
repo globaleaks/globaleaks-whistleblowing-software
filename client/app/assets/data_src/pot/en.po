@@ -78,6 +78,13 @@ msgstr "Administrators authorized to change user passwords:"
 msgid "Advanced"
 msgstr "Advanced"
 
+msgid ""
+"After the change the current key will be invalidated and a new key will be "
+"generated."
+msgstr ""
+"After the change the current key will be invalidated and a new key will be "
+"generated."
+
 msgid "All"
 msgstr "All"
 
@@ -243,6 +250,9 @@ msgstr "Checkbox label"
 
 msgid "City"
 msgstr "City"
+
+msgid "Clone"
+msgstr "Clone"
 
 msgid "Close"
 msgstr "Close"
@@ -2252,6 +2262,9 @@ msgid "Copied to clipboard"
 msgstr "Copied to clipboard"
 msgid "Colors"
 msgstr "Colors"
+
+msgid "The search on the contents of the reports is not available."
+msgstr "The search on the contents of the reports is not available."
 
 msgid "Select a reporting channel:"
 msgstr "Select a reporting channel:"

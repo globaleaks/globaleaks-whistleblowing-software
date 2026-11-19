@@ -19,7 +19,8 @@ from globaleaks.handlers.auditlog import db_get_report_audit_log, decrypt_log_ha
 from globaleaks.handlers.admin.context import admin_serialize_context
 from globaleaks.handlers.admin.node import db_admin_serialize_node
 from globaleaks.handlers.admin.notification import db_get_notification
-from globaleaks.handlers.base import BaseHandler, db_tip_key, open_tip_file, with_tip_key
+from globaleaks.handlers.base import BaseHandler
+from globaleaks.handlers.custodian import db_get_custodians
 from globaleaks.handlers.operation import OperationHandler
 from globaleaks.handlers.public import db_get_submission_statuses
 from globaleaks.handlers.whistleblower.submission import db_create_receivertip, decrypt_tip, MAX_ANSWERS_DEPTH
@@ -1628,7 +1629,14 @@ def create_identityaccessrequest(session, tid, user_session, itip_id, request):
 
     db_log(session, tid=tid, type='request_identity_access', user_id=user_id, object_id=itip.id)
 
-    for custodian in custodians:
+    custodians = 0
+    for custodian in db_get_custodians(session, tid):
+        custodians += 1
+
+        # A custodian not holding a key yet takes the request from another custodian at its login
+        if not custodian.crypto_pub_key:
+            continue
+
         iarc = models.IdentityAccessRequestCustodian()
         iarc.identityaccessrequest_id = iar.id
         iarc.custodian_id = custodian.id

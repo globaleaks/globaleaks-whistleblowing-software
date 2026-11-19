@@ -182,6 +182,15 @@ AdminUserDesc = {
     'send_activation_link': bool
 }
 
+AdminUserCloneDesc = {
+    'user_id': uuid_regexp,
+    'username': str,
+    'name': str,
+    'mail_address': email_regexp,
+    'send_activation_link': bool,
+    'reports': bool
+}
+
 AdminUserDeleteDesc = {
     'total_reports': int,
     'exclusive_reports': int,
@@ -317,7 +326,6 @@ AdminNodeDesc = {
     'two_factor': bool,
     'adminonly': bool,
     'custom_support_url': url_regexp_or_empty,
-    'pgp': bool,
     'primary_color': hex_color_regexp,
     'user_privacy_policy_text': str,
     'user_privacy_policy_url': str,

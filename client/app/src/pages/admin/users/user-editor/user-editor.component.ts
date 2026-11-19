@@ -1,4 +1,4 @@
-import {Component, OnInit, inject, input, output} from "@angular/core";
+import {Component, ElementRef, OnInit, inject, input, output} from "@angular/core";
 import {TranslatePipe} from "@ngx-translate/core";
 import {NgForm, FormsModule} from "@angular/forms";
 import {NgbModal, NgbTooltipModule} from "@ng-bootstrap/ng-bootstrap";
@@ -8,6 +8,7 @@ import {Constants} from "@app/shared/constants/constants";
 import {DeleteConfirmationComponent} from "@app/shared/modals/delete-confirmation/delete-confirmation.component";
 import {PermissionGroup, buildPermissionGroups} from "@app/pages/admin/users/permissions";
 import {PasswordSetComponent} from "@app/shared/modals/password-set/password-set.component";
+import {UserCloneComponent} from "@app/shared/modals/user-clone/user-clone.component";
 import {NodeResolver} from "@app/shared/resolvers/node.resolver";
 import {PreferenceResolver} from "@app/shared/resolvers/preference.resolver";
 import {UtilsService} from "@app/shared/services/utils.service";
@@ -44,6 +45,7 @@ export class UserEditorComponent implements OnInit {
   // A link pointing at this user opens its card and brings it into view
   readonly expanded = input(false);
   readonly deleted = output<string>();
+  readonly cloned = output<void>();
   editing = false;
   filteredProfiles: UserProfile[];
   changePasswordArgs: { password_change_needed: string };
@@ -128,23 +130,13 @@ export class UserEditorComponent implements OnInit {
   }
 
   saveUser(userData: User) {
-    const user = userData;
-    if (user.pgp_key_remove) {
-      user.pgp_key_public = "";
-    }
+    return this.utilsService.updateAdminUser(userData.id, userData).subscribe();
+  }
 
-    if (user.pgp_key_public !== "") {
-      user.pgp_key_remove = false;
-    }
-
-    return this.utilsService.updateAdminUser(userData.id, userData).subscribe({
-      error:()=>{
-        const uploaderInput = this.uploaderInput();
-        if (uploaderInput) {
-          uploaderInput.nativeElement.value = "";
-        }
-      }
-    });
+  cloneUser(user: User) {
+    const modalRef = this.modalService.open(UserCloneComponent, {backdrop: "static", keyboard: false, ariaLabelledBy: "modal-title"});
+    modalRef.componentInstance.user = user;
+    modalRef.closed.subscribe(() => this.cloned.emit());
   }
 
   deleteUser(user: User, statsChanged = false) {
@@ -181,17 +173,6 @@ export class UserEditorComponent implements OnInit {
   resetUserPassword(user: User) {
     this.utilsService.runAdminOperation("send_password_reset_email", {"value": user.id}, true).subscribe();
   }
-
-  loadPublicKeyFile(files: FileList | null, user:User) {
-    const file = files?.[0];
-    if (file) {
-      this.utilsService.readFileAsText(file)
-        .subscribe((txt: string) => {
-          this.user().pgp_key_public = txt;
-          return this.saveUser(user);
-        });
-    }
-  };
 
   getUserID() {
     return this.authenticationData.session?.user_id;

@@ -3,8 +3,8 @@ from datetime import datetime
 from types import SimpleNamespace
 from uuid import uuid4
 from sqlalchemy.orm.exc import NoResultFound
-from twisted.internet import reactor, task
-from twisted.internet.defer import DeferredLock, inlineCallbacks
+from twisted.internet.defer import inlineCallbacks, succeed
+from nacl.encoding import Base64Encoder
 from twisted.trial import unittest
 
 from globaleaks import models
@@ -13,13 +13,21 @@ from globaleaks.handlers.recipient import rtip
 from globaleaks.handlers.whistleblower import wbtip
 from globaleaks.jobs.delivery import Delivery
 from globaleaks.models.config import db_set_config_variable
-from globaleaks.orm import transact
+from globaleaks.orm import allow_key_change, transact
 from globaleaks.rest import errors
 from globaleaks.state import State
 from globaleaks.tests import helpers
 from globaleaks.utils import crypto
 from globaleaks.utils.crypto import GCE
 from globaleaks.utils.utility import datetime_never, datetime_now
+
+
+def redactor(user_id):
+    """
+    The session of a recipient allowed to mask and to redact the content of the reports
+    """
+    return SimpleNamespace(user_id=user_id, cc=helpers.USER_PRV_KEY,
+                           permissions=SimpleNamespace(can_mask_information=True, can_redact_information=True))
 
 
 @transact
@@ -1122,7 +1130,8 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
             'temporary_redaction': temporary_redaction
         }
 
-        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'],
+                               permissions={'can_redact_information': True, 'can_mask_information': True})
         yield handler.put(redaction_id)
 
     @inlineCallbacks
@@ -1214,6 +1223,7 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
         for reference_id, ranges in zip(references['public'], ([{'start': 0, 'end': 5}],
                                                                [{'start': '-inf', 'end': 'inf'}])):
             body['reference_id'] = reference_id
+            body['temporary_redaction'] = ranges
             handler = self.request(body, role='receiver', user_id=self.dummy_receiver_1['id'])
             yield handler.post()
 
@@ -1222,7 +1232,7 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
         # The redaction of a personal comment is listed to every recipient of
         # the report: another one, who cannot read the comment, cannot change it
         itip_id = (yield self.get_rtips())[0]['id']
-        author, other = self.dummyReceiver_1['id'], self.dummyReceiver_2['id']
+        author, other = self.dummy_receiver_1['id'], self.dummy_receiver_2['id']
 
         comment = yield rtip.create_comment(1, author, itip_id, 'personal note', 'personal', helpers.USER_PRV_KEY)
 
@@ -1394,7 +1404,7 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
                     'temporary_redaction': []
                 }
 
-                yield rtip.update_redaction(1, rtip_desc['receiver_id'], redaction_id, body, stale_tip, helpers.USER_PRV_KEY)
+                yield rtip.update_redaction(1, redactor(rtip_desc['receiver_id']), redaction_id, body, stale_tip)
 
                 r = permanent_redaction[0]
                 expected[r['start']:r['end'] + 1] = chr(0x2588) * (r['end'] - r['start'] + 1)
@@ -1594,7 +1604,7 @@ class TestReportTemporaryRedaction(helpers.TestHandlerWithPopulatedDB):
             itip_id = rtip_desc['id']
             receiver_id = rtip_desc['receiver_id']
 
-            comment = yield rtip.create_comment(1, receiver_id, itip_id, 'IRRELEVANT_PERSONAL_DATA comment')
+            comment = yield rtip.create_comment(1, receiver_id, itip_id, 'IRRELEVANT_PERSONAL_DATA comment', user_cc=helpers.USER_PRV_KEY)
 
             tip = yield self.read_rtip(itip_id, receiver_id)
             field_id, entry, original_answer = self.find_redactable_answer(tip)
@@ -1857,7 +1867,7 @@ class TestRedactionWithoutEncryption(helpers.TestHandlerWithPopulatedDB):
                      'permanent_redaction': [{'start': 0, 'end': 5}], 'temporary_redaction': []})
 
         tip, _ = yield rtip.get_rtip(1, rtip_desc['receiver_id'], rtip_desc['id'], 'en')
-        yield rtip.update_redaction(1, rtip_desc['receiver_id'], redaction_id, body, tip)
+        yield rtip.update_redaction(1, redactor(rtip_desc['receiver_id']), redaction_id, body, tip)
 
         tip, _ = yield rtip.get_rtip(1, rtip_desc['receiver_id'], rtip_desc['id'], 'en')
         contents = {c['id']: c['content'] for c in tip['comments']}
@@ -1903,7 +1913,7 @@ class TestIdentityAccessRequestWithoutEncryption(helpers.TestHandlerWithPopulate
         handler = self.request({'request_motivation': 'motivation'}, role='receiver', user_id=rtip_desc['receiver_id'])
         yield handler.post(rtip_desc['id'])
 
-        requests = yield custodian.get_identityaccessrequest_list(1, self.dummyCustodian['id'], helpers.USER_PRV_KEY)
+        requests = yield custodian.get_identityaccessrequest_list(1, self.dummy_custodian['id'], helpers.USER_PRV_KEY)
         self.assertEqual([r['request_motivation'] for r in requests], ['motivation'])
 
 
@@ -1955,13 +1965,13 @@ class TestIdentityAccessRequestsCollection(helpers.TestHandlerWithPopulatedDB):
             address = session.query(models.User.mail_address).filter(models.User.id == user_id).one()[0]
             return session.query(models.Mail).filter(models.Mail.address == address).count()
 
-        self.assertTrue((yield notified(self.dummyCustodian['id'])))
+        self.assertTrue((yield notified(self.dummy_custodian['id'])))
         self.assertFalse((yield notified(custodian2['id'])))
 
-        yield custodian.update_identityaccessrequest(1, self.dummyCustodian['id'], iar['id'],
+        yield custodian.update_identityaccessrequest(1, self.dummy_custodian['id'], iar['id'],
                                                      {'reply': 'denied', 'reply_motivation': ''})
 
-        yield self.remove_user_key(self.dummyCustodian['id'])
+        yield self.remove_user_key(self.dummy_custodian['id'])
 
         handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
         yield self.assertFailure(handler.post(rtip_desc['id']), errors.ForbiddenOperation)
@@ -1983,12 +1993,12 @@ class TestIdentityAccessRequestsCollection(helpers.TestHandlerWithPopulatedDB):
         handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
         yield self.assertFailure(handler.post(rtip_desc['id']), errors.ForbiddenOperation)
 
-        handler = self.request(body, role='receiver', user_id=self.dummyReceiver_2['id'])
+        handler = self.request(body, role='receiver', user_id=self.dummy_receiver_2['id'])
         yield self.assertFailure(handler.post(rtip_desc['id']), errors.ForbiddenOperation)
 
         # The custodian the request was addressed to is not there anymore to
         # reply: the report is not left without a way to ask for the identity
-        yield self.set_user_enabled(self.dummyCustodian['id'], False)
+        yield self.set_user_enabled(self.dummy_custodian['id'], False)
 
         handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
         yield handler.post(rtip_desc['id'])
@@ -2013,7 +2023,7 @@ class TestIdentityAccessRequestsCollection(helpers.TestHandlerWithPopulatedDB):
         self.assertEqual(iar1['reply'], 'pending')
 
         # The custodian of the first request leaves and another one arrives
-        yield self.set_user_enabled(self.dummyCustodian['id'], False)
+        yield self.set_user_enabled(self.dummy_custodian['id'], False)
         yield self.set_user_enabled(custodian2['id'], True)
 
         handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
@@ -2021,9 +2031,9 @@ class TestIdentityAccessRequestsCollection(helpers.TestHandlerWithPopulatedDB):
         self.assertEqual(iar2['reply'], 'pending')
 
         # The custodian of the first request comes back and authorizes it
-        yield self.set_user_enabled(self.dummyCustodian['id'], True)
+        yield self.set_user_enabled(self.dummy_custodian['id'], True)
 
-        yield custodian.update_identityaccessrequest(1, self.dummyCustodian['id'], iar1['id'],
+        yield custodian.update_identityaccessrequest(1, self.dummy_custodian['id'], iar1['id'],
                                                      {'reply': 'authorized', 'reply_motivation': ''},
                                                      helpers.USER_PRV_KEY)
 

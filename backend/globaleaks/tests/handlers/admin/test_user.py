@@ -1,16 +1,20 @@
+from nacl.encoding import Base64Encoder
 from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
 from globaleaks.handlers.admin import user
 from globaleaks.handlers.admin.user_profile import db_create_user_profile
 from globaleaks.handlers.base import BaseHandler
+from globaleaks.handlers.recipient import rtip
 from globaleaks.handlers.user import serialize_user
+from globaleaks.handlers.user.keys import db_share_site_keys
 from globaleaks.models.config import db_set_config_variable
 from globaleaks.orm import transact, tw
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
+from globaleaks.utils.crypto import GCE
 
 
 class TestSessionRevocationOnUpdate(helpers.TestInstanceHandler):
@@ -334,3 +338,264 @@ class TestGrantEnforcement(helpers.TestHandlerWithPopulatedDB):
         request['pgp_key_remove'] = False
         request['send_activation_link'] = False
         return request
+
+
+class TestUserCloning(helpers.TestHandlerWithPopulatedDB):
+    _handler = user.UserCloning
+
+    @inlineCallbacks
+    def setUp(self):
+        yield helpers.TestHandlerWithPopulatedDB.setUp(self)
+        yield self.perform_full_submission_actions()
+        yield self.set_source_profile()
+
+    @transact
+    def set_source_profile(self, session):
+        source = session.query(models.User).filter(models.User.id == self.dummy_receiver_1['id']).one()
+        source.readonly = True
+        source.forcefully_selected = True
+
+        option = session.query(models.FieldOption) \
+                        .filter(models.FieldOption.field_id == models.Field.id,
+                                models.Field.tid == 1).first()
+        option.trigger_receiver = [source.id]
+
+    @transact
+    def get_clone(self, session, user_id):
+        clone = session.query(models.User).filter(models.User.id == user_id).one()
+        source = session.query(models.User).filter(models.User.id == self.dummy_receiver_1['id']).one()
+
+        def contexts(uid):
+            return sorted(x[0] for x in session.query(models.ReceiverContext.context_id)
+                                               .filter(models.ReceiverContext.receiver_id == uid))
+
+        def profile_contexts(profile_id):
+            return sorted(x[0] for x in session.query(models.UserProfileContext.context_id)
+                                               .filter(models.UserProfileContext.profile_id == profile_id))
+
+        triggered = [o.id for o in session.query(models.FieldOption) if user_id in o.trigger_receiver]
+
+        rtips = {}
+        for rtip in session.query(models.ReceiverTip) \
+                           .filter(models.ReceiverTip.receiver_id.in_([source.id, clone.id])):
+            rtips.setdefault(rtip.receiver_id, {})[rtip.internaltip_id] = rtip.crypto_tip_prv_key
+
+        return {
+            'role': (clone.role, source.role),
+            'shared_profile': source.profile_id != source.id,
+            'profile_id': (clone.profile_id, source.profile_id),
+            'permissions': (sorted(clone.permissions_list), sorted(source.permissions_list)),
+            'settings': ([getattr(clone, k) for k in user.CLONED_USER_KEYS],
+                         [getattr(source, k) for k in user.CLONED_USER_KEYS]),
+            'contexts': (contexts(clone.id), contexts(source.id)),
+            'profile_contexts': (profile_contexts(clone.profile_id), profile_contexts(source.profile_id)),
+            'triggered': triggered,
+            'escrow_bkp1_key': clone.crypto_escrow_bkp1_key,
+            'rtips': (rtips.get(clone.id, {}), rtips.get(source.id, {}))
+        }
+
+    def clone_request(self, reports):
+        return {
+            'user_id': self.dummy_receiver_1['id'],
+            'username': 'clone',
+            'name': 'Clone',
+            'mail_address': 'clone@example.org',
+            'send_activation_link': False,
+            'reports': reports
+        }
+
+    @inlineCallbacks
+    def test_clone_takes_role_profile_channels_and_triggers(self):
+        handler = self.request(self.clone_request(False), role='admin')
+        response = yield handler.post()
+
+        clone = yield self.get_clone(response['id'])
+        self.assertEqual(response['name'], 'Clone')
+        self.assertEqual(clone['role'][0], clone['role'][1])
+        self.assertEqual(clone['permissions'][0], clone['permissions'][1])
+        self.assertEqual(clone['settings'][0], clone['settings'][1])
+        if clone['shared_profile']:
+            self.assertEqual(clone['profile_id'][0], clone['profile_id'][1])
+        else:
+            self.assertEqual(clone['profile_id'][0], response['id'])
+        self.assertTrue(clone['contexts'][1])
+        self.assertEqual(clone['contexts'][0], clone['contexts'][1])
+        # the channels come from those the source receives on, and name the clone on its profile
+        if not clone['shared_profile']:
+            self.assertEqual(clone['profile_contexts'][0], clone['contexts'][1])
+        self.assertEqual(len(clone['triggered']), 1)
+        self.assertEqual(clone['rtips'][0], {})
+
+    @inlineCallbacks
+    def test_clone_with_reports_reaches_the_reports_of_the_source(self):
+        handler = self.request(self.clone_request(True), role='admin')
+        response = yield handler.post()
+
+        clone = yield self.get_clone(response['id'])
+        clone_rtips, source_rtips = clone['rtips']
+        self.assertTrue(source_rtips)
+        self.assertEqual(set(clone_rtips), set(source_rtips))
+
+        # The clone opens the reports with its own key, recovered here through the escrow
+        clone_cc = GCE.asymmetric_decrypt(helpers.ESCROW_PRV_KEY, Base64Encoder.decode(clone['escrow_bkp1_key']))
+        for itip_id, key in source_rtips.items():
+            self.assertEqual(GCE.asymmetric_decrypt(clone_cc, Base64Encoder.decode(clone_rtips[itip_id])),
+                             GCE.asymmetric_decrypt(helpers.USER_PRV_KEY, Base64Encoder.decode(key)))
+
+    @inlineCallbacks
+    def test_clone_with_reports_requires_escrow(self):
+        handler = self.request(self.clone_request(True), role='admin')
+        handler.session.ek = False
+        yield self.assertFailure(handler.post(), errors.ForbiddenOperation)
+
+        handler = self.request(self.clone_request(False), role='admin')
+        handler.session.ek = False
+        yield handler.post()
+
+
+class TestCustodianCloning(helpers.TestHandlerWithPopulatedDB):
+    _handler = user.UserCloning
+
+    @inlineCallbacks
+    def setUp(self):
+        yield helpers.TestHandlerWithPopulatedDB.setUp(self)
+        yield self.perform_full_submission_actions()
+
+        for rtip_desc in (yield self.get_rtips()):
+            user_session = Sessions.new(1, rtip_desc['receiver_id'], 1, 'recipient', 'recipient', helpers.USER_PRV_KEY, '')
+            yield rtip.create_identityaccessrequest(1, user_session, rtip_desc['id'], {'request_motivation': 'motivation'})
+
+    @transact
+    def get_requests(self, session, user_id):
+        return {iarc.identityaccessrequest_id: iarc.crypto_tip_prv_key
+                for iarc in session.query(models.IdentityAccessRequestCustodian)
+                                   .filter(models.IdentityAccessRequestCustodian.custodian_id == user_id)}
+
+    @transact
+    def get_escrow_bkp1_key(self, session, user_id):
+        return session.query(models.User.crypto_escrow_bkp1_key).filter(models.User.id == user_id).one()[0]
+
+    @transact
+    def login_custodian(self, session, user_id):
+        custodian = session.query(models.User).filter(models.User.id == user_id).one()
+        db_share_site_keys(session, 1, custodian, helpers.USER_PRV_KEY)
+
+    def clone_request(self):
+        return {
+            'user_id': self.dummy_custodian['id'],
+            'username': 'clone',
+            'name': 'Clone',
+            'mail_address': 'clone@example.org',
+            'send_activation_link': False,
+            'reports': False
+        }
+
+    @inlineCallbacks
+    def assert_same_requests(self, clone_id, clone_cc):
+        source_requests = yield self.get_requests(self.dummy_custodian['id'])
+        clone_requests = yield self.get_requests(clone_id)
+        self.assertTrue(source_requests)
+        self.assertEqual(set(clone_requests), set(source_requests))
+
+        for iar_id, key in source_requests.items():
+            self.assertEqual(GCE.asymmetric_decrypt(clone_cc, Base64Encoder.decode(clone_requests[iar_id])),
+                             GCE.asymmetric_decrypt(helpers.USER_PRV_KEY, Base64Encoder.decode(key)))
+
+    @inlineCallbacks
+    def test_clone_takes_the_requests_of_the_source_through_the_escrow(self):
+        handler = self.request(self.clone_request(), role='admin')
+        response = yield handler.post()
+
+        bkp_key = yield self.get_escrow_bkp1_key(response['id'])
+        clone_cc = GCE.asymmetric_decrypt(helpers.ESCROW_PRV_KEY, Base64Encoder.decode(bkp_key))
+        yield self.assert_same_requests(response['id'], clone_cc)
+
+    @inlineCallbacks
+    def test_clone_takes_the_requests_at_the_login_of_another_custodian(self):
+        handler = self.request(self.clone_request(), role='admin')
+        handler.session.ek = False
+        response = yield handler.post()
+
+        self.assertEqual((yield self.get_requests(response['id'])), {})
+
+        yield self.login_custodian(self.dummy_custodian['id'])
+
+        bkp_key = yield self.get_escrow_bkp1_key(response['id'])
+        clone_cc = GCE.asymmetric_decrypt(helpers.ESCROW_PRV_KEY, Base64Encoder.decode(bkp_key))
+        yield self.assert_same_requests(response['id'], clone_cc)
+
+    @inlineCallbacks
+    def test_clone_takes_the_new_requests(self):
+        handler = self.request(self.clone_request(), role='admin')
+        handler.session.ek = False
+        response = yield handler.post()
+
+        for rtip_desc in (yield self.get_rtips()):
+            user_session = Sessions.new(1, rtip_desc['receiver_id'], 1, 'recipient', 'recipient', helpers.USER_PRV_KEY, '')
+            yield rtip.create_identityaccessrequest(1, user_session, rtip_desc['id'], {'request_motivation': 'motivation'})
+
+        self.assertTrue((yield self.get_requests(response['id'])))
+
+
+class TestAnalystCloning(helpers.TestHandlerWithPopulatedDB):
+    _handler = user.UserCloning
+
+    @transact
+    def get_stat_key(self, session, user_id):
+        return session.query(models.User.crypto_global_stat_prv_key).filter(models.User.id == user_id).one()[0]
+
+    @transact
+    def get_escrow_bkp1_key(self, session, user_id):
+        return session.query(models.User.crypto_escrow_bkp1_key).filter(models.User.id == user_id).one()[0]
+
+    @transact
+    def login(self, session, user_id):
+        analyst = session.query(models.User).filter(models.User.id == user_id).one()
+        db_share_site_keys(session, 1, analyst, helpers.USER_PRV_KEY)
+
+    def clone_request(self):
+        return {
+            'user_id': self.dummy_analyst['id'],
+            'username': 'clone',
+            'name': 'Clone',
+            'mail_address': 'clone@example.org',
+            'send_activation_link': False,
+            'reports': False
+        }
+
+    @transact
+    def escrow_statistical_key(self, session):
+        db_set_config_variable(session, 1, 'crypto_stat_prv_key',
+                               Base64Encoder.encode(GCE.asymmetric_encrypt(helpers.ESCROW_PUB_KEY, helpers.STAT_PRV_KEY)))
+
+    @inlineCallbacks
+    def test_clone_takes_the_statistical_key_through_the_escrow(self):
+        yield self.escrow_statistical_key()
+
+        handler = self.request(self.clone_request(), role='admin')
+        response = yield handler.post()
+
+        self.assertTrue((yield self.get_stat_key(response['id'])))
+
+    @inlineCallbacks
+    def test_clone_takes_the_statistical_key_of_the_source_through_the_escrow(self):
+        # The site keeps no escrow copy of the statistical key: the escrow opens that of the source
+        handler = self.request(self.clone_request(), role='admin')
+        response = yield handler.post()
+
+        stat_key = yield self.get_stat_key(response['id'])
+        bkp_key = yield self.get_escrow_bkp1_key(response['id'])
+        clone_cc = GCE.asymmetric_decrypt(helpers.ESCROW_PRV_KEY, Base64Encoder.decode(bkp_key))
+        self.assertEqual(GCE.asymmetric_decrypt(clone_cc, Base64Encoder.decode(stat_key)), helpers.STAT_PRV_KEY)
+
+    @inlineCallbacks
+    def test_clone_takes_the_statistical_key_at_the_login_of_another_analyst(self):
+        handler = self.request(self.clone_request(), role='admin')
+        handler.session.ek = False
+        response = yield handler.post()
+
+        self.assertFalse((yield self.get_stat_key(response['id'])))
+
+        yield self.login(self.dummy_analyst['id'])
+
+        self.assertTrue((yield self.get_stat_key(response['id'])))

@@ -427,6 +427,14 @@ export class HttpService {
     return this.httpClient.get<rtipResolverModel[]>("api/recipient/rtips");
   }
 
+  // The ids of the reports whose label or answers contain a term: the answers
+  // are searched by the server and never leave it
+  searchReceiverTips(term: string): Observable<string[]> {
+    return this.httpClient.post<string[]>("api/recipient/rtips/search", {term}, {
+      context: new HttpContext().set(BACKGROUND_REQUEST, true)
+    });
+  }
+
   requestStatisticsResource(filters?: {
     context_id?: string,
     channel?: (string | number)[],
@@ -544,6 +552,10 @@ export class HttpService {
 
   requestAddAdminUser(param: NewUser): Observable<User> {
     return this.httpClient.post<User>("api/admin/users", param);
+  }
+
+  requestCloneAdminUser(param: { user_id: string, username: string, name: string, mail_address: string, send_activation_link: boolean, reports: boolean }): Observable<User> {
+    return this.httpClient.post<User>("api/admin/users/clone", param);
   }
 
   requestUpdateAdminUser(id: string, param: User): Observable<User> {
