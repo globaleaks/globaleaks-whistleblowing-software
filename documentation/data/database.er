@@ -3,6 +3,7 @@
     schema {label:"TEXT"}
 [auditlog]
     *id {label:"INTEGER"}
+    crypto_key {label:"TEXT(3)"}
     data {label:"TEXT"}
     date {label:"DATETIME"}
     object_id {label:"TEXT(36)"}
@@ -14,16 +15,25 @@
     author_id {label:"TEXT(36)"}
     content {label:"TEXT"}
     creation_date {label:"DATETIME"}
+    hash_sha256 {label:"TEXT(64)"}
+    hash_sha512 {label:"TEXT(128)"}
     internaltip_id {label:"TEXT(36)"}
     new {label:"BOOLEAN"}
+    state {label:"INTEGER"}
+    verification_date {label:"DATETIME"}
     visibility {label:"INTEGER"}
 [internaltip]
     *id {label:"TEXT(36)"}
     access_count {label:"INTEGER"}
+    additional_questionnaire_id {label:"TEXT(36)"}
+    allow_transmission {label:"BOOLEAN"}
     context_id {label:"TEXT(36)"}
     creation_date {label:"DATETIME"}
+    crypto_escrow_bkp1_key {label:"TEXT(84)"}
+    crypto_escrow_bkp2_key {label:"TEXT(84)"}
     crypto_prv_key {label:"TEXT(84)"}
     crypto_pub_key {label:"TEXT(56)"}
+    crypto_stat_tip_prv_key {label:"TEXT(84)"}
     crypto_tip_prv_key {label:"TEXT(84)"}
     crypto_tip_pub_key {label:"TEXT(56)"}
     deprecated_crypto_files_pub_key {label:"TEXT(56)"}
@@ -36,13 +46,14 @@
     operator_id {label:"TEXT(33)"}
     progressive {label:"INTEGER"}
     receipt_change_needed {label:"BOOLEAN"}
-    receipt_hash {label:"TEXT(44)"}
+    receipt_hash {label:"TEXT(64)"}
     reminder_date {label:"DATETIME"}
     score {label:"INTEGER"}
     status {label:"TEXT(36)"}
     substatus {label:"TEXT(36)"}
     tid {label:"INTEGER"}
     tor {label:"BOOLEAN"}
+    type {label:"TEXT(24)"}
     update_date {label:"DATETIME"}
 [tenant]
     *id {label:"INTEGER"}
@@ -53,16 +64,21 @@
     additional_questionnaire_id {label:"TEXT(36)"}
     allow_recipients_selection {label:"BOOLEAN"}
     description {label:"TEXT"}
+    exchange {label:"BOOLEAN"}
     hidden {label:"BOOLEAN"}
+    internally_available {label:"BOOLEAN"}
     maximum_selectable_receivers {label:"INTEGER"}
     name {label:"TEXT"}
     order {label:"INTEGER"}
+    provide_access_code {label:"BOOLEAN"}
     questionnaire_id {label:"TEXT(36)"}
     score_threshold_high {label:"INTEGER"}
     score_threshold_medium {label:"INTEGER"}
     select_all_receivers {label:"BOOLEAN"}
     show_receivers_in_alphabetical_order {label:"BOOLEAN"}
     show_steps_navigation_interface {label:"BOOLEAN"}
+    slug {label:"TEXT(100)"}
+    template_id {label:"TEXT(36)"}
     tid {label:"INTEGER"}
     tip_reminder {label:"INTEGER"}
     tip_timetolive {label:"INTEGER"}
@@ -84,10 +100,21 @@
 [enabledlanguage]
     *name {label:"TEXT(12)"}
     *tid {label:"INTEGER"}
+[context_additional_questionnaire]
+    *context_id {label:"TEXT(36)"}
+    *questionnaire_id {label:"TEXT(36)"}
 [customtexts]
     *lang {label:"TEXT(12)"}
     *tid {label:"INTEGER"}
     texts {label:"TEXT"}
+[exchange]
+    *id {label:"TEXT(36)"}
+    channel {label:"TEXT(36)"}
+    questionnaire {label:"TEXT(36)"}
+    request_questionnaire {label:"TEXT(36)"}
+    source {label:"TEXT(36)"}
+    target {label:"TEXT(36)"}
+    type {label:"INTEGER"}
 [field]
     *id {label:"TEXT(36)"}
     description {label:"TEXT"}
@@ -98,6 +125,7 @@
     multi_entry {label:"BOOLEAN"}
     placeholder {label:"TEXT"}
     required {label:"BOOLEAN"}
+    statistical {label:"BOOLEAN"}
     step_id {label:"TEXT(36)"}
     template_id {label:"TEXT(36)"}
     template_override_id {label:"TEXT(36)"}
@@ -159,14 +187,6 @@
 [user]
     *id {label:"TEXT(36)"}
     accepted_privacy_policy {label:"DATETIME"}
-    can_delete_submission {label:"BOOLEAN"}
-    can_edit_general_settings {label:"BOOLEAN"}
-    can_grant_access_to_reports {label:"BOOLEAN"}
-    can_mask_information {label:"BOOLEAN"}
-    can_postpone_expiration {label:"BOOLEAN"}
-    can_redact_information {label:"BOOLEAN"}
-    can_reopen_reports {label:"BOOLEAN"}
-    can_transfer_access_to_reports {label:"BOOLEAN"}
     change_email_address {label:"TEXT"}
     change_email_date {label:"DATETIME"}
     change_email_token {label:"TEXT"}
@@ -176,14 +196,19 @@
     crypto_escrow_bkp1_key {label:"TEXT(84)"}
     crypto_escrow_bkp2_key {label:"TEXT(84)"}
     crypto_escrow_prv_key {label:"TEXT(84)"}
+    crypto_global_stat_prv_key {label:"TEXT(84)"}
+    crypto_log_prv_key {label:"TEXT(84)"}
     crypto_prv_key {label:"TEXT(84)"}
     crypto_pub_key {label:"TEXT(56)"}
     crypto_rec_key {label:"TEXT(80)"}
+    crypto_support_prv_key {label:"TEXT"}
     description {label:"TEXT"}
     enabled {label:"BOOLEAN"}
     forcefully_selected {label:"BOOLEAN"}
-    hash {label:"TEXT(44)"}
+    hash {label:"TEXT(64)"}
+    idp_id {label:"TEXT"}
     language {label:"TEXT(12)"}
+    last_expiration_reminder_date {label:"DATETIME"}
     last_login {label:"DATETIME"}
     mail_address {label:"TEXT"}
     name {label:"TEXT"}
@@ -193,38 +218,61 @@
     pgp_key_expiration {label:"DATETIME"}
     pgp_key_fingerprint {label:"TEXT"}
     pgp_key_public {label:"TEXT"}
+    profile_id {label:"TEXT(36)"}
     public_name {label:"TEXT"}
     readonly {label:"BOOLEAN"}
     reminder_date {label:"DATETIME"}
     role {label:"INTEGER"}
     salt {label:"TEXT(24)"}
+    status {label:"INTEGER"}
     tid {label:"INTEGER"}
     two_factor_secret {label:"TEXT(32)"}
     username {label:"TEXT"}
+[user_profile]
+    *id {label:"TEXT(36)"}
+    name {label:"TEXT"}
+    role {label:"INTEGER"}
+    tid {label:"INTEGER"}
+[user_profile_role]
+    *profile_id {label:"TEXT(36)"}
+    *role {label:"INTEGER"}
 [internalfile]
     *id {label:"TEXT(36)"}
     content_type {label:"TEXT"}
     creation_date {label:"DATETIME"}
+    hash_sha256 {label:"TEXT(64)"}
+    hash_sha512 {label:"TEXT(128)"}
     internaltip_id {label:"TEXT(36)"}
     name {label:"TEXT"}
     new {label:"BOOLEAN"}
     reference_id {label:"TEXT(36)"}
     size {label:"TEXT"}
+    state {label:"INTEGER"}
+    verification_date {label:"DATETIME"}
+[internaltip_transmission]
+    *internaltip_id {label:"TEXT(36)"}
+    *transmitting_internaltip_id {label:"TEXT(36)"}
 [internaltipanswers]
     *internaltip_id {label:"TEXT(36)"}
     *questionnaire_hash {label:"TEXT(64)"}
     answers {label:"TEXT"}
     creation_date {label:"DATETIME"}
+    hash_sha256 {label:"TEXT(64)"}
+    hash_sha512 {label:"TEXT(128)"}
+    questionnaire_id {label:"TEXT(36)"}
 [internaltipdata]
     *internaltip_id {label:"TEXT(36)"}
     *key {label:"TEXT"}
     creation_date {label:"DATETIME"}
+    hash_sha256 {label:"TEXT(64)"}
+    hash_sha512 {label:"TEXT(128)"}
     value {label:"TEXT"}
 [mail]
     *id {label:"TEXT(36)"}
     address {label:"TEXT"}
     body {label:"TEXT"}
     creation_date {label:"DATETIME"}
+    secondary_smtp {label:"BOOLEAN"}
     subject {label:"TEXT"}
     tid {label:"INTEGER"}
 [receiver_context]
@@ -238,10 +286,14 @@
     content_type {label:"TEXT"}
     creation_date {label:"DATETIME"}
     description {label:"TEXT"}
+    hash_sha256 {label:"TEXT(64)"}
+    hash_sha512 {label:"TEXT(128)"}
     internaltip_id {label:"TEXT(36)"}
     name {label:"TEXT"}
     new {label:"BOOLEAN"}
     size {label:"INTEGER"}
+    state {label:"INTEGER"}
+    verification_date {label:"DATETIME"}
     visibility {label:"INTEGER"}
 [receivertip]
     *id {label:"TEXT(36)"}
@@ -267,9 +319,19 @@
     path1 {label:"TEXT"}
     path2 {label:"TEXT"}
     tid {label:"INTEGER"}
-[sqlite_sequence]
-    name {label:"NULL"}
-    seq {label:"NULL"}
+[statisticalreport]
+    *id {label:"TEXT(36)"}
+    creation_date {label:"DATETIME"}
+    data {label:"TEXT"}
+    label {label:"TEXT"}
+    template_id {label:"TEXT(36)"}
+    tid {label:"INTEGER"}
+[statisticalreporttemplate]
+    *id {label:"TEXT(36)"}
+    creation_date {label:"DATETIME"}
+    data {label:"TEXT"}
+    label {label:"TEXT"}
+    tid {label:"INTEGER"}
 [submissionstatus]
     *id {label:"TEXT(36)"}
     *tid {label:"INTEGER"}
@@ -284,23 +346,63 @@
     submissionstatus_id {label:"TEXT(36)"}
     tip_timetolive {label:"INTEGER"}
 [subscriber]
+    *id {label:"TEXT(36)"}
     *tid {label:"INTEGER"}
+    accreditation_date {label:"DATETIME"}
     activation_token {label:"TEXT"}
     client_ip_address {label:"TEXT"}
     client_user_agent {label:"TEXT"}
+    creation_date {label:"DATETIME"}
     email {label:"TEXT"}
     language {label:"TEXT(12)"}
     name {label:"TEXT"}
+    organization_email {label:"TEXT"}
+    organization_institutional_site {label:"TEXT"}
     organization_location {label:"TEXT"}
     organization_name {label:"TEXT"}
     organization_tax_code {label:"TEXT"}
     organization_vat_code {label:"TEXT"}
     phone {label:"TEXT"}
+    recipient_email {label:"TEXT"}
+    recipient_name {label:"TEXT"}
+    recipient_surname {label:"TEXT"}
+    recipient_tax_code {label:"TEXT"}
+    recipient_user_id {label:"TEXT"}
     registration_date {label:"DATETIME"}
+    requestor_id {label:"TEXT"}
+    state {label:"INTEGER"}
     subdomain {label:"TEXT"}
     surname {label:"TEXT"}
+    tax_code {label:"TEXT"}
     tos1 {label:"TEXT"}
     tos2 {label:"TEXT"}
+    user_id {label:"TEXT"}
+[supportmessage]
+    *id {label:"TEXT(36)"}
+    author_id {label:"TEXT(36)"}
+    content {label:"TEXT"}
+    creation_date {label:"DATETIME"}
+    new {label:"BOOLEAN"}
+    support_request_id {label:"TEXT(36)"}
+[supportrequest]
+    *id {label:"TEXT(36)"}
+    author_id {label:"TEXT(36)"}
+    creation_date {label:"DATETIME"}
+    crypto_author_prv_key {label:"TEXT"}
+    crypto_prv_key {label:"TEXT"}
+    crypto_pub_key {label:"TEXT"}
+    mail_address {label:"TEXT"}
+    progressive {label:"INTEGER"}
+    root_crypto_prv_key {label:"TEXT"}
+    status {label:"INTEGER"}
+    tid {label:"INTEGER"}
+    update_date {label:"DATETIME"}
+[user_profile_context]
+    *context_id {label:"TEXT(36)"}
+    *profile_id {label:"TEXT(36)"}
+[user_profile_permission]
+    *permission {label:"TEXT"}
+    *profile_id {label:"TEXT(36)"}
 [whistleblowerfile]
     *id {label:"TEXT(36)"}
     access_date {label:"DATETIME"}
@@ -308,47 +410,64 @@
     new {label:"BOOLEAN"}
     receivertip_id {label:"TEXT(36)"}
 internaltip 1--* comment
-tenant 1--* internaltip
 context 1--* internaltip
-tenant 1--* context
+tenant 1--* internaltip
 questionnaire 1--* context
+tenant 1--* context
 tenant 1--* questionnaire
-tenant 1--1 config
-enabledlanguage 1--1 config_l10n
-enabledlanguage 1--1 config_l10n
-tenant 1--1 enabledlanguage
-tenant 1--1 customtexts
-field ?--* field
-step ?--* field
+tenant 1--* config
+enabledlanguage 1--* config_l10n
+enabledlanguage 1--* config_l10n
+tenant 1--* enabledlanguage
+questionnaire 1--* context_additional_questionnaire
+context 1--* context_additional_questionnaire
+tenant 1--* customtexts
 field ?--* field
 tenant 1--* field
 field ?--* field
+field ?--* field
+step ?--* field
 questionnaire 1--* step
-field 1--1 fieldattr
+field 1--* fieldattr
 field 1--* fieldoption
-fieldoption 1--1 fieldoptiontriggerfield
-field 1--1 fieldoptiontriggerfield
-step 1--1 fieldoptiontriggerstep
-fieldoption 1--1 fieldoptiontriggerstep
+field 1--* fieldoptiontriggerfield
+fieldoption 1--* fieldoptiontriggerfield
+step 1--* fieldoptiontriggerstep
+fieldoption 1--* fieldoptiontriggerstep
 tenant ?--* file
 internaltip 1--* identityaccessrequest
-user 1--1 identityaccessrequest_custodian
-identityaccessrequest 1--1 identityaccessrequest_custodian
+identityaccessrequest 1--* identityaccessrequest_custodian
+user 1--* identityaccessrequest_custodian
+user_profile_role 1--* user
+user_profile_role 1--* user
+user_profile 1--* user
 tenant 1--* user
+tenant 1--* user_profile
+user_profile 1--* user_profile_role
 internaltip 1--* internalfile
-internaltip 1--1 internaltipanswers
-internaltip 1--1 internaltipdata
+internaltip 1--1 internaltip_transmission
+internaltip 1--1 internaltip_transmission
+internaltip 1--* internaltipanswers
+internaltip 1--* internaltipdata
 tenant 1--* mail
-user 1--1 receiver_context
-context 1--1 receiver_context
+user 1--* receiver_context
+context 1--* receiver_context
 internaltip 1--* receiverfile
 user 1--* receivertip
 internaltip 1--* receivertip
 internaltip 1--* redaction
 tenant 1--* redirect
-tenant 1--1 submissionstatus
+statisticalreporttemplate ?--* statisticalreport
+tenant 1--* statisticalreport
+tenant 1--* statisticalreporttemplate
+tenant 1--* submissionstatus
 submissionstatus 1--* submissionsubstatus
-submissionstatus 1--1 submissionsubstatus
-tenant 1--1 subscriber
-internalfile 1--* whistleblowerfile
+submissionstatus 1--* submissionsubstatus
+tenant 1--* subscriber
+supportrequest 1--* supportmessage
+tenant 1--* supportrequest
+context 1--* user_profile_context
+user_profile 1--* user_profile_context
+user_profile 1--* user_profile_permission
 receivertip 1--* whistleblowerfile
+internalfile 1--* whistleblowerfile
