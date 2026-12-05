@@ -11,6 +11,7 @@ from globaleaks.models import config, profiles, serializers
 from globaleaks.models.config import db_get_configs, \
     db_get_config_variable, db_set_config_variable
 from globaleaks.orm import db_del, db_get, transact, tw
+from globaleaks.rekeying import db_pq_escrow_key
 from globaleaks.rest import errors, requests
 from globaleaks.utils.crypto import GCE
 from globaleaks.utils.log import log
@@ -211,7 +212,7 @@ def db_wizard(session, tid, hostname, request):
     profiles.load_profile(session, tid, request['profile'])
 
     if encryption and escrow:
-        crypto_escrow_prv_key, crypto_escrow_pub_key = GCE.generate_keypair()
+        crypto_escrow_prv_key, crypto_escrow_pub_key = GCE.generate_keypair(pq=db_pq_escrow_key(session, tid))
 
         node.set_val('crypto_escrow_pub_key', crypto_escrow_pub_key)
 

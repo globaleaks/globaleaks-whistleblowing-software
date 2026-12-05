@@ -559,7 +559,6 @@ class HybridKEMTests:
         self.assertRaises(CryptoError, crypto.GCE.content_decrypt, legacy_prv, crypto.GCE.content_encrypt(pub, b'', prv))
 
 
-
 class TestHybridCrypto(HybridKEMTests, HybridCryptoTestCase):
     """
     Tests for the hybrid scheme, Composite ML-KEM id-MLKEM1024-ECDH-P384-SHA3-256

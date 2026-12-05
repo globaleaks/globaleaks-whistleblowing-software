@@ -1,11 +1,14 @@
 # Handlers dealing with user operations
 import os
 from nacl.encoding import Base32Encoder, Base64Encoder
+from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
 from globaleaks.handlers.operation import OperationHandler
-from globaleaks.orm import db_log, transact
+from globaleaks.orm import db_log, db_write_lock, transact
+from globaleaks.rekeying import db_rekey_user, enqueue_user
 from globaleaks.rest import errors
+from globaleaks.sessions import Sessions
 from globaleaks.state import State
 from globaleaks.transactions import db_get_user
 from globaleaks.utils.crypto import GCE, sha256
@@ -15,6 +18,13 @@ from globaleaks.utils.utility import datetime_now
 
 @transact
 def change_password(session, tid, user_session, new_password, current_password):
+    """
+    :return: The private key of the user, upgraded if needed: the caller
+             stores it in the session once the transaction is committed
+    """
+    # The key of the session is verified against the stored keys
+    db_write_lock(session)
+
     user = db_get_user(session, tid, user_session.user_id)
 
     config = models.config.ConfigFactory(session, tid)
@@ -41,11 +51,17 @@ def change_password(session, tid, user_session, new_password, current_password):
 
     cc = user_session.cc
     if config.get_val('encryption'):
+        # Upgrade legacy keys (e.g. a key recovered via a password reset)
+        cc = db_rekey_user(session, tid, user, cc)
+
         if not user.crypto_pub_key:
             # The first password change triggers the generation
             # of the user encryption private key and its backup
             user.crypto_pub_key = GCE.get_public_key(user_session.cc)
             user.crypto_bkp_key, user.crypto_rec_key = GCE.generate_recovery_key(user_session.cc)
+
+        if not GCE.check_public_key(cc, user.crypto_pub_key):
+            raise ValueError("The key of the session does not match the key of the user")
 
         user.crypto_prv_key = GCE.symmetric_encrypt_b64(key, cc)
 
@@ -72,7 +88,7 @@ def change_password(session, tid, user_session, new_password, current_password):
 
     db_log(session, tid=tid, type='change_password', user_id=user.id, object_id=user.id)
 
-    user_session.cc = cc
+    return cc
 
 
 @transact
@@ -178,11 +194,22 @@ class UserOperationHandler(OperationHandler):
         'get_recovery_key'
     ]
 
+    @inlineCallbacks
     def change_password(self, req_args, *args, **kwargs):
-        return change_password(self.session.user_tid,
-                               self.session,
-                               req_args['new_password'],
-                               req_args.get('current_password', ''))
+        cc = yield change_password(self.session.user_tid,
+                                   self.session,
+                                   req_args['new_password'],
+                                   req_args.get('current_password', ''))
+
+        if cc != self.session.cc:
+            # The user key has been upgraded
+            self.session.cc = cc
+
+            # A session presented through a token, without its id in clear,
+            # cannot store the upgraded key: it is closed
+            if not self.session_id_cleartext or not Sessions.update_cc(self.session_id_cleartext, cc):
+                del Sessions[self.session.id]
+            yield enqueue_user(self.session.user_tid, self.session.user_id, self.session.cc, escrow=bool(self.session.ek))
 
     def get_users_names(self, req_args, *args, **kwargs):
         return get_users_names(self.session.user_tid)

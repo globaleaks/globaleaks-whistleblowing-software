@@ -139,7 +139,8 @@ def reset_password(args):
     admin_username = input("Username: ")
     admin_password = getpass()
 
-    conn = sqlite3.connect(db_path)
+    # The transaction below waits for the ones of the running backend
+    conn = sqlite3.connect(db_path, timeout=30)
     c = conn.cursor()
 
     password = generateRandomPassword(16)
@@ -178,6 +179,10 @@ def reset_password(args):
         if admin_crypto_escrow_prv_key:
             admin_ek = GCE.asymmetric_decrypt_b64(admin_cc, admin_crypto_escrow_prv_key)
 
+    # The keys of the user are read and replaced in the same write
+    # transaction: a login upgrading them meanwhile would be overwritten
+    c.execute("BEGIN IMMEDIATE")
+
     QUERY = "SELECT id, crypto_pub_key, crypto_escrow_bkp1_key FROM user WHERE tid=? AND username=?;"
     c.execute(QUERY, (args.tid, args.username))
 
@@ -192,7 +197,13 @@ def reset_password(args):
     if user_crypto_escrow_bkp1_key and admin_ek is not None:
         # The account key is recoverable from the root tenant escrow backup:
         # re-wrap it under the new password.
-        user_cc = GCE.asymmetric_decrypt_b64(admin_ek, user_crypto_escrow_bkp1_key)
+        try:
+            user_cc = GCE.asymmetric_decrypt_b64(admin_ek, user_crypto_escrow_bkp1_key)
+        except Exception:
+            # e.g. the escrow key upgraded by a login meanwhile
+            print("Failed! The escrow backup of the user is not readable with the escrow key; retry")
+            sys.exit(1)
+
         if not GCE.check_public_key(user_cc, user_crypto_pub_key):
             print("Failed! The escrow backup does not contain the key of the user")
             sys.exit(1)

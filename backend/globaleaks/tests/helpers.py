@@ -33,7 +33,7 @@ from twisted.web.test.requesthelper import DummyRequest
 
 from . import TEST_DIR
 
-from globaleaks import db, models, orm, jobs, __version__, DATABASE_VERSION
+from globaleaks import db, models, orm, jobs, rekeying, __version__, DATABASE_VERSION
 from globaleaks.db.appdata import load_appdata
 from globaleaks.orm import transact, tw
 from globaleaks.handlers.base import BaseHandler
@@ -224,6 +224,8 @@ def init_state():
     State.init_environment()
 
     Sessions.clear()
+
+    rekeying.reset_state()
 
 
 def get_token():

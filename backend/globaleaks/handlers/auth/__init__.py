@@ -12,6 +12,7 @@ from globaleaks.handlers.base import connection_check, BaseHandler
 from globaleaks.models import InternalTip, User
 from globaleaks.models.config import ConfigFactory
 from globaleaks.orm import db_log, transact, tw
+from globaleaks.rekeying import db_pq_user_key, db_rekey_user, enqueue_user
 from globaleaks.rest import errors, requests
 from globaleaks.sessions import initialize_submission_session, Sessions
 from globaleaks.state import State
@@ -195,10 +196,11 @@ def login(session, tid, username, password, authcode, client_using_tor, client_i
     crypto_prv_key = ''
     if user.crypto_prv_key:
         crypto_prv_key = GCE.symmetric_decrypt_b64(key, user.crypto_prv_key)
+        crypto_prv_key = db_rekey_user(session, tid, user, crypto_prv_key, key)
     elif State.tenants[tid].cache.encryption:
         # Special condition where the user is accessing for the first time via password
         # on a system with no escrow keys.
-        crypto_prv_key, _ = GCE.generate_keypair()
+        crypto_prv_key, _ = GCE.generate_keypair(pq=db_pq_user_key(session, tid))
 
         # Force password change on which the user key will be created
         user.password_change_needed = True
@@ -275,6 +277,9 @@ class AuthenticationHandler(BaseHandler):
                               self.request.client_using_tor,
                               self.request.client_ip,
                               self.get_dpop_thumbprint())
+
+        if session.cc:
+            yield enqueue_user(session.user_tid, session.user_id, session.cc, escrow=bool(session.ek))
 
         if tid != self.request.tid:
             # The session is issued for the redirect login flow: a freshly loaded

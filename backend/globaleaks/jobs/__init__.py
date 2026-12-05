@@ -9,6 +9,7 @@ from globaleaks.jobs import anomalies, \
                             periodic_hourly, \
                             periodic_minutely, \
                             pgp_check, \
+                            rekeying, \
                             update_check
 
 jobs_list = [
@@ -23,5 +24,6 @@ jobs_list = [
     periodic_hourly.PeriodicHourly,
     periodic_minutely.PeriodicMinutely,
     pgp_check.PGPCheck,
+    rekeying.Rekeying,
     update_check.UpdateCheck,
 ]

@@ -100,6 +100,22 @@ class SessionsFactory(TempDict):
         self[encrypted_session.id] = encrypted_session
         return session
 
+    def update_cc(self, session_id, cc):
+        """
+        Update the private key stored in a session (e.g. after a key upgrade)
+
+        :param session_id: The id of the session in clear (the key encrypting
+                           its private key), not the hashed id of the copies
+                           returned by get
+        :return: True if the session has been updated
+        """
+        stored = dict.get(self, sha256(session_id))
+        if stored is None:
+            return False
+
+        stored.cc = GCE.symmetric_encrypt(bytes.fromhex(session_id), cc)
+        return True
+
     def regenerate(self, session, dpop_jkt=None):
         del self[session.id]
         session.id = nacl_random(32).hex()

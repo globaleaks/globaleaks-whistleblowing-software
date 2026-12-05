@@ -13,7 +13,8 @@ from globaleaks.handlers.user import get_user
 from globaleaks.handlers.user.operation import disable_2fa
 from globaleaks.models import Config, InternalTip, User
 from globaleaks.models.config import db_get_protected_users, db_set_config_variable, ConfigFactory, ConfigL10NFactory
-from globaleaks.orm import db_del, db_get, db_log, transact, tw
+from globaleaks.orm import db_del, db_get, db_log, db_write_lock, transact, tw
+from globaleaks.rekeying import db_pq_escrow_key
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.state import State
@@ -107,14 +108,23 @@ def db_check_escrow_backup(user, user_cc):
 
 @transact
 def toggle_escrow(session, tid, user_session):
+    # Serialized with the logins, that may upgrade the key of the operator
+    db_write_lock(session)
+
     root_config = ConfigFactory(session, 1)
 
     config = ConfigFactory(session, tid)
     escrow = config.get_val('crypto_escrow_pub_key') != ''
 
     if not escrow:
-        crypto_escrow_prv_key, crypto_escrow_pub_key = GCE.generate_keypair()
+        crypto_escrow_prv_key, crypto_escrow_pub_key = GCE.generate_keypair(pq=db_pq_escrow_key(session, tid))
         user = db_get(session, models.User, models.User.id == user_session.user_id)
+
+        # The escrow backup is written with the key of the session, that may
+        # precede an upgrade of the key of the user (e.g. performed by another
+        # session of the user)
+        if not GCE.check_public_key(user_session.cc, user.crypto_pub_key):
+            raise errors.ForbiddenOperation
 
         config.set_val('crypto_escrow_pub_key', crypto_escrow_pub_key)
 
@@ -166,6 +176,8 @@ def toggle_user_escrow(session, tid, user_session, user_id):
     :param user_session: The current user session
     :param user_id: The user for which togling the key escrow access
     """
+    db_write_lock(session)
+
     if user_session.user_id == user_id or not user_session.ek:
         raise errors.InputValidationError('Auto revokation of keys prevented for security reasons')
 
@@ -282,6 +294,8 @@ def db_set_user_password(session, tid, user_session, user_id, key):
 
 @transact
 def set_user_password(session, tid, user_session, user_id, password):
+  db_write_lock(session)
+
   return db_set_user_password(session, tid, user_session, user_id, password)
 
 

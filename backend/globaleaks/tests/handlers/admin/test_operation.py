@@ -198,6 +198,19 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         yield self._test_operation_handler('toggle_escrow')
 
     @defer.inlineCallbacks
+    def test_admin_toggle_escrow_requires_the_current_key(self):
+        # The escrow backup is not written with a key of the session not
+        # matching the key of the user (e.g. upgraded by another session)
+        escrow = yield tw(db_get_config_variable, 1, 'crypto_escrow_pub_key')
+        if escrow:
+            yield self._test_operation_handler('toggle_escrow')
+
+        handler = self.request({'operation': 'toggle_escrow', 'args': {}}, role='admin')
+        handler.session.cc = helpers.GCE_orig_generate_keypair()[0]
+        yield self.assertFailure(handler.put(), errors.ForbiddenOperation)
+        self.assertEqual((yield tw(db_get_config_variable, 1, 'crypto_escrow_pub_key')), '')
+
+    @defer.inlineCallbacks
     def test_admin_toggle_escrow_on_secondary_tenant(self):
         # double toggle is needed to test disabling and enabling
         yield self._test_operation_handler('toggle_escrow', tid=2)
