@@ -8,7 +8,6 @@ from datetime import datetime
 
 from nacl.encoding import Base64Encoder
 from nacl.exceptions import CryptoError
-from nacl.public import PrivateKey
 
 
 from globaleaks import models
@@ -50,20 +49,20 @@ def index_answers(answers, parent_index='', depth=0):
 
 
 def decrypt_tip(user_key, tip_prv_key, tip):
-    tip_key = GCE.asymmetric_decrypt(user_key, tip_prv_key)
+    tip_key = GCE.asymmetric_decrypt_b64(user_key, tip_prv_key)
 
     if 'label' in tip and tip['label']:
-        tip['label'] = GCE.asymmetric_decrypt(tip_key, Base64Encoder.decode(tip['label'].encode())).decode()
+        tip['label'] = GCE.content_decrypt_b64(tip_key, tip['label']).decode()
 
     for questionnaire in tip['questionnaires']:
-        questionnaire['answers'] = json.loads(GCE.asymmetric_decrypt(tip_key, Base64Encoder.decode(questionnaire['answers'].encode())).decode())
+        questionnaire['answers'] = json.loads(GCE.content_decrypt_b64(tip_key, questionnaire['answers']).decode())
 
     for q in tip['questionnaires']:
         index_answers(q['answers'])
 
     for k in ['whistleblower_identity']:
         if k in tip['data'] and tip['data'][k]:
-            tip['data'][k] = json.loads(GCE.asymmetric_decrypt(tip_key, Base64Encoder.decode(tip['data'][k].encode())).decode())
+            tip['data'][k] = json.loads(GCE.content_decrypt_b64(tip_key, tip['data'][k]).decode())
 
             if k == 'whistleblower_identity' and isinstance(tip['data'][k], list):
                 # Fix for issue: https://github.com/globaleaks/globaleaks-whistleblowing-software/issues/2612
@@ -73,20 +72,20 @@ def decrypt_tip(user_key, tip_prv_key, tip):
     if 'iar' in tip:
         if tip['iar']['request_motivation']:
             with contextlib.suppress(CryptoError, ValueError):
-                tip['iar']['request_motivation'] = GCE.asymmetric_decrypt(tip_key, Base64Encoder.decode(tip['iar']['request_motivation'])).decode()
+                tip['iar']['request_motivation'] = GCE.content_decrypt_b64(tip_key, tip['iar']['request_motivation']).decode()
 
         if tip['iar']['reply_motivation']:
             with contextlib.suppress(CryptoError, ValueError):
-                tip['iar']['reply_motivation'] = GCE.asymmetric_decrypt(tip_key, Base64Encoder.decode(tip['iar']['reply_motivation'])).decode()
+                tip['iar']['reply_motivation'] = GCE.content_decrypt_b64(tip_key, tip['iar']['reply_motivation']).decode()
 
     for x in tip['comments']:
         if x['content']:
-            x['content'] = GCE.asymmetric_decrypt(tip_key, Base64Encoder.decode(x['content'].encode())).decode()
+            x['content'] = GCE.content_decrypt_b64(tip_key, x['content']).decode()
 
     for x in tip['wbfiles'] + tip['rfiles']:
         for k in ['name', 'description', 'type', 'size']:
             if k in x and x[k]:
-                x[k] = GCE.asymmetric_decrypt(tip_key, Base64Encoder.decode(x[k].encode())).decode()
+                x[k] = GCE.content_decrypt_b64(tip_key, x[k]).decode()
                 if k == 'size':
                     x[k] = int(x[k])
 
@@ -796,15 +795,15 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
 
     # Evaluate if the whistleblower tip should be encrypted
     if crypto_is_available:
-        crypto_tip_prv_key, itip.crypto_tip_pub_key = GCE.generate_keypair()
-        itip.crypto_pub_key = PrivateKey(user_session.cc, Base64Encoder).public_key.encode(Base64Encoder)
-        itip.crypto_prv_key = Base64Encoder.encode(GCE.symmetric_encrypt(key, user_session.cc))
-        itip.crypto_tip_prv_key = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_pub_key, crypto_tip_prv_key))
+        crypto_tip_prv_key, itip.crypto_tip_pub_key = GCE.generate_keypair(content_key=True)
+        itip.crypto_pub_key = GCE.get_public_key(user_session.cc)
+        itip.crypto_prv_key = GCE.symmetric_encrypt_b64(key, user_session.cc)
+        itip.crypto_tip_prv_key = GCE.asymmetric_encrypt_b64(itip.crypto_pub_key, crypto_tip_prv_key)
 
     # Apply special handling to the whistleblower identity question
     if itip.enable_whistleblower_identity and request['identity_provided'] and answers[whistleblower_identity.id]:
         if crypto_is_available:
-            wbi = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, json.dumps(answers[whistleblower_identity.id][0]).encode())).decode()
+            wbi = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, json.dumps(answers[whistleblower_identity.id][0]).encode(), crypto_tip_prv_key)
         else:
             wbi = answers[whistleblower_identity.id][0]
 
@@ -813,14 +812,14 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
         db_set_internaltip_data(session, itip.id, 'whistleblower_identity', wbi, itip.creation_date)
 
     if crypto_is_available:
-        answers = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, json.dumps(answers, cls=JSONEncoder).encode())).decode()
+        answers = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, json.dumps(answers, cls=JSONEncoder).encode(), crypto_tip_prv_key)
 
     db_set_internaltip_answers(session, itip.id, questionnaire_hash, answers, itip.creation_date)
 
     for uploaded_file in user_session.files:
         if crypto_is_available:
             for k in ['name', 'type', 'size']:
-                uploaded_file[k] = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, str(uploaded_file[k])))
+                uploaded_file[k] = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, str(uploaded_file[k]), crypto_tip_prv_key)
 
         new_file = models.InternalFile()
         new_file.tid = tid

@@ -4,6 +4,7 @@ from sqlalchemy import exists, func, or_, and_
 
 from nacl.encoding import Base64Encoder
 from twisted.internet.defer import inlineCallbacks
+from twisted.internet.threads import deferToThread
 
 import globaleaks.handlers.auth.token
 
@@ -60,7 +61,7 @@ def db_recover_receipt(session, tid, candidates):
                                func.substr(InternalTip.receipt_hash, 1, len(RECOVERY_PREFIX)) == RECOVERY_PREFIX):
         for key, hash in candidates:
             try:
-                GCE.symmetric_decrypt(key, Base64Encoder.decode(itip.crypto_prv_key))
+                GCE.symmetric_decrypt_b64(key, itip.crypto_prv_key)
             except Exception:
                 continue
 
@@ -128,7 +129,7 @@ def login_whistleblower(session, tid, receipt, client_using_tor, dpop_jkt=''):
 
     crypto_prv_key = ''
     if itip.crypto_pub_key:
-        crypto_prv_key = GCE.symmetric_decrypt(key, Base64Encoder.decode(itip.crypto_prv_key))
+        crypto_prv_key = GCE.symmetric_decrypt_b64(key, itip.crypto_prv_key)
 
     itip.access_count += 1
 
@@ -193,7 +194,7 @@ def login(session, tid, username, password, authcode, client_using_tor, client_i
 
     crypto_prv_key = ''
     if user.crypto_prv_key:
-        crypto_prv_key = GCE.symmetric_decrypt(key, Base64Encoder.decode(user.crypto_prv_key))
+        crypto_prv_key = GCE.symmetric_decrypt_b64(key, user.crypto_prv_key)
     elif State.tenants[tid].cache.encryption:
         # Special condition where the user is accessing for the first time via password
         # on a system with no escrow keys.
@@ -344,7 +345,10 @@ class ReceiptAuthHandler(BaseHandler):
             if not self.state.accept_submissions or self.state.tenants[self.request.tid].cache['disable_submissions']:
                 raise errors.SubmissionDisabled
 
-            session = initialize_submission_session(self.request.tid, dpop_jkt=dpop_jkt)
+            # A hybrid keypair costs about a millisecond of CPU
+            prv_key, _ = yield deferToThread(GCE.generate_keypair)
+
+            session = initialize_submission_session(self.request.tid, dpop_jkt=dpop_jkt, prv_key=prv_key)
 
         if self.session and self.session.role == 'whistleblower':
             # The new session replaces the presented one so that a single

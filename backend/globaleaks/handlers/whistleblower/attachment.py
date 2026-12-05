@@ -1,6 +1,5 @@
 # Handler dealing with submissions file uploads and subsequent submissions attachments
 
-from nacl.encoding import Base64Encoder
 
 from globaleaks import models
 from globaleaks.handlers.base import BaseHandler
@@ -11,7 +10,7 @@ from globaleaks.utils.utility import datetime_now
 
 
 @transact
-def register_ifile_on_db(session, tid, internaltip_id, uploaded_file):
+def register_ifile_on_db(session, tid, internaltip_id, uploaded_file, user_cc=None):
     """
     Register a file on the database
 
@@ -32,8 +31,9 @@ def register_ifile_on_db(session, tid, internaltip_id, uploaded_file):
     itip.last_access = now
 
     if itip.crypto_tip_pub_key:
+        tip_prv_key = GCE.unwrap_key(user_cc, itip.crypto_tip_prv_key)
         for k in ['name', 'type', 'size']:
-            uploaded_file[k] = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, str(uploaded_file[k])))
+            uploaded_file[k] = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, str(uploaded_file[k]), tip_prv_key)
 
     new_file = models.InternalFile()
     new_file.id = uploaded_file['filename']
@@ -75,4 +75,4 @@ class PostSubmissionAttachment(SubmissionAttachment):
     def post(self):
         self.uploaded_file['submission'] = False
 
-        return register_ifile_on_db(self.request.tid, self.session.user_id, self.uploaded_file)
+        return register_ifile_on_db(self.request.tid, self.session.user_id, self.uploaded_file, self.session.cc)

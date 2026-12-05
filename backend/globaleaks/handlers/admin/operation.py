@@ -94,7 +94,15 @@ def db_get_session_escrow_key(session, user_session):
                       (models.User.id == user_session.user_id,
                        models.User.tid == user_session.user_tid))
 
-    return GCE.asymmetric_decrypt(user_session.cc, Base64Encoder.decode(operator.crypto_escrow_prv_key))
+    return GCE.asymmetric_decrypt_b64(user_session.cc, operator.crypto_escrow_prv_key)
+
+
+def db_check_escrow_backup(user, user_cc):
+    """
+    Verify the key of a user read from an escrow backup against the public key of the user
+    """
+    if not GCE.check_public_key(user_cc, user.crypto_pub_key):
+        raise ValueError("The escrow backup does not match the key of the user")
 
 
 @transact
@@ -111,10 +119,10 @@ def toggle_escrow(session, tid, user_session):
         config.set_val('crypto_escrow_pub_key', crypto_escrow_pub_key)
 
         if user.tid == tid:
-            user.crypto_escrow_prv_key = Base64Encoder.encode(GCE.asymmetric_encrypt(user.crypto_pub_key, crypto_escrow_prv_key))
+            user.crypto_escrow_prv_key = GCE.asymmetric_encrypt_b64(user.crypto_pub_key, crypto_escrow_prv_key)
             user_session.ek = True
 
-        crypto_escrow_bkp_key = Base64Encoder.encode(GCE.asymmetric_encrypt(crypto_escrow_pub_key, user_session.cc))
+        crypto_escrow_bkp_key = GCE.asymmetric_encrypt_b64(crypto_escrow_pub_key, user_session.cc)
 
         if tid == 1:
             user.crypto_escrow_bkp1_key = crypto_escrow_bkp_key
@@ -123,7 +131,7 @@ def toggle_escrow(session, tid, user_session):
             user.crypto_escrow_bkp2_key = crypto_escrow_bkp_key
             root_config_escrow = root_config.get_val('crypto_escrow_pub_key')
             if root_config_escrow:
-                config.set_val('crypto_escrow_prv_key', Base64Encoder.encode(GCE.asymmetric_encrypt(root_config_escrow, crypto_escrow_prv_key)))
+                config.set_val('crypto_escrow_prv_key', GCE.asymmetric_encrypt_b64(root_config_escrow, crypto_escrow_prv_key))
 
             session.query(models.User).filter(models.User.tid == tid, models.User.id != user_session.user_id).update({'password_change_needed': True}, synchronize_session=False)
 
@@ -169,9 +177,12 @@ def toggle_user_escrow(session, tid, user_session, user_id):
         crypto_escrow_prv_key = db_get_session_escrow_key(session, user_session)
 
         if user_session.user_tid == 1 and tid != 1:
-            crypto_escrow_prv_key = GCE.asymmetric_decrypt(crypto_escrow_prv_key, Base64Encoder.decode(ConfigFactory(session, tid).get_val('crypto_escrow_prv_key')))
+            crypto_escrow_prv_key = GCE.asymmetric_decrypt_b64(crypto_escrow_prv_key, ConfigFactory(session, tid).get_val('crypto_escrow_prv_key'))
 
-        user.crypto_escrow_prv_key = Base64Encoder.encode(GCE.asymmetric_encrypt(user.crypto_pub_key, crypto_escrow_prv_key))
+        if not GCE.check_public_key(crypto_escrow_prv_key, ConfigFactory(session, tid).get_val('crypto_escrow_pub_key')):
+            raise ValueError("The escrow key does not match its public key")
+
+        user.crypto_escrow_prv_key = GCE.asymmetric_encrypt_b64(user.crypto_pub_key, crypto_escrow_prv_key)
     else:
         # Only protected users may revoke key escrow access. When protected
         # users exist, a non-protected operator must not be able to revoke
@@ -249,11 +260,13 @@ def db_set_user_password(session, tid, user_session, user_id, key):
         crypto_escrow_prv_key = db_get_session_escrow_key(session, user_session)
 
         if user_session.user_tid == 1:
-            user_cc = GCE.asymmetric_decrypt(crypto_escrow_prv_key, Base64Encoder.decode(user.crypto_escrow_bkp1_key))
+            user_cc = GCE.asymmetric_decrypt_b64(crypto_escrow_prv_key, user.crypto_escrow_bkp1_key)
         else:
-            user_cc = GCE.asymmetric_decrypt(crypto_escrow_prv_key, Base64Encoder.decode(user.crypto_escrow_bkp2_key))
+            user_cc = GCE.asymmetric_decrypt_b64(crypto_escrow_prv_key, user.crypto_escrow_bkp2_key)
 
-        user.crypto_prv_key = Base64Encoder.encode(GCE.symmetric_encrypt(key, user_cc))
+        db_check_escrow_backup(user, user_cc)
+
+        user.crypto_prv_key = GCE.symmetric_encrypt_b64(key, user_cc)
 
     user.hash = sha256(key)
     user.password_change_date = datetime_now()
@@ -277,12 +290,14 @@ def set_tmp_key(session, user_session, user, token, user_cc=''):
         crypto_escrow_prv_key = db_get_session_escrow_key(session, user_session)
 
         if user_session.user_tid == 1:
-            user_cc = GCE.asymmetric_decrypt(crypto_escrow_prv_key, Base64Encoder.decode(user.crypto_escrow_bkp1_key))
+            user_cc = GCE.asymmetric_decrypt_b64(crypto_escrow_prv_key, user.crypto_escrow_bkp1_key)
         else:
-            user_cc = GCE.asymmetric_decrypt(crypto_escrow_prv_key, Base64Encoder.decode(user.crypto_escrow_bkp2_key))
+            user_cc = GCE.asymmetric_decrypt_b64(crypto_escrow_prv_key, user.crypto_escrow_bkp2_key)
+
+        db_check_escrow_backup(user, user_cc)
 
     key = Base64Encoder.decode(GCE.derive_key(token, user.salt).encode())
-    key = Base64Encoder.encode(GCE.symmetric_encrypt(key, user_cc))
+    key = GCE.symmetric_encrypt_b64(key, user_cc).encode()
 
     with contextlib.suppress(OSError):
         filepath = os.path.abspath(os.path.join(State.settings.ramdisk_path, sha256(token).decode()))

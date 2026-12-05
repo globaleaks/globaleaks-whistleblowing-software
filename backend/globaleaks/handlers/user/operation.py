@@ -1,7 +1,6 @@
 # Handlers dealing with user operations
 import os
 from nacl.encoding import Base32Encoder, Base64Encoder
-from nacl.public import PrivateKey
 
 from globaleaks import models
 from globaleaks.handlers.operation import OperationHandler
@@ -45,20 +44,20 @@ def change_password(session, tid, user_session, new_password, current_password):
         if not user.crypto_pub_key:
             # The first password change triggers the generation
             # of the user encryption private key and its backup
-            user.crypto_pub_key = PrivateKey(user_session.cc, Base64Encoder).public_key.encode(Base64Encoder)
+            user.crypto_pub_key = GCE.get_public_key(user_session.cc)
             user.crypto_bkp_key, user.crypto_rec_key = GCE.generate_recovery_key(user_session.cc)
 
-        user.crypto_prv_key = Base64Encoder.encode(GCE.symmetric_encrypt(key, cc))
+        user.crypto_prv_key = GCE.symmetric_encrypt_b64(key, cc)
 
         root_config = models.config.ConfigFactory(session, 1)
         crypto_escrow_pub_key_tenant_1 = root_config.get_val('crypto_escrow_pub_key')
         if crypto_escrow_pub_key_tenant_1:
-            user.crypto_escrow_bkp1_key = Base64Encoder.encode(GCE.asymmetric_encrypt(crypto_escrow_pub_key_tenant_1, cc))
+            user.crypto_escrow_bkp1_key = GCE.asymmetric_encrypt_b64(crypto_escrow_pub_key_tenant_1, cc)
 
         if tid != 1:
             crypto_escrow_pub_key_tenant_n = config.get_val('crypto_escrow_pub_key')
             if crypto_escrow_pub_key_tenant_n:
-                user.crypto_escrow_bkp2_key = Base64Encoder.encode(GCE.asymmetric_encrypt(crypto_escrow_pub_key_tenant_n, cc))
+                user.crypto_escrow_bkp2_key = GCE.asymmetric_encrypt_b64(crypto_escrow_pub_key_tenant_n, cc)
 
     reset_token = user_session.properties.get('reset_token')
     if reset_token:
@@ -107,7 +106,7 @@ def get_recovery_key(session, tid, user_id, user_cc):
 
     db_log(session, tid=tid, type='access_recovery_key', user_id=user.id)
 
-    return Base32Encoder.encode(GCE.asymmetric_decrypt(user_cc, Base64Encoder.decode(user.crypto_rec_key.encode()))).replace(b'=', b'')
+    return Base32Encoder.encode(GCE.asymmetric_decrypt_b64(user_cc, user.crypto_rec_key)).replace(b'=', b'')
 
 
 @transact

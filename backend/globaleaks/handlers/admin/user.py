@@ -87,7 +87,7 @@ def db_create_user(session, tid, user_session, request, language):
 
     if encryption and crypto_escrow_pub_key_tenant_1 or crypto_escrow_pub_key_tenant_n:
         cc, user.crypto_pub_key = GCE.generate_keypair()
-        user.crypto_prv_key = Base64Encoder.encode(GCE.symmetric_encrypt(key, cc))
+        user.crypto_prv_key = GCE.symmetric_encrypt_b64(key, cc)
         user.crypto_bkp_key, user.crypto_rec_key = GCE.generate_recovery_key(cc)
 
         if user_session and token:
@@ -97,10 +97,10 @@ def db_create_user(session, tid, user_session, request, language):
         return user
 
     if crypto_escrow_pub_key_tenant_1:
-        user.crypto_escrow_bkp1_key = Base64Encoder.encode(GCE.asymmetric_encrypt(crypto_escrow_pub_key_tenant_1, cc))
+        user.crypto_escrow_bkp1_key = GCE.asymmetric_encrypt_b64(crypto_escrow_pub_key_tenant_1, cc)
 
     if tid != 1 and crypto_escrow_pub_key_tenant_n:
-        user.crypto_escrow_bkp2_key = Base64Encoder.encode(GCE.asymmetric_encrypt(crypto_escrow_pub_key_tenant_n, cc))
+        user.crypto_escrow_bkp2_key = GCE.asymmetric_encrypt_b64(crypto_escrow_pub_key_tenant_n, cc)
 
     return user
 

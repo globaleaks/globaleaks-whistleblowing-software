@@ -7,7 +7,9 @@ from globaleaks.jobs.delivery import Delivery
 from globaleaks.orm import transact
 from globaleaks.tests import helpers
 from globaleaks.tests.helpers import VALID_SALT
+from globaleaks.utils import crypto
 from globaleaks.utils.crypto import GCE
+from globaleaks.tests.handlers.recipient.test_rtip import count_content_comments
 
 
 class TestWBTipInstance(helpers.TestHandlerWithPopulatedDB):
@@ -42,11 +44,17 @@ class TestWBTipCommentCollection(helpers.TestHandlerWithPopulatedDB):
             'visibility': "internal"
         }
 
+        content = yield count_content_comments()
+
         wbtips_desc = yield self.get_wbtips()
         for wbtip_desc in wbtips_desc:
             handler = self.request(body, role='whistleblower', user_id=wbtip_desc['id'])
 
             yield handler.post()
+
+        # The comments are encrypted with the content key of the report
+        if crypto.PQ_ENABLED:
+            self.assertEqual((yield count_content_comments()), content + len(wbtips_desc))
 
 
 class TestWhistleblowerFileDownload(helpers.TestHandlerWithPopulatedDB):

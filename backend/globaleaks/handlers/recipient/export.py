@@ -87,7 +87,7 @@ def serialize_rtip_export(session, user, itip, rtip, context, language):
         'node': db_admin_serialize_node(session, user.tid, language),
         'notification': db_get_notification(session, user.tid, language),
         'tip': rtip_dict,
-        'crypto_tip_prv_key': Base64Encoder.decode(rtip.crypto_tip_prv_key),
+        'crypto_tip_prv_key': rtip.crypto_tip_prv_key,
         'deprecated_crypto_files_prv_key': Base64Encoder.decode(rtip.deprecated_crypto_files_prv_key),
         'user': user_serialize_user(session, user, language),
         'context': admin_serialize_context(session, context, language),
@@ -162,7 +162,7 @@ def prepare_tip_export(user_session, tip_export):
             if tip_export['deprecated_crypto_files_prv_key']:
                 files_prv_key = GCE.asymmetric_decrypt(user_session.cc, tip_export['deprecated_crypto_files_prv_key'])
             else:
-                files_prv_key = GCE.asymmetric_decrypt(user_session.cc, tip_export['crypto_tip_prv_key'])
+                files_prv_key = GCE.asymmetric_decrypt_b64(user_session.cc, tip_export['crypto_tip_prv_key'])
 
             filelocation = os.path.join(Settings.attachments_path, file_dict['id'])
             if not os.path.exists(filelocation):
@@ -174,7 +174,7 @@ def prepare_tip_export(user_session, tip_export):
             del filelocation
 
         for file_dict in tip_export['tip']['rfiles']:
-            tip_prv_key = GCE.asymmetric_decrypt(user_session.cc, tip_export['crypto_tip_prv_key'])
+            tip_prv_key = GCE.asymmetric_decrypt_b64(user_session.cc, tip_export['crypto_tip_prv_key'])
             filelocation = os.path.join(Settings.attachments_path, file_dict['id'])
             directory_traversal_check(Settings.attachments_path, filelocation)
             file_dict['key'] = tip_prv_key

@@ -7,7 +7,6 @@ import time
 
 from datetime import datetime
 
-from nacl.encoding import Base64Encoder
 from sqlalchemy import and_, or_
 from twisted.internet.threads import deferToThread
 from twisted.internet.defer import inlineCallbacks
@@ -96,15 +95,17 @@ def db_grant_tip_access(session, tid, user_id, user_cc, itip, rtip, receiver_id)
 
     _tip_key = b''
     if itip.crypto_tip_pub_key:
-        _tip_key = GCE.asymmetric_decrypt(user_cc, Base64Encoder.decode(rtip.crypto_tip_prv_key))
+        _tip_key = GCE.asymmetric_decrypt_b64(user_cc, rtip.crypto_tip_prv_key)
+        if not GCE.check_public_key(_tip_key, itip.crypto_tip_pub_key):
+            raise ValueError("The key of the report does not match its public key")
+
         _tip_key = GCE.asymmetric_encrypt(new_receiver.crypto_pub_key, _tip_key)
 
     new_rtip = db_create_receivertip(session, new_receiver, itip, _tip_key)
     new_rtip.new = False
     if itip.deprecated_crypto_files_pub_key:
-        _files_key = GCE.asymmetric_decrypt(user_cc, Base64Encoder.decode(rtip.deprecated_crypto_files_prv_key))
-        new_rtip.deprecated_crypto_files_prv_key = Base64Encoder.encode(
-            GCE.asymmetric_encrypt(new_receiver.crypto_pub_key, _files_key))
+        _files_key = GCE.asymmetric_decrypt_b64(user_cc, rtip.deprecated_crypto_files_prv_key)
+        new_rtip.deprecated_crypto_files_prv_key = GCE.asymmetric_encrypt_b64(new_receiver.crypto_pub_key, _files_key)
 
     wbfiles = session.query(models.WhistleblowerFile) \
                      .filter(models.WhistleblowerFile.receivertip_id == rtip.id)
@@ -467,7 +468,7 @@ def get_new_temporary_redaction(current_mask, new_mask):
     return merge_and_sort_ranges(result, [])
 
 
-def db_redact_comment(session, tid, user_id, itip_id, redaction, redaction_data, tip_data):
+def db_redact_comment(session, tid, user_id, itip_id, redaction, redaction_data, tip_data, tip_prv_key=None):
     currentMaskedData = next((masked_content for masked_content in tip_data['redactions'] if
                               masked_content['id'] == redaction_data['id']), None)
 
@@ -491,7 +492,7 @@ def db_redact_comment(session, tid, user_id, itip_id, redaction, redaction_data,
     content = redact_content(currentMaskedContent.get('content'), new_permanent_redaction)
 
     comment = session.query(models.Comment).get(redaction_data['reference_id'])
-    comment.content = Base64Encoder.encode(GCE.asymmetric_encrypt(itip_id.crypto_tip_pub_key, content)).decode()
+    comment.content = GCE.content_encrypt_b64(itip_id.crypto_tip_pub_key, content, tip_prv_key)
 
 
 def db_redact_answers(answers, redaction, depth=0):
@@ -542,7 +543,7 @@ def db_redact_whistleblower_identities(whistleblower_identities, redaction, rang
                 db_redact_whistleblower_identities(whistleblower_identity, redaction, ranges, character, depth + 1)
 
 
-def db_redact_answers_recursively(session, tid, user_id, itip_id, redaction, redaction_data, tip_data):
+def db_redact_answers_recursively(session, tid, user_id, itip_id, redaction, redaction_data, tip_data, tip_prv_key=None):
     currentMaskedData = next((masked_content for masked_content in tip_data['redactions'] if
                               masked_content['id'] == redaction_data['id']), None)
 
@@ -569,8 +570,7 @@ def db_redact_answers_recursively(session, tid, user_id, itip_id, redaction, red
     _content = answers
 
     if itip_id.crypto_tip_pub_key:
-        _content = Base64Encoder.encode(
-            GCE.asymmetric_encrypt(itip_id.crypto_tip_pub_key, json.dumps(_content, cls=JSONEncoder).encode())).decode()
+        _content = GCE.content_encrypt_b64(itip_id.crypto_tip_pub_key, json.dumps(_content, cls=JSONEncoder).encode(), tip_prv_key)
 
     itip_answers = session.query(models.InternalTipAnswers) \
                           .filter_by(internaltip_id=currentMaskedData['internaltip_id']) \
@@ -581,7 +581,7 @@ def db_redact_answers_recursively(session, tid, user_id, itip_id, redaction, red
         itip_answers.answers = _content
 
 
-def db_redact_whistleblower_identity(session, tid, user_id, itip_id, redaction, redaction_data, tip_data):
+def db_redact_whistleblower_identity(session, tid, user_id, itip_id, redaction, redaction_data, tip_data, tip_prv_key=None):
     currentMaskedData = next((masked_content for masked_content in tip_data['redactions'] if
                               masked_content['id'] == redaction_data['id']), None)
 
@@ -601,8 +601,7 @@ def db_redact_whistleblower_identity(session, tid, user_id, itip_id, redaction, 
 
     _content = whistleblower_identity
     if itip_id.crypto_tip_pub_key:
-        _content = Base64Encoder.encode(
-            GCE.asymmetric_encrypt(itip_id.crypto_tip_pub_key, json.dumps(_content, cls=JSONEncoder).encode())).decode()
+        _content = GCE.content_encrypt_b64(itip_id.crypto_tip_pub_key, json.dumps(_content, cls=JSONEncoder).encode(), tip_prv_key)
 
     itip_whistleblower_identity = session.query(models.InternalTipData) \
                         .filter_by(internaltip_id=currentMaskedData['internaltip_id'],
@@ -692,7 +691,7 @@ def db_access_rfile(session, tid, user_id, rfile_id):
 
 
 @transact
-def register_rfile_on_db(session, tid, user_id, itip_id, uploaded_file):
+def register_rfile_on_db(session, tid, user_id, itip_id, uploaded_file, user_cc=None):
     """
     Register a file on the database
 
@@ -713,10 +712,11 @@ def register_rfile_on_db(session, tid, user_id, itip_id, uploaded_file):
         itip.update_date = rtip.last_access
 
     if itip.crypto_tip_pub_key:
+        tip_prv_key = GCE.unwrap_key(user_cc, rtip.crypto_tip_prv_key)
         for k in ['name', 'description', 'type', 'size']:
             if k == 'size':
                 uploaded_file[k] = str(uploaded_file[k])
-            uploaded_file[k] = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, uploaded_file[k]))
+            uploaded_file[k] = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, uploaded_file[k], tip_prv_key)
 
     new_file = models.ReceiverFile()
     new_file.id = uploaded_file['filename']
@@ -761,7 +761,7 @@ def db_get_rtip(session, tid, user_id, itip_id, language):
 
     db_log(session, tid=tid, type='access_report', user_id=user_id, object_id=itip.id)
 
-    return serializers.serialize_rtip(session, itip, rtip, language), Base64Encoder.decode(rtip.crypto_tip_prv_key)
+    return serializers.serialize_rtip(session, itip, rtip, language), rtip.crypto_tip_prv_key
 
 
 @transact
@@ -1049,7 +1049,7 @@ def set_reminder(session, tid, user_id, itip_id, reminder_date):
 
 
 @transact
-def set_internaltip_variable(session, tid, user_id, itip_id, key, value):
+def set_internaltip_variable(session, tid, user_id, itip_id, key, value, user_cc=None):
     """
     Transaction for setting properties of a submission
 
@@ -1060,10 +1060,11 @@ def set_internaltip_variable(session, tid, user_id, itip_id, key, value):
     :param key: A key of the property to be set
     :param value: A value to be assigned to the property
     """
-    _, _, itip = db_access_rtip(session, tid, user_id, itip_id)
+    _, rtip, itip = db_access_rtip(session, tid, user_id, itip_id)
 
     if itip.crypto_tip_pub_key and value and key in ['label']:
-        value = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, value))
+        tip_prv_key = GCE.unwrap_key(user_cc, rtip.crypto_tip_prv_key)
+        value = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, value, tip_prv_key)
 
     setattr(itip, key, value)
 
@@ -1148,13 +1149,12 @@ def create_identityaccessrequest(session, tid, user_id, user_cc, itip_id, reques
                       models.IdentityAccessRequest.reply == 'authorized').count():
         raise errors.ForbiddenOperation
 
-    crypto_tip_prv_key = GCE.asymmetric_decrypt(user_cc, Base64Encoder.decode(rtip.crypto_tip_prv_key))
+    crypto_tip_prv_key = GCE.asymmetric_decrypt_b64(user_cc, rtip.crypto_tip_prv_key)
 
     iar = models.IdentityAccessRequest()
     iar.internaltip_id = itip.id
     iar.request_user_id = user.id
-    iar.request_motivation = Base64Encoder.encode(
-        GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, request['request_motivation']))
+    iar.request_motivation = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, request['request_motivation'], crypto_tip_prv_key)
     session.add(iar)
     session.flush()
 
@@ -1165,7 +1165,7 @@ def create_identityaccessrequest(session, tid, user_id, user_cc, itip_id, reques
         iarc = models.IdentityAccessRequestCustodian()
         iarc.identityaccessrequest_id = iar.id
         iarc.custodian_id = custodian.id
-        iarc.crypto_tip_prv_key = Base64Encoder.encode(GCE.asymmetric_encrypt(custodian.crypto_pub_key, crypto_tip_prv_key))
+        iarc.crypto_tip_prv_key = GCE.asymmetric_encrypt_b64(custodian.crypto_pub_key, crypto_tip_prv_key)
         session.add(iarc)
         custodians += 1
 
@@ -1181,7 +1181,7 @@ def create_identityaccessrequest(session, tid, user_id, user_cc, itip_id, reques
 
 
 @transact
-def create_comment(session, tid, user_id, itip_id, content, visibility='public'):
+def create_comment(session, tid, user_id, itip_id, content, visibility='public', user_cc=None):
     """
     Transaction for registering a new comment
     :param session: An ORM session
@@ -1200,7 +1200,8 @@ def create_comment(session, tid, user_id, itip_id, content, visibility='public')
 
     _content = content
     if itip.crypto_tip_pub_key:
-        _content = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, content)).decode()
+        tip_prv_key = GCE.unwrap_key(user_cc, rtip.crypto_tip_prv_key)
+        _content = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, content, tip_prv_key)
 
     comment = models.Comment()
     comment.internaltip_id = itip.id
@@ -1305,7 +1306,7 @@ def create_redaction(session, tid, user_id, data):
 
 
 @transact
-def update_redaction(session, tid, user_id, redaction_id, redaction_data, tip_data):
+def update_redaction(session, tid, user_id, redaction_id, redaction_data, tip_data, user_cc=None):
     """
     Transaction for updating tip redaction
 
@@ -1334,10 +1335,12 @@ def update_redaction(session, tid, user_id, redaction_id, redaction_data, tip_da
                 session.delete(redaction)
 
     elif operation == 'redact' and user.can_redact_information:
+        tip_prv_key = GCE.unwrap_key(user_cc, rtip.crypto_tip_prv_key) if itip.crypto_tip_pub_key else None
+
         if content_type == "answer":
-            db_redact_answers_recursively(session, tid, user_id, itip, redaction, redaction_data, tip_data)
+            db_redact_answers_recursively(session, tid, user_id, itip, redaction, redaction_data, tip_data, tip_prv_key)
         elif content_type == "comment":
-            db_redact_comment(session, tid, user_id, itip, redaction, redaction_data, tip_data)
+            db_redact_comment(session, tid, user_id, itip, redaction, redaction_data, tip_data, tip_prv_key)
         elif content_type == 'file':
             if len(redaction.temporary_redaction) == 1 and \
                     redaction.temporary_redaction[0].get('start', False) == '-inf' and \
@@ -1359,7 +1362,7 @@ def update_redaction(session, tid, user_id, redaction_id, redaction_data, tip_da
 
                 session.delete(redaction)
         elif content_type == 'whistleblower_identity':
-            db_redact_whistleblower_identity(session, tid, user_id, itip, redaction, redaction_data, tip_data)
+            db_redact_whistleblower_identity(session, tid, user_id, itip, redaction, redaction_data, tip_data, tip_prv_key)
 
 
 def db_delete_rfile(session, tid, user_id, file_id):
@@ -1420,7 +1423,7 @@ class RTipRedactionCollection(BaseHandler):
         if State.tenants[self.request.tid].cache.encryption and crypto_tip_prv_key:
             tip = yield deferToThread(decrypt_tip, self.session.cc, crypto_tip_prv_key, tip)
 
-        redaction = yield update_redaction(self.request.tid, self.session.user_id, redaction_id, data, tip)
+        redaction = yield update_redaction(self.request.tid, self.session.user_id, redaction_id, data, tip, self.session.cc)
 
         return redaction
 
@@ -1464,7 +1467,7 @@ class RTipInstance(OperationHandler):
             return set_receivertip_variable(self.request.tid, self.session.user_id, itip_id, key, value)
 
         elif key in ['important', 'label']:
-            return set_internaltip_variable(self.request.tid, self.session.user_id, itip_id, key, value)
+            return set_internaltip_variable(self.request.tid, self.session.user_id, itip_id, key, value, self.session.cc)
 
         raise errors.ForbiddenOperation
 
@@ -1505,7 +1508,7 @@ class RTipCommentCollection(BaseHandler):
 
     def post(self, itip_id):
         request = self.validate_request(self.request.content.read(), requests.CommentDesc)
-        return create_comment(self.request.tid, self.session.user_id, itip_id, request['content'], request['visibility'])
+        return create_comment(self.request.tid, self.session.user_id, itip_id, request['content'], request['visibility'], self.session.cc)
 
 
 class WhistleblowerFileDownload(BaseHandler):
@@ -1559,8 +1562,8 @@ class WhistleblowerFileDownload(BaseHandler):
         self.check_file_presence(filelocation)
 
         if tip_prv_key:
-            tip_prv_key = GCE.asymmetric_decrypt(self.session.cc, Base64Encoder.decode(tip_prv_key))
-            name = GCE.asymmetric_decrypt(tip_prv_key, Base64Encoder.decode(name.encode())).decode()
+            tip_prv_key = GCE.asymmetric_decrypt_b64(self.session.cc, tip_prv_key)
+            name = GCE.content_decrypt_b64(tip_prv_key, name).decode()
 
             try:
                 # First attempt
@@ -1570,7 +1573,7 @@ class WhistleblowerFileDownload(BaseHandler):
                 if not tip_prv_key2:
                     raise
 
-                files_prv_key2 = GCE.asymmetric_decrypt(self.session.cc, Base64Encoder.decode(tip_prv_key2))
+                files_prv_key2 = GCE.asymmetric_decrypt_b64(self.session.cc, tip_prv_key2)
                 filelocation = GCE.streaming_encryption_open('DECRYPT', files_prv_key2, filelocation)
 
         if pgp_key:
@@ -1611,7 +1614,7 @@ class ReceiverFileUpload(BaseHandler):
 
     @inlineCallbacks
     def post(self, itip_id):
-        result, crypto_key = yield register_rfile_on_db(self.request.tid, self.session.user_id, itip_id, self.uploaded_file)
+        result, crypto_key = yield register_rfile_on_db(self.request.tid, self.session.user_id, itip_id, self.uploaded_file, self.session.cc)
         yield deferToThread(write_rfile_to_disk, self.uploaded_file, crypto_key)
         return result
 
@@ -1664,8 +1667,8 @@ class ReceiverFileDownload(BaseHandler):
         self.check_file_presence(filelocation)
 
         if tip_prv_key:
-            tip_prv_key = GCE.asymmetric_decrypt(self.session.cc, Base64Encoder.decode(tip_prv_key))
-            name = GCE.asymmetric_decrypt(tip_prv_key, Base64Encoder.decode(name.encode())).decode()
+            tip_prv_key = GCE.asymmetric_decrypt_b64(self.session.cc, tip_prv_key)
+            name = GCE.content_decrypt_b64(tip_prv_key, name).decode()
             filelocation = GCE.streaming_encryption_open('DECRYPT', tip_prv_key, filelocation)
 
         if pgp_key:

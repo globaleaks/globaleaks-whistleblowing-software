@@ -1,5 +1,4 @@
 # -*- coding: UTF-8
-from nacl.encoding import Base64Encoder
 from sqlalchemy import and_, func, or_
 
 from globaleaks import models
@@ -217,7 +216,7 @@ def db_wizard(session, tid, hostname, request):
         node.set_val('crypto_escrow_pub_key', crypto_escrow_pub_key)
 
         if  tid != 1 and root_tenant_node.get_val('crypto_escrow_pub_key'):
-            node.set_val('crypto_escrow_prv_key', Base64Encoder.encode(GCE.asymmetric_encrypt(root_tenant_node.get_val('crypto_escrow_pub_key'), crypto_escrow_prv_key)))
+            node.set_val('crypto_escrow_prv_key', GCE.asymmetric_encrypt_b64(root_tenant_node.get_val('crypto_escrow_pub_key'), crypto_escrow_prv_key))
 
     if not request['skip_admin_account_creation']:
         admin_desc = models.User().dict(language)
@@ -233,7 +232,7 @@ def db_wizard(session, tid, hostname, request):
 
         if encryption and escrow:
             node.set_val('crypto_escrow_pub_key', crypto_escrow_pub_key)
-            admin_user.crypto_escrow_prv_key = Base64Encoder.encode(GCE.asymmetric_encrypt(admin_user.crypto_pub_key, crypto_escrow_prv_key))
+            admin_user.crypto_escrow_prv_key = GCE.asymmetric_encrypt_b64(admin_user.crypto_pub_key, crypto_escrow_prv_key)
 
     if not request['skip_recipient_account_creation']:
         receiver_desc = models.User().dict(language)

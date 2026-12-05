@@ -5,6 +5,7 @@ from uuid import uuid4
 from sqlalchemy.orm.exc import NoResultFound
 from twisted.internet import reactor, task
 from twisted.internet.defer import DeferredLock, inlineCallbacks
+from nacl.encoding import Base64Encoder
 from twisted.trial import unittest
 
 from globaleaks import models
@@ -14,7 +15,18 @@ from globaleaks.jobs.delivery import Delivery
 from globaleaks.orm import transact
 from globaleaks.rest import errors
 from globaleaks.tests import helpers
+from globaleaks.utils import crypto
+from globaleaks.utils.crypto import GCE
 from globaleaks.utils.utility import datetime_never, datetime_now
+
+
+@transact
+def count_content_comments(session):
+    """
+    Count the comments encrypted with the content key of the report
+    """
+    return sum(1 for x in session.query(models.Comment.content)
+               if GCE.is_content_ciphertext(Base64Encoder.decode(x[0].encode())))
 
 
 @transact
@@ -588,10 +600,16 @@ class TestRTipCommentCollection(helpers.TestHandlerWithPopulatedDB):
             'visibility': "public"
         }
 
+        content = yield count_content_comments()
+
         rtip_descs = yield self.get_rtips()
         for rtip_desc in rtip_descs:
             handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
             yield handler.post(rtip_desc['id'])
+
+        # The comments are encrypted with the content key of the report
+        if crypto.PQ_ENABLED:
+            self.assertEqual((yield count_content_comments()), content + len(rtip_descs))
 
 
 class TestRedactContent(unittest.TestCase):
@@ -835,7 +853,8 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
         comment_ids = {}
         for rtip_desc in rtip_descs:
             comment = yield rtip.create_comment(1, rtip_desc['receiver_id'],
-                                                rtip_desc['id'], 'sensitive comment')
+                                                rtip_desc['id'], 'sensitive comment',
+                                                user_cc=helpers.USER_PRV_KEY)
             comment_ids[rtip_desc['id']] = comment['id']
             yield self.post_redaction(rtip_desc, comment['id'], [{'start': 0, 'end': 16}])
 
@@ -877,7 +896,7 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
         references = {'personal': [], 'public': []}
 
         for visibility in ('personal', 'public'):
-            comment = yield rtip.create_comment(1, other, itip_id, 'note', visibility)
+            comment = yield rtip.create_comment(1, other, itip_id, 'note', visibility, helpers.USER_PRV_KEY)
             references[visibility].append(comment['id'])
 
         file_ids = yield self.add_receiver_files(itip_id, other)
@@ -982,7 +1001,7 @@ class TestReportTemporaryRedaction(helpers.TestHandlerWithPopulatedDB):
             itip_id = rtip_desc['id']
             receiver_id = rtip_desc['receiver_id']
 
-            comment = yield rtip.create_comment(1, receiver_id, itip_id, 'SECRET comment')
+            comment = yield rtip.create_comment(1, receiver_id, itip_id, 'SECRET comment', user_cc=helpers.USER_PRV_KEY)
 
             tip = yield self.read_rtip(itip_id, receiver_id)
             field_id, entry, original_answer = self.find_redactable_answer(tip)

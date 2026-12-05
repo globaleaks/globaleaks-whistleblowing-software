@@ -1,6 +1,5 @@
 # Handlers dealing with custodian user functionalities
 
-from nacl.encoding import Base64Encoder
 
 from globaleaks import models
 from globaleaks.handlers.admin.context import admin_serialize_context
@@ -22,6 +21,9 @@ from globaleaks.utils.utility import datetime_now
 def get_identityaccessrequest_list(session, tid, user_id, user_key):
     ret = []
 
+    # The key of the user is deserialized once for all the requests
+    decrypt = GCE.asymmetric_decryptor_b64(user_key) if user_key else None
+
     for iarc, iar, itip in session.query(models.IdentityAccessRequestCustodian, models.IdentityAccessRequest, models.InternalTip) \
                             .filter(models.IdentityAccessRequestCustodian.identityaccessrequest_id == models.IdentityAccessRequest.id,
                                     models.IdentityAccessRequestCustodian.custodian_id == user_id,
@@ -33,13 +35,13 @@ def get_identityaccessrequest_list(session, tid, user_id, user_key):
         elem['submission_date'] = itip.creation_date
 
         if iarc.crypto_tip_prv_key:
-            crypto_tip_prv_key = GCE.asymmetric_decrypt(user_key, Base64Encoder.decode(iarc.crypto_tip_prv_key))
+            crypto_tip_prv_key = decrypt(iarc.crypto_tip_prv_key)
 
             if elem['request_motivation']:
-                elem['request_motivation'] = GCE.asymmetric_decrypt(crypto_tip_prv_key, Base64Encoder.decode(elem['request_motivation'])).decode()
+                elem['request_motivation'] = GCE.content_decrypt_b64(crypto_tip_prv_key, elem['request_motivation']).decode()
 
             if elem['reply_motivation']:
-                elem['reply_motivation'] = GCE.asymmetric_decrypt(crypto_tip_prv_key, Base64Encoder.decode(elem['reply_motivation'])).decode()
+                elem['reply_motivation'] = GCE.content_decrypt_b64(crypto_tip_prv_key, elem['reply_motivation']).decode()
 
         ret.append(elem)
 
@@ -92,7 +94,7 @@ def db_create_identity_access_reply_notifications(session, itip, iar):
 
 
 @transact
-def update_identityaccessrequest(session, tid, user_id, identityaccessrequest_id, request):
+def update_identityaccessrequest(session, tid, user_id, identityaccessrequest_id, request, user_cc=None):
     iar, iarc, itip = session.query(models.IdentityAccessRequest, models.IdentityAccessRequestCustodian, models.InternalTip) \
                              .filter(models.IdentityAccessRequest.id == identityaccessrequest_id,
                                      models.IdentityAccessRequestCustodian.identityaccessrequest_id == models.IdentityAccessRequest.id,
@@ -101,7 +103,8 @@ def update_identityaccessrequest(session, tid, user_id, identityaccessrequest_id
                                      models.InternalTip.tid == tid).one()
 
     if request['reply_motivation'] and itip.crypto_tip_pub_key:
-        request['reply_motivation'] = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, request['reply_motivation']))
+        tip_prv_key = GCE.unwrap_key(user_cc, iarc.crypto_tip_prv_key)
+        request['reply_motivation'] = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, request['reply_motivation'], tip_prv_key)
 
     if iar.reply == 'pending':
         iar.reply_date = datetime_now()
@@ -130,7 +133,8 @@ class IdentityAccessRequestInstance(BaseHandler):
         return update_identityaccessrequest(self.request.tid,
                                             self.session.user_id,
                                             identityaccessrequest_id,
-                                            request)
+                                            request,
+                                            self.session.cc)
 
 
 class IdentityAccessRequestsCollection(BaseHandler):

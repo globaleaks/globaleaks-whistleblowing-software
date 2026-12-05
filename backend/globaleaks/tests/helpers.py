@@ -7,10 +7,19 @@ import mimetypes
 import os
 import secrets
 import shutil
+import struct
 
 from datetime import timedelta
 
+from nacl.bindings import (
+    crypto_secretstream_xchacha20poly1305_init_push,
+    crypto_secretstream_xchacha20poly1305_push,
+    crypto_secretstream_xchacha20poly1305_state,
+    crypto_secretstream_xchacha20poly1305_TAG_FINAL,
+)
 from nacl.encoding import Base32Encoder, Base64Encoder
+from nacl.secret import SecretBox
+from nacl.utils import random as nacl_random
 
 from urllib.parse import urlsplit  # pylint: disable=import-error
 
@@ -49,7 +58,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from globaleaks.utils import dpop as dpop_utils
-from globaleaks.utils import tempdict
+from globaleaks.utils import crypto, tempdict
 from globaleaks.utils.crypto import GCE, generateRandomKey, sha256
 from globaleaks.utils.securetempfile import SecureTemporaryFile
 from globaleaks.utils.utility import datetime_now, uuid4
@@ -73,6 +82,7 @@ ESCROW_PRV_KEY, ESCROW_PUB_KEY = GCE.generate_keypair()
 KEY = GCE.generate_key()
 USER_KEY = Base64Encoder.decode(GCE.derive_key(VALID_PASSWORD, VALID_SALT).encode())
 USER_PRV_KEY, USER_PUB_KEY = GCE.generate_keypair()
+REPORT_PRV_KEY, REPORT_PUB_KEY = GCE.generate_keypair(content_key=True)
 USER_PRV_KEY_ENC = Base64Encoder.encode(GCE.symmetric_encrypt(USER_KEY, USER_PRV_KEY))
 USER_BKP_KEY, USER_REC_KEY = GCE.generate_recovery_key(USER_PRV_KEY)
 USER_REC_KEY_PLAIN = GCE.asymmetric_decrypt(USER_PRV_KEY, Base64Encoder.decode(USER_REC_KEY))
@@ -80,6 +90,45 @@ USER_REC_KEY_PLAIN = Base32Encoder.encode(USER_REC_KEY_PLAIN).replace(b'=', b'')
 
 GCE_orig_generate_key = GCE.generate_key
 GCE_orig_generate_keypair = GCE.generate_keypair
+
+
+class LegacyStreamingEncryptionObject(crypto._StreamingEncryptionObject):
+    """
+    Writer of the stream formats v1 and v2 of the previous versions of the software
+    """
+    def _init_encrypt(self):
+        self.key = nacl_random(32)
+        self.partial_nonce = nacl_random(16)
+        self.version = self.WRITE_VERSION
+        sealed = GCE.asymmetric_encrypt(self.user_key, self.key)
+        if self.version == crypto.VERSION_V2:
+            self.use_secretstream = True
+            self.ss_state = crypto_secretstream_xchacha20poly1305_state()
+            self.fd.write(crypto.MAGIC + struct.pack('>B', crypto.VERSION_V2) + sealed + self.partial_nonce +
+                          crypto_secretstream_xchacha20poly1305_init_push(self.ss_state, self.key))
+        else:
+            self.fd.write(sealed + self.partial_nonce)
+            self.box = SecretBox(self.key)
+            self.index = 0
+
+    def encrypt_chunk(self, chunk, last=0):
+        chunk = crypto._convert_to_bytes(chunk)
+        if self.version == crypto.VERSION_V2:
+            tag = crypto_secretstream_xchacha20poly1305_TAG_FINAL if last else 0
+            frame = crypto_secretstream_xchacha20poly1305_push(self.ss_state, self._pad_bytes(chunk), b"", tag)
+            self.fd.write(struct.pack('>I', len(frame)) + frame)
+        else:
+            nonce = self.getNextNonce(last)
+            self.fd.write(struct.pack('>BI', last, len(chunk)) + self.box.encrypt(chunk, nonce).ciphertext)
+
+
+def legacy_stream_format(version):
+    """
+    Return a streaming encryption object writing a stream format of the previous versions of the software
+    """
+    assert version in (1, crypto.VERSION_V2)
+    return type('LegacyStreamingEncryptionObject', (LegacyStreamingEncryptionObject,), {'WRITE_VERSION': version})
+
 
 TOKEN = b"61af2d7fb2796730c9fb9e357ed4c0f9c87d8c6f6976c4ca3731238db43e87b0"
 TOKEN_SALT = b"eed1d4c5a8e97f4f953d4bddd62957ac5f9e94af6a025c6b95300d72ba41b57e"
@@ -93,7 +142,12 @@ def mock_GCE_generate_key():
     return KEY
 
 
-def mock_GCE_generate_keypair():
+def mock_GCE_generate_keypair(pq=None, content_key=False):
+    # The key of a report follows the keys of the users (e.g. legacy keys
+    # set by the tests of the previous versions of the software)
+    if content_key and GCE.is_pq_key(USER_PRV_KEY):
+        return REPORT_PRV_KEY, REPORT_PUB_KEY
+
     return USER_PRV_KEY, USER_PUB_KEY
 
 
@@ -1048,14 +1102,16 @@ class TestGLWithPopulatedDB(TestGL):
             yield rtip.create_comment(1,
                                       rtip_desc['receiver_id'],
                                       rtip_desc['id'],
-                                      'comment')
+                                      'comment',
+                                      user_cc=USER_PRV_KEY)
 
         self.dummyWBTips = yield self.get_wbtips()
 
         for wbtip_desc in self.dummyWBTips:
             yield wbtip.create_comment(1,
                                        wbtip_desc['id'],
-                                       'comment')
+                                       'comment',
+                                       user_cc=USER_PRV_KEY)
 
     @inlineCallbacks
     def perform_minimal_submission_actions(self):

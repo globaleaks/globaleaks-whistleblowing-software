@@ -142,11 +142,20 @@ def validate_password_reset(session, reset_token, recovery_key, auth_code, dpop_
 
             if prv_key:
                 enc_key = Base64Encoder.decode(GCE.derive_key(reset_token, user.salt).encode())
-                prv_key = GCE.symmetric_decrypt(enc_key, Base64Encoder.decode(prv_key))
-            else:
+                prv_key = GCE.symmetric_decrypt_b64(enc_key, prv_key)
+
+                # The key embedded in the token may be outdated if the user
+                # key has been upgraded after the generation of the token
+                if not GCE.check_public_key(prv_key, user.crypto_pub_key):
+                    prv_key = ''
+
+            if not prv_key:
                 recovery_key = recovery_key.replace('-', '').upper() + '===='
                 recovery_key = Base32Encoder.decode(recovery_key.encode())
-                prv_key = GCE.symmetric_decrypt(recovery_key, Base64Encoder.decode(user.crypto_bkp_key))
+                prv_key = GCE.symmetric_decrypt_b64(recovery_key, user.crypto_bkp_key)
+
+                if not GCE.check_public_key(prv_key, user.crypto_pub_key):
+                    raise ValueError
         except Exception:
             return {'status': 'require_recovery_key'}
 

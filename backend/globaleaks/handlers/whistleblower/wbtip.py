@@ -2,7 +2,6 @@
 import json
 import os
 
-from nacl.encoding import Base64Encoder
 from twisted.internet.threads import deferToThread
 from twisted.internet.defer import inlineCallbacks
 
@@ -76,7 +75,7 @@ def db_get_wbtip(session, itip_id, language):
 
     db_log(session, tid=itip.tid, type='whistleblower_access_report', user_id=itip_id, object_id=itip.id)
 
-    return serializers.serialize_wbtip(session, itip, language), Base64Encoder.decode(itip.crypto_tip_prv_key)
+    return serializers.serialize_wbtip(session, itip, language), itip.crypto_tip_prv_key
 
 
 @transact
@@ -85,7 +84,7 @@ def get_wbtip(session, itip_id, language):
 
 
 @transact
-def create_comment(session, tid, user_id, content):
+def create_comment(session, tid, user_id, content, user_cc=None):
     itip = db_get(session,
                   models.InternalTip,
                   (models.InternalTip.id == user_id,
@@ -95,7 +94,8 @@ def create_comment(session, tid, user_id, content):
 
     _content = content
     if itip.crypto_tip_pub_key:
-        _content = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, content)).decode()
+        tip_prv_key = GCE.unwrap_key(user_cc, itip.crypto_tip_prv_key)
+        _content = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, content, tip_prv_key)
 
     comment = models.Comment()
     comment.internaltip_id = itip.id
@@ -110,7 +110,7 @@ def create_comment(session, tid, user_id, content):
 
 
 @transact
-def update_identity_information(session, tid, user_id, identity_field_id, wbi, language):
+def update_identity_information(session, tid, user_id, identity_field_id, wbi, language, user_cc=None):
     itip, context = session.query(models.InternalTip, models.Context) \
                            .filter(models.InternalTip.id == user_id,
                                    models.InternalTip.status != 'closed',
@@ -133,7 +133,8 @@ def update_identity_information(session, tid, user_id, identity_field_id, wbi, l
     wbi = answers[whistleblower_identity.id][0]
 
     if itip.crypto_tip_pub_key:
-        wbi = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, json.dumps(wbi).encode())).decode()
+        tip_prv_key = GCE.unwrap_key(user_cc, itip.crypto_tip_prv_key)
+        wbi = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, json.dumps(wbi).encode(), tip_prv_key)
 
     db_set_internaltip_data(session, itip.id, 'whistleblower_identity', wbi)
 
@@ -145,7 +146,7 @@ def update_identity_information(session, tid, user_id, identity_field_id, wbi, l
 
 
 @transact
-def store_additional_questionnaire_answers(session, tid, user_id, answers, language):
+def store_additional_questionnaire_answers(session, tid, user_id, answers, language, user_cc=None):
     itip, context = session.query(models.InternalTip, models.Context) \
                            .filter(models.InternalTip.id == user_id,
                                    models.InternalTip.status != 'closed',
@@ -159,7 +160,8 @@ def store_additional_questionnaire_answers(session, tid, user_id, answers, langu
     questionnaire_hash = db_archive_questionnaire_schema(session, steps)
 
     if itip.crypto_tip_pub_key:
-        answers = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, json.dumps(answers).encode())).decode()
+        tip_prv_key = GCE.unwrap_key(user_cc, itip.crypto_tip_prv_key)
+        answers = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, json.dumps(answers).encode(), tip_prv_key)
 
     db_set_internaltip_answers(session, itip.id, questionnaire_hash, answers)
 
@@ -181,7 +183,7 @@ def change_receipt(session, itip_id, cc, receipt):
     itip.receipt_change_needed = False
 
     if cc:
-        itip.crypto_prv_key = Base64Encoder.encode(GCE.symmetric_encrypt(key, cc))
+        itip.crypto_prv_key = GCE.symmetric_encrypt_b64(key, cc)
 
 
 class Operations(BaseHandler):
@@ -240,7 +242,7 @@ class WBTipCommentCollection(BaseHandler):
 
     def post(self):
         request = self.validate_request(self.request.content.read(), requests.CommentDesc)
-        return create_comment(self.request.tid, self.session.user_id, request['content'])
+        return create_comment(self.request.tid, self.session.user_id, request['content'], self.session.cc)
 
 
 class WhistleblowerFileDownload(BaseHandler):
@@ -277,8 +279,8 @@ class WhistleblowerFileDownload(BaseHandler):
         self.check_file_presence(filelocation)
 
         if tip_prv_key:
-            tip_prv_key = GCE.asymmetric_decrypt(self.session.cc, Base64Encoder.decode(tip_prv_key))
-            name = GCE.asymmetric_decrypt(tip_prv_key, Base64Encoder.decode(name.encode())).decode()
+            tip_prv_key = GCE.asymmetric_decrypt_b64(self.session.cc, tip_prv_key)
+            name = GCE.content_decrypt_b64(tip_prv_key, name).decode()
             filelocation = GCE.streaming_encryption_open('DECRYPT', tip_prv_key, filelocation)
 
         yield self.write_file_as_download(name, filelocation)
@@ -309,7 +311,7 @@ class ReceiverFileDownload(BaseHandler):
 
         db_log(session, tid=tid, type='whistleblower_access_file', user_id=self.session.user_id, object_id=rfile.id, data={'internaltip_id': rfile.internaltip_id})
 
-        return rfile.name, rfile.id, Base64Encoder.decode(wbtip.crypto_tip_prv_key), ''
+        return rfile.name, rfile.id, wbtip.crypto_tip_prv_key, ''
 
     @inlineCallbacks
     def get(self, rfile_id):
@@ -319,8 +321,8 @@ class ReceiverFileDownload(BaseHandler):
         directory_traversal_check(self.state.settings.attachments_path, filelocation)
 
         if tip_prv_key:
-            tip_prv_key = GCE.asymmetric_decrypt(self.session.cc, tip_prv_key)
-            name = GCE.asymmetric_decrypt(tip_prv_key, Base64Encoder.decode(name.encode())).decode()
+            tip_prv_key = GCE.asymmetric_decrypt_b64(self.session.cc, tip_prv_key)
+            name = GCE.content_decrypt_b64(tip_prv_key, name).decode()
             filelocation = GCE.streaming_encryption_open('DECRYPT', tip_prv_key, filelocation)
 
         yield self.write_file_as_download(name, filelocation, pgp_key)
@@ -339,7 +341,8 @@ class WBTipIdentityHandler(BaseHandler):
                                            self.session.user_id,
                                            request['identity_field_id'],
                                            request['identity_field_answers'],
-                                           self.request.language)
+                                           self.request.language,
+                                           self.session.cc)
 
 
 class WBTipAdditionalQuestionnaire(BaseHandler):
@@ -353,4 +356,5 @@ class WBTipAdditionalQuestionnaire(BaseHandler):
         return store_additional_questionnaire_answers(self.request.tid,
                                                       self.session.user_id,
                                                       request['answers'],
-                                                      self.request.language)
+                                                      self.request.language,
+                                                      self.session.cc)

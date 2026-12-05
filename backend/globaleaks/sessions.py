@@ -116,6 +116,11 @@ class SessionsFactory(TempDict):
 Sessions = SessionsFactory(timeout=Settings.authentication_lifetime)
 
 
-def initialize_submission_session(tid, dpop_jkt=''):
-    prv_key, pub_key = GCE.generate_keypair()
+def initialize_submission_session(tid, dpop_jkt='', prv_key=None):
+    """
+    :param prv_key: The private key of the whistleblower, generated if not provided
+    """
+    if prv_key is None:
+        prv_key, _ = GCE.generate_keypair()
+
     return Sessions.new(tid, uuid4(), tid, 'whistleblower', prv_key, dpop_jkt=dpop_jkt)

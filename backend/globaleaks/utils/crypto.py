@@ -1,3 +1,5 @@
+import base64
+import binascii
 import hashlib
 import os
 import pyotp
@@ -9,22 +11,23 @@ import threading
 from contextlib import nullcontext
 
 from cryptography.hazmat.backends import default_backend
-from cryptography.hazmat.primitives import constant_time
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import constant_time, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from nacl.encoding import Base64Encoder
+from nacl.exceptions import CryptoError
 from nacl.pwhash import argon2id
 from nacl.public import SealedBox, PrivateKey, PublicKey
 from nacl.secret import SecretBox
-from nacl.utils import EncryptedMessage
 from nacl.utils import random as nacl_random
 
-from typing import Any, Optional, Tuple, Union
+from typing import Any, Callable, Optional, Tuple, Union
 
 # --- Optional SecretStream bindings (libsodium >= 1.0.14) ---
 try:
     from nacl.bindings import (
-        crypto_secretstream_xchacha20poly1305_init_push,
-        crypto_secretstream_xchacha20poly1305_push,
         crypto_secretstream_xchacha20poly1305_state,
         crypto_secretstream_xchacha20poly1305_init_pull,
         crypto_secretstream_xchacha20poly1305_pull,
@@ -36,15 +39,164 @@ except Exception:
     SECRETSTREAM_AVAILABLE = False
 
 
+# --- ML-KEM-1024 support ---
+# pyca/cryptography >= 48 with OpenSSL >= 3.5 (>= 47 with AWS-LC or BoringSSL)
+try:
+    from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM1024PrivateKey, MLKEM1024PublicKey
+    MLKEM_CRYPTOGRAPHY = bool(default_backend().mlkem_supported())
+except Exception:
+    MLKEM_CRYPTOGRAPHY = False
+
+MLKEM_AVAILABLE = MLKEM_CRYPTOGRAPHY
+
+
+# When True, newly generated keypairs are hybrid (ML-KEM-1024 + P-384)
+# and existing keys are upgraded as soon as their private part is available.
+PQ_ENABLED = MLKEM_AVAILABLE
+
+
 crypto_backend = default_backend()
 lock = threading.Lock()
+
+# Hybrid keys and ciphertexts: Composite ML-KEM of the IETF LAMPS working group
+# (draft-ietf-lamps-pq-composite-kem-24), algorithm
+# id-MLKEM1024-ECDH-P384-SHA3-256 (OID 1.3.6.1.5.5.7.6.63), implemented as
+# specified: ML-KEM-1024 (FIPS 203) and ECDH on P-384 used as a KEM.
+#
+#   Encaps(pk):  (mlkemCT, mlkemSS) = ML-KEM.Encaps(mlkemPK)
+#                (tradCT, tradSS) = ECDH ephemeral key, ECDH(ephemeral, tradPK)
+#                ct = mlkemCT || tradCT                                  (§4.3)
+#                ss = SHA3-256(mlkemSS || tradSS || tradCT || tradPK || Label)   (§3.4)
+#   Label:       "MLKEM1024-P384"                                         (§6)
+#
+# The names of the functions and of the values are the ones of the draft.
+#
+#   Public key:  mlkemPK[1568] || tradPK[97]                             (§4.1)
+#   Private key: mlkemSeed[64] (d || z) || ECPrivateKey[64]              (§4.2)
+#                ECPrivateKey (RFC 5915) with the curve and without the public key
+#   Ciphertext:  mlkemCT[1568] || tradCT[97]                             (§4.3)
+#
+# The ECDH public keys and ciphertexts are uncompressed points (§4).
+#
+# Storage (§5.1): the public key is a SubjectPublicKeyInfo (RFC 5280) and
+# the private key a OneAsymmetricKey (PKCS#8, RFC 5958) carrying the raw keys
+# above, stored base64 encoded as the test vectors of the draft (ek, dk_pkcs8):
+#
+#   Public key:  base64(SubjectPublicKeyInfo)
+#   Private key: base64(OneAsymmetricKey (composite) [|| extension])
+#                the extension being, for the keys upgraded from a legacy key,
+#                the OneAsymmetricKey of the X25519 key (RFC 8410) or, for the
+#                keys of the reports, the OCTET STRING of the content key
+#
+# The DER encodings are self-delimiting and their prefixes are fixed, so that
+# the base64 of the hybrid keys always starts with the same characters
+# (PQ_PUB_KEY_PREFIX, PQ_PRV_KEY_PREFIX).
+#
+# Both components of a composite key are always generated together and
+# never reused (§3.1, §9.3): a legacy X25519 key upgraded to a hybrid key is
+# kept besides the new composite key, only to decrypt the legacy sealedbox
+# ciphertexts produced for it.
+#
+# The other keys are the X25519 keys (base64 of 32 bytes) of the previous
+# versions.
+#
+# Hybrid ciphertext of a message:
+#     MAGIC_KEM || ver[1] || ct[1665] || AES-256-GCM(data) || tag[16]
+# The payload is encrypted with AES-256-GCM with the shared secret key as key
+# and the header as associated data; as the key is unique per message a fixed
+# nonce is used.
+MAGIC_KEM = b'GCEK'
+KEM_VERSION_1 = 1
+X25519_SIZE = 32
+MLKEM1024_SEED_SIZE = 64
+MLKEM1024_PK_SIZE = 1568
+MLKEM1024_CT_SIZE = 1568
+P384_SCALAR_SIZE = 48
+P384_POINT_SIZE = 97
+COMPOSITE_PK_SIZE = MLKEM1024_PK_SIZE + P384_POINT_SIZE
+COMPOSITE_CT_SIZE = MLKEM1024_CT_SIZE + P384_POINT_SIZE
+KEM_HEADER_SIZE = len(MAGIC_KEM) + 1 + COMPOSITE_CT_SIZE
+
+# DER encodings, all of fixed length
+#   ECPrivateKey ::= SEQUENCE { version 1, privateKey OCTET STRING (48),
+#                               parameters [0] secp384r1 (1.3.132.0.34) }
+EC_PRIVATE_KEY_PREFIX = bytes.fromhex('303e0201010430')
+EC_PRIVATE_KEY_SUFFIX = bytes.fromhex('a00706052b81040022')
+COMPOSITE_SK_SIZE = MLKEM1024_SEED_SIZE + len(EC_PRIVATE_KEY_PREFIX) + P384_SCALAR_SIZE + len(EC_PRIVATE_KEY_SUFFIX)
+#   AlgorithmIdentifier ::= SEQUENCE { id-MLKEM1024-ECDH-P384-SHA3-256 } (parameters absent)
+COMPOSITE_ALGORITHM = bytes.fromhex('300a06082b0601050507063f')
+#   OneAsymmetricKey ::= SEQUENCE { version 0, algorithm, privateKey OCTET STRING (128) }
+COMPOSITE_PKCS8_PREFIX = bytes.fromhex('308192020100') + COMPOSITE_ALGORITHM + bytes.fromhex('048180')
+#   SubjectPublicKeyInfo ::= SEQUENCE { algorithm, subjectPublicKey BIT STRING (1665) }
+COMPOSITE_SPKI_PREFIX = bytes.fromhex('30820692') + COMPOSITE_ALGORITHM + bytes.fromhex('0382068200')
+#   OneAsymmetricKey ::= SEQUENCE { version 0, algorithm id-X25519 (1.3.101.110),
+#                                   privateKey OCTET STRING (CurvePrivateKey OCTET STRING (32)) }
+X25519_PKCS8_PREFIX = bytes.fromhex('302e020100300506032b656e04220420')
+#   OCTET STRING (32)
+CONTENT_KEY_PREFIX = bytes.fromhex('0420')
+
+# The base64 encoded prefixes of the hybrid keys (21 bytes each, 28 characters)
+PQ_PUB_KEY_PREFIX = base64.b64encode(COMPOSITE_SPKI_PREFIX)
+PQ_PRV_KEY_PREFIX = base64.b64encode(COMPOSITE_PKCS8_PREFIX)
 
 # Message-level padding magic (for symmetric encryption)
 MAGIC_PAD = b'\xda\x7a'
 
-# Streaming v2 header
+# Symmetric encryption format:
+#     MAGIC_SYM || version || nonce(12) || AES-256-GCM(padded message) || tag(16)
+# The header is authenticated as associated data.
+# Data without this header is legacy SecretBox (XSalsa20-Poly1305) data.
+MAGIC_SYM = b'GCES'
+SYM_VERSION_1 = 1
+SYM_HEADER = MAGIC_SYM + bytes([SYM_VERSION_1])
+AESGCM_NONCE_SIZE = 12
+AESGCM_TAG_SIZE = 16
+KEM_NONCE = bytes(AESGCM_NONCE_SIZE)
+
+# Format of the content of a report having a hybrid key (e.g. the content
+# written by the whistleblower or by a recipient):
+#     MAGIC_CONTENT || version || nonce(12) || AES-256-GCM(message) || tag(16)
+# The header is authenticated as associated data.
+#
+# The key is the content key of the report, a random 256 bit data encryption
+# key generated with the key of the report and carried with it: the private
+# key of a report is the composite private key followed by the content key,
+# and reaches each holder (recipients, whistleblower, custodians) wrapped
+# with the hybrid KEM for the key of the holder, as in multi-recipient
+# envelope encryption (e.g. age, OpenPGP). The content key is independent of
+# the keys of the KEM, and a report is decrypted with a single key
+# decapsulation.
+#
+# Unlike the ciphertexts for a public key, that anyone can produce, this
+# format requires the content key, held only by the holders of the report:
+# the content of a report having a hybrid key is accepted only in this
+# format (GCE.content_decrypt).
+MAGIC_CONTENT = b'GCET'
+CONTENT_VERSION_1 = 1
+CONTENT_HEADER = MAGIC_CONTENT + bytes([CONTENT_VERSION_1])
+CONTENT_KEY_SIZE = 32
+
+# Streaming header
 MAGIC = b'GCE\x00'
 VERSION_V2 = 2
+
+# Streaming format v4, written for the new files:
+#     MAGIC || 0x04 || len(sealed) (2) || sealed file key || nonce prefix (7)
+#     frames: last (1) || len (4) || AES-256-GCM(padded chunk) || tag(16)
+# The frames are encrypted with a random file key following the STREAM
+# construction: nonce = prefix || counter (4, big endian) || last (1), with
+# MAGIC || version as associated data. Reordered, duplicated, removed or
+# truncated frames are detected; a stream not ending with a last frame or
+# with data after the last frame is rejected. The sealed key is not
+# authenticated with the frames so that the key of the file can be
+# encrypted again for a new key without rewriting the content.
+VERSION_V4 = 4
+V4_NONCE_PREFIX_SIZE = 7
+V4_AAD = MAGIC + bytes([VERSION_V4])
+
+# The maximum size of a chunk of a v4 stream: a frame declaring a bigger size
+# is rejected before reading it
+V4_MAX_CHUNK_SIZE = 1 << 20
 
 
 def _convert_to_bytes(arg: Union[bytes, str]) -> bytes:
@@ -103,11 +255,290 @@ def totpVerify(secret: str, token: str) -> None:
         raise ValueError("Invalid TOTP token")
 
 
+def _mlkem_public_key(seed: bytes) -> bytes:
+    return MLKEM1024PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
+
+
+def _mlkem_encapsulate(pk: bytes) -> Tuple[bytes, bytes]:
+    """
+    :return: A tuple (shared secret, ciphertext)
+    """
+    ss, ct = MLKEM1024PublicKey.from_public_bytes(pk).encapsulate()
+    if len(ss) != 32 or len(ct) != MLKEM1024_CT_SIZE:
+        raise ValueError("Unexpected ML-KEM-1024 encapsulation")
+
+    return ss, ct
+
+
+def _mlkem_private_key(seed: bytes) -> Any:
+    """
+    :return: The private key imported from its seed, having the method decapsulate(ct)
+    """
+    return MLKEM1024PrivateKey.from_seed_bytes(seed)
+
+
+def _mlkem_decapsulate(seed: bytes, ct: bytes) -> bytes:
+    return _mlkem_private_key(seed).decapsulate(ct)
+
+
+class MLKEM:
+    """
+    ML-KEM-1024 (FIPS 203), the private key being the 64 bytes seed d || z
+    """
+    @staticmethod
+    def KeyGen(mlkemSeed: bytes) -> Tuple[bytes, bytes]:
+        """
+        :return: (mlkemPK, mlkemSK), mlkemSK being the seed
+        """
+        return _mlkem_public_key(mlkemSeed), mlkemSeed
+
+    @staticmethod
+    def Encaps(mlkemPK: bytes) -> Tuple[bytes, bytes]:
+        """
+        :return: (mlkemCT, mlkemSS)
+        """
+        mlkemSS, mlkemCT = _mlkem_encapsulate(mlkemPK)
+        return mlkemCT, mlkemSS
+
+    @staticmethod
+    def Decaps(mlkemSK: bytes, mlkemCT: bytes) -> bytes:
+        return _mlkem_decapsulate(mlkemSK, mlkemCT)
+
+
+class DHKEM:
+    """
+    ECDH on P-384 promoted to a KEM (draft-ietf-lamps-pq-composite-kem-24, §2):
+    the public keys and the ciphertexts are uncompressed points, the private
+    keys ECPrivateKey (RFC 5915) with the curve and without the public key (§4)
+    """
+    @staticmethod
+    def SerializePrivateKey(sk: ec.EllipticCurvePrivateKey) -> bytes:
+        return EC_PRIVATE_KEY_PREFIX + sk.private_numbers().private_value.to_bytes(P384_SCALAR_SIZE, 'big') + \
+            EC_PRIVATE_KEY_SUFFIX
+
+    @staticmethod
+    def DeserializePrivateKey(tradSK: bytes) -> ec.EllipticCurvePrivateKey:
+        if len(tradSK) != len(EC_PRIVATE_KEY_PREFIX) + P384_SCALAR_SIZE + len(EC_PRIVATE_KEY_SUFFIX) or \
+           not tradSK.startswith(EC_PRIVATE_KEY_PREFIX) or not tradSK.endswith(EC_PRIVATE_KEY_SUFFIX):
+            raise ValueError("Invalid P-384 private key")
+
+        # Raises ValueError for a scalar not in [1, n - 1]
+        scalar = tradSK[len(EC_PRIVATE_KEY_PREFIX):-len(EC_PRIVATE_KEY_SUFFIX)]
+        return ec.derive_private_key(int.from_bytes(scalar, 'big'), ec.SECP384R1())
+
+    @staticmethod
+    def SerializePublicKey(pk: ec.EllipticCurvePublicKey) -> bytes:
+        return pk.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+
+    @staticmethod
+    def DeserializePublicKey(tradPK: bytes) -> ec.EllipticCurvePublicKey:
+        # Only uncompressed points (§4); the point is verified to be on the curve
+        if len(tradPK) != P384_POINT_SIZE or tradPK[0] != 4:
+            raise ValueError("Invalid P-384 point")
+
+        return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP384R1(), tradPK)
+
+    @staticmethod
+    def GenerateKeyPair() -> Tuple[ec.EllipticCurvePrivateKey, ec.EllipticCurvePublicKey]:
+        sk = ec.generate_private_key(ec.SECP384R1())
+        return sk, sk.public_key()
+
+    @staticmethod
+    def DH(skX: ec.EllipticCurvePrivateKey, pkY: ec.EllipticCurvePublicKey) -> bytes:
+        return skX.exchange(ec.ECDH(), pkY)
+
+    @staticmethod
+    def KeyGen() -> Tuple[bytes, bytes]:
+        """
+        :return: (tradPK, tradSK)
+        """
+        sk, pk = DHKEM.GenerateKeyPair()
+        return DHKEM.SerializePublicKey(pk), DHKEM.SerializePrivateKey(sk)
+
+    @staticmethod
+    def PublicKey(tradSK: bytes) -> bytes:
+        """
+        Derive tradPK from tradSK (§10.4.2)
+        """
+        return DHKEM.SerializePublicKey(DHKEM.DeserializePrivateKey(tradSK).public_key())
+
+    @staticmethod
+    def Encaps(pkR: bytes) -> Tuple[bytes, bytes]:
+        """
+        :return: (ct, ss), in the order of TradKEM.Encaps in §3.2
+        """
+        skE, pkE = DHKEM.GenerateKeyPair()
+        ss = DHKEM.DH(skE, DHKEM.DeserializePublicKey(pkR))
+        ct = DHKEM.SerializePublicKey(pkE)
+        return ct, ss
+
+    @staticmethod
+    def Decaps(skR: bytes, ct: bytes) -> bytes:
+        pkE = DHKEM.DeserializePublicKey(ct)
+        ss = DHKEM.DH(DHKEM.DeserializePrivateKey(skR), pkE)
+        return ss  # noqa: RET504 - as written in the draft
+
+
+class CompositeMLKEM:
+    """
+    Composite-ML-KEM id-MLKEM1024-ECDH-P384-SHA3-256
+    (draft-ietf-lamps-pq-composite-kem-24, §3, §4 and §6)
+    """
+    Label = b'MLKEM1024-P384'
+
+    @staticmethod
+    def SerializePublicKey(mlkemPK: bytes, tradPK: bytes) -> bytes:
+        """
+        §4.1
+        """
+        return mlkemPK + tradPK
+
+    @staticmethod
+    def DeserializePublicKey(pk: bytes) -> Tuple[bytes, bytes]:
+        """
+        §4.1
+        """
+        if len(pk) != COMPOSITE_PK_SIZE:
+            raise ValueError("Invalid composite public key")
+
+        mlkemPK = pk[:MLKEM1024_PK_SIZE]
+        tradPK = pk[MLKEM1024_PK_SIZE:]
+        return mlkemPK, tradPK
+
+    @staticmethod
+    def SerializePrivateKey(mlkemSeed: bytes, tradSK: bytes) -> bytes:
+        """
+        §4.2
+        """
+        return mlkemSeed + tradSK
+
+    @staticmethod
+    def DeserializePrivateKey(sk: bytes) -> Tuple[bytes, bytes]:
+        """
+        §4.2
+        """
+        if len(sk) != COMPOSITE_SK_SIZE:
+            raise ValueError("Invalid composite private key")
+
+        mlkemSeed = sk[:64]
+        tradSK = sk[64:]
+        return mlkemSeed, tradSK
+
+    @staticmethod
+    def SerializeCiphertext(mlkemCT: bytes, tradCT: bytes) -> bytes:
+        """
+        §4.3
+        """
+        return mlkemCT + tradCT
+
+    @staticmethod
+    def DeserializeCiphertext(ct: bytes) -> Tuple[bytes, bytes]:
+        """
+        §4.3
+        """
+        if len(ct) != COMPOSITE_CT_SIZE:
+            raise ValueError("Invalid composite ciphertext")
+
+        mlkemCT = ct[:MLKEM1024_CT_SIZE]
+        tradCT = ct[MLKEM1024_CT_SIZE:]
+        return mlkemCT, tradCT
+
+    @staticmethod
+    def KemCombiner(mlkemSS: bytes, tradSS: bytes, tradCT: bytes, tradPK: bytes, Label: bytes) -> bytes:
+        """
+        §3.4
+        """
+        ss = hashlib.sha3_256(mlkemSS + tradSS + tradCT + tradPK + Label).digest()
+        return ss  # noqa: RET504 - as written in the draft
+
+    @staticmethod
+    def KeyGen() -> Tuple[bytes, bytes]:
+        """
+        §3.1: both components are freshly generated
+
+        :return: (pk, sk)
+        """
+        mlkemSeed = nacl_random(MLKEM1024_SEED_SIZE)
+        (mlkemPK, _) = MLKEM.KeyGen(mlkemSeed)
+        (tradPK, tradSK) = DHKEM.KeyGen()
+
+        pk = CompositeMLKEM.SerializePublicKey(mlkemPK, tradPK)
+        sk = CompositeMLKEM.SerializePrivateKey(mlkemSeed, tradSK)
+        return pk, sk
+
+    @staticmethod
+    def PublicKey(sk: bytes) -> bytes:
+        """
+        The public key of a private key: mlkemPK from the seed, tradPK
+        derived from tradSK (§10.4)
+        """
+        (mlkemSeed, tradSK) = CompositeMLKEM.DeserializePrivateKey(sk)
+        (mlkemPK, _) = MLKEM.KeyGen(mlkemSeed)
+        tradPK = DHKEM.PublicKey(tradSK)
+        return CompositeMLKEM.SerializePublicKey(mlkemPK, tradPK)
+
+    @staticmethod
+    def Encaps(pk: bytes) -> Tuple[bytes, bytes]:
+        """
+        §3.2
+
+        :return: (ss, ct)
+        """
+        (mlkemPK, tradPK) = CompositeMLKEM.DeserializePublicKey(pk)
+
+        (mlkemCT, mlkemSS) = MLKEM.Encaps(mlkemPK)
+        (tradCT, tradSS) = DHKEM.Encaps(tradPK)
+
+        ct = CompositeMLKEM.SerializeCiphertext(mlkemCT, tradCT)
+        ss = CompositeMLKEM.KemCombiner(mlkemSS, tradSS, tradCT, tradPK, CompositeMLKEM.Label)
+        return ss, ct
+
+    @staticmethod
+    def Decaps(sk: bytes, ct: bytes) -> bytes:
+        """
+        §3.3; tradPK is derived from tradSK (§10.4). The errors of the
+        components are forwarded (§3.5).
+        """
+        return CompositeMLKEM.DecapsWithLoadedKey(CompositeMLKEM.LoadPrivateKey(sk), ct)
+
+    @staticmethod
+    def LoadPrivateKey(sk: bytes) -> Tuple[Any, ec.EllipticCurvePrivateKey, bytes]:
+        """
+        Not part of the draft: deserialize a private key once for more
+        decapsulations (see DecapsWithLoadedKey), a third of the cost of each.
+
+        :return: (mlkemSK, skR, tradPK): the ML-KEM private key imported from
+                 its seed (ML-KEM.KeyGen_internal), the P-384 private key
+                 and its public key, derived from it (§10.4)
+        """
+        (mlkemSeed, tradSK) = CompositeMLKEM.DeserializePrivateKey(sk)
+
+        # A single deserialization of tradSK, which computes the public point
+        # (a P-384 multiplication holding the GIL)
+        skR = DHKEM.DeserializePrivateKey(tradSK)
+        return _mlkem_private_key(mlkemSeed), skR, DHKEM.SerializePublicKey(skR.public_key())
+
+    @staticmethod
+    def DecapsWithLoadedKey(key: Tuple[Any, ec.EllipticCurvePrivateKey, bytes], ct: bytes) -> bytes:
+        """
+        §3.3, with the private key deserialized by LoadPrivateKey
+        """
+        (mlkemSK, skR, tradPK) = key
+        (mlkemCT, tradCT) = CompositeMLKEM.DeserializeCiphertext(ct)
+
+        mlkemSS = mlkemSK.decapsulate(mlkemCT)
+        tradSS = DHKEM.DH(skR, DHKEM.DeserializePublicKey(tradCT))
+
+        ss = CompositeMLKEM.KemCombiner(mlkemSS, tradSS, tradCT, tradPK, CompositeMLKEM.Label)
+        return ss  # noqa: RET504 - as written in the draft
+
+
 class _StreamingEncryptionObject:
     """
     Streaming encrypt/decrypt with:
-        - v1 streaming (SecretBox chunked format)
-        - v2 streaming (SecretStream)
+        - v1 streaming (SecretBox chunked format), read only
+        - v2 streaming (SecretStream XChaCha20-Poly1305), read only
+        - v4 streaming (AES-256-GCM STREAM)
     """
 
     PADDING_FRACTION = 0.05
@@ -151,28 +582,19 @@ class _StreamingEncryptionObject:
 
     def _init_encrypt(self) -> None:
         self.key = nacl_random(32)
-        self.partial_nonce = nacl_random(16)
-        if SECRETSTREAM_AVAILABLE:
-            self.version = 2
-            self.use_secretstream = True
-            self._write_header_v2()
-        else:
-            self.version = 1
-            self._write_header_v1()
+        self.version = VERSION_V4
+        self._write_header_v4()
 
-    def _write_header_v1(self) -> None:
-        self.fd.write(_GCE.asymmetric_encrypt(self.user_key, self.key))
+    def _write_header_v4(self) -> None:
+        sealed = _GCE.asymmetric_encrypt(self.user_key, self.key)
+        self.partial_nonce = nacl_random(V4_NONCE_PREFIX_SIZE)
+        self.fd.write(V4_AAD)
+        self.fd.write(struct.pack('>H', len(sealed)))
+        self.fd.write(sealed)
         self.fd.write(self.partial_nonce)
-        self.box = SecretBox(self.key)
+        self.aead = AESGCM(self.key)
         self.index = 0
-
-    def _write_header_v2(self) -> None:
-        self.fd.write(MAGIC)
-        self.fd.write(struct.pack('>B', VERSION_V2))
-        self.fd.write(_GCE.asymmetric_encrypt(self.user_key, self.key))
-        self.fd.write(self.partial_nonce)
-        self.ss_state = crypto_secretstream_xchacha20poly1305_state()
-        self.fd.write(crypto_secretstream_xchacha20poly1305_init_push(self.ss_state, self.key))
+        self.last_seen = False
 
     def _read_header_v1(self) -> None:
         sealed = self.fd.read(80)
@@ -185,10 +607,37 @@ class _StreamingEncryptionObject:
         self.box = SecretBox(self.key)
         self.index = 0
 
+    def _read_header_v4(self) -> None:
+        sz = self.fd.read(2)
+        if len(sz) != 2:
+            raise ValueError("Corrupted v4 header: sealed key size")
+        sealed_len = struct.unpack('>H', sz)[0]
+        sealed = self.fd.read(sealed_len)
+        if len(sealed) != sealed_len:
+            raise ValueError("Corrupted v4 header: sealed key")
+        self.key = _GCE.asymmetric_decrypt(self.user_key, sealed)
+        self.partial_nonce = self.fd.read(V4_NONCE_PREFIX_SIZE)
+        if len(self.partial_nonce) != V4_NONCE_PREFIX_SIZE:
+            raise ValueError("Corrupted v4 header: nonce")
+        self.aead = AESGCM(self.key)
+        self.index = 0
+        self.last_seen = False
+
     def _read_header_v2(self) -> None:
         version = self.fd.read(1)
+        if len(version) == 1 and version[0] == VERSION_V4:
+            self.version = VERSION_V4
+            self._read_header_v4()
+            return
+
         if len(version) != 1 or version[0] != VERSION_V2:
             raise ValueError("Unsupported or corrupted v2 header")
+
+        if not SECRETSTREAM_AVAILABLE:
+            raise RuntimeError("SecretStream ciphertext but SECRETSTREAM unavailable")
+
+        self.use_secretstream = True
+        self.version = VERSION_V2
         sealed = self.fd.read(80)
         if len(sealed) != 80:
             raise ValueError("Corrupted v2 header: sealed key")
@@ -204,10 +653,6 @@ class _StreamingEncryptionObject:
 
     def _init_decrypt(self) -> None:
         if self.fd.read(len(MAGIC)) == MAGIC:
-            if not SECRETSTREAM_AVAILABLE:
-                raise RuntimeError("SecretStream ciphertext but SECRETSTREAM unavailable")
-            self.version = 2
-            self.use_secretstream = True
             self._read_header_v2()
         else:
             self.version = 1
@@ -225,22 +670,26 @@ class _StreamingEncryptionObject:
         self.index += 1
         return nonce
 
-    def _encrypt_chunk_v1(self, chunk: bytes, last: int) -> None:
-        chunk_nonce = self.getNextNonce(last)
-        self.fd.write(struct.pack('>B', last))
-        self.fd.write(struct.pack('>I', len(chunk)))
-        self.fd.write(self.box.encrypt(chunk, chunk_nonce).ciphertext)
+    def _v4_nonce(self, last: int) -> bytes:
+        if self.index > 0xFFFFFFFF:
+            raise ValueError("Too many chunks")
+        nonce = self.partial_nonce + struct.pack('>IB', self.index, 1 if last else 0)
+        self.index += 1
+        return nonce
 
-    def _encrypt_chunk_v2(self, chunk: bytes, last: int) -> None:
-        chunk = self._pad_bytes(chunk)
-        tag = crypto_secretstream_xchacha20poly1305_TAG_FINAL if last else 0
-        frame = crypto_secretstream_xchacha20poly1305_push(self.ss_state, chunk, b"", tag)
-        self.fd.write(struct.pack('>I', len(frame)))
-        self.fd.write(frame)
+    def _encrypt_chunk_v4(self, chunk: bytes, last: int) -> None:
+        if self.last_seen:
+            raise ValueError("Chunk after the last chunk")
+        if len(chunk) > V4_MAX_CHUNK_SIZE:
+            raise ValueError("Chunk too big")
+        self.last_seen = bool(last)
+        flag = 1 if last else 0
+        ct = self.aead.encrypt(self._v4_nonce(flag), self._pad_bytes(chunk), V4_AAD)
+        self.fd.write(struct.pack('>BI', flag, len(ct)))
+        self.fd.write(ct)
 
     def encrypt_chunk(self, chunk: bytes, last: int = 0) -> None:
-        chunk = _convert_to_bytes(chunk)
-        (self._encrypt_chunk_v2 if self.use_secretstream else self._encrypt_chunk_v1)(chunk, last)
+        self._encrypt_chunk_v4(_convert_to_bytes(chunk), last)
 
     def _decrypt_chunk_v1(self) -> Tuple[int, bytes]:
         last_flag = self.fd.read(1)
@@ -274,7 +723,34 @@ class _StreamingEncryptionObject:
         self.EOF = bool(last)
         return last, self._strip_padded_bytes(msg)
 
+    def _decrypt_chunk_v4(self) -> Tuple[int, bytes]:
+        if self.last_seen:
+            self.EOF = True
+            return 1, b''
+        hdr = self.fd.read(5)
+        if len(hdr) < 5:
+            raise ValueError("Corrupted v4 stream: truncated")
+        flag, frame_len = struct.unpack('>BI', hdr)
+        if flag not in (0, 1):
+            raise ValueError("Corrupted v4 stream: invalid frame")
+        if frame_len > V4_MAX_CHUNK_SIZE + self.PADDING_MAX + 2 + AESGCM_TAG_SIZE:
+            raise ValueError("Corrupted v4 stream: invalid frame size")
+        frame = self.fd.read(frame_len)
+        if len(frame) < frame_len:
+            raise ValueError("Corrupted v4 stream: truncated frame")
+        try:
+            msg = self.aead.decrypt(self._v4_nonce(flag), frame, V4_AAD)
+        except InvalidTag:
+            raise ValueError("Corrupted v4 stream: authentication failed")
+        if flag:
+            if self.fd.read(1):
+                raise ValueError("Corrupted v4 stream: data after the last frame")
+            self.last_seen = self.EOF = True
+        return flag, self._strip_padded_bytes(msg)
+
     def decrypt_chunk(self) -> Tuple[int, bytes]:
+        if self.version == VERSION_V4:
+            return self._decrypt_chunk_v4()
         return (self._decrypt_chunk_v2 if self.use_secretstream else self._decrypt_chunk_v1)()
 
     def read(self, a: int) -> bytes:
@@ -383,17 +859,208 @@ class _GCE:
         return key, hashv
 
     @staticmethod
-    def generate_keypair() -> Tuple[bytes, bytes]:
+    def is_pq_key(key: Union[bytes, str]) -> bool:
         """
-        Generate a curve25519 keypair.
+        Return True if the provided (public or private) key is a hybrid key
+        (Composite ML-KEM, id-MLKEM1024-ECDH-P384-SHA3-256).
         """
-        prv_key = PrivateKey.generate()
-        return prv_key.encode(Base64Encoder), prv_key.public_key.encode(Base64Encoder)
+        key = _convert_to_bytes(key)
+        return key.startswith((PQ_PUB_KEY_PREFIX, PQ_PRV_KEY_PREFIX))
+
+    @staticmethod
+    def is_pq_ciphertext(data: Union[bytes, str]) -> bool:
+        """
+        Return True if the provided ciphertext has the hybrid KEM format.
+        """
+        data = _convert_to_bytes(data)
+        return len(data) > KEM_HEADER_SIZE and data[:len(MAGIC_KEM)] == MAGIC_KEM and data[len(MAGIC_KEM)] == KEM_VERSION_1
+
+    @staticmethod
+    def is_content_ciphertext(data: Union[bytes, str]) -> bool:
+        """
+        Return True if the provided ciphertext has the format of the content of a report.
+        """
+        data = _convert_to_bytes(data)
+        return len(data) >= len(CONTENT_HEADER) + AESGCM_NONCE_SIZE + AESGCM_TAG_SIZE and \
+            data[:len(CONTENT_HEADER)] == CONTENT_HEADER
+
+    @staticmethod
+    def _require_mlkem() -> None:
+        if not MLKEM_AVAILABLE:
+            raise RuntimeError("ML-KEM is not available")
+
+    @staticmethod
+    def _b64_decode(data: bytes) -> bytes:
+        """
+        Decode a base64 hybrid key; only the canonical encoding is accepted,
+        so that every key has a single encoding
+        """
+        try:
+            der = base64.b64decode(data, validate=True)
+        except (binascii.Error, ValueError):
+            der = b''
+
+        if not der or base64.b64encode(der) != data:
+            raise ValueError("Invalid key encoding")
+
+        return der
+
+    @staticmethod
+    def _parse_prv_key(prv_key: Union[bytes, str]) -> Tuple[Optional[bytes], Optional[bytes], Optional[bytes]]:
+        """
+        Return the composite private key sk, the X25519 private key and the
+        content key of a private key.
+
+        A legacy key has the X25519 key only; a hybrid key has the composite
+        key and either the legacy X25519 key it upgraded or a content key.
+        """
+        prv_key = _convert_to_bytes(prv_key)
+        if not _GCE.is_pq_key(prv_key):
+            x25519_sk = Base64Encoder.decode(prv_key)
+            if len(x25519_sk) != X25519_SIZE:
+                raise ValueError("Invalid private key")
+
+            return None, x25519_sk, None
+
+        der = _GCE._b64_decode(prv_key)
+        size = len(COMPOSITE_PKCS8_PREFIX) + COMPOSITE_SK_SIZE
+        if len(der) < size or not der.startswith(COMPOSITE_PKCS8_PREFIX):
+            raise ValueError("Invalid hybrid private key")
+
+        sk, rest = der[len(COMPOSITE_PKCS8_PREFIX):size], der[size:]
+        (_, tradSK) = CompositeMLKEM.DeserializePrivateKey(sk)
+        DHKEM.DeserializePrivateKey(tradSK)
+
+        x25519_sk = content_key = None
+        if len(rest) == len(X25519_PKCS8_PREFIX) + X25519_SIZE and rest.startswith(X25519_PKCS8_PREFIX):
+            x25519_sk = rest[len(X25519_PKCS8_PREFIX):]
+        elif len(rest) == len(CONTENT_KEY_PREFIX) + CONTENT_KEY_SIZE and rest.startswith(CONTENT_KEY_PREFIX):
+            content_key = rest[len(CONTENT_KEY_PREFIX):]
+        elif rest:
+            raise ValueError("Invalid hybrid private key")
+
+        return sk, x25519_sk, content_key
+
+    @staticmethod
+    def _build_pq_prv_key(sk: bytes, x25519_sk: Optional[bytes] = None, content_key: Optional[bytes] = None) -> bytes:
+        der = COMPOSITE_PKCS8_PREFIX + sk
+        if x25519_sk is not None:
+            der += X25519_PKCS8_PREFIX + x25519_sk
+        elif content_key is not None:
+            der += CONTENT_KEY_PREFIX + content_key
+
+        return base64.b64encode(der)
+
+    @staticmethod
+    def _content_key(prv_key: Union[bytes, str]) -> Optional[bytes]:
+        """
+        Return the content key carried by the hybrid key of a report (None for the other keys).
+        """
+        return _GCE._parse_prv_key(prv_key)[2]
+
+    @staticmethod
+    def _parse_pub_key(pub_key: Union[bytes, str]) -> Tuple[Optional[bytes], Optional[bytes]]:
+        """
+        Return the composite public key pk of a hybrid public key, or the
+        X25519 public key of a legacy key.
+        """
+        pub_key = _convert_to_bytes(pub_key)
+        if not _GCE.is_pq_key(pub_key):
+            x25519_pk = Base64Encoder.decode(pub_key)
+            if len(x25519_pk) != X25519_SIZE:
+                raise ValueError("Invalid public key")
+
+            return None, x25519_pk
+
+        der = _GCE._b64_decode(pub_key)
+        if len(der) != len(COMPOSITE_SPKI_PREFIX) + COMPOSITE_PK_SIZE or not der.startswith(COMPOSITE_SPKI_PREFIX):
+            raise ValueError("Invalid hybrid public key")
+
+        return der[len(COMPOSITE_SPKI_PREFIX):], None
+
+    @staticmethod
+    def get_public_key(prv_key: Union[bytes, str]) -> bytes:
+        """
+        Return the public key matching the provided private key.
+        """
+        sk, x25519_sk, _ = _GCE._parse_prv_key(prv_key)
+
+        if sk is None:
+            return Base64Encoder.encode(PrivateKey(x25519_sk).public_key.encode())
+
+        _GCE._require_mlkem()
+        return base64.b64encode(COMPOSITE_SPKI_PREFIX + CompositeMLKEM.PublicKey(sk))
+
+    @staticmethod
+    def get_legacy_public_key(prv_key: Union[bytes, str]) -> Optional[bytes]:
+        """
+        Return the public key of the legacy X25519 key of a private key: the
+        key itself for a legacy key, the key it upgraded for an upgraded key.
+        """
+        x25519_sk = _GCE._parse_prv_key(prv_key)[1]
+        if x25519_sk is None:
+            return None
+
+        return Base64Encoder.encode(PrivateKey(x25519_sk).public_key.encode())
+
+    @staticmethod
+    def check_public_key(prv_key: Union[bytes, str], pub_key: Union[bytes, str]) -> bool:
+        """
+        Return True if pub_key is empty or matches the public key of prv_key.
+        """
+        if not pub_key:
+            return True
+
+        try:
+            return constant_time.bytes_eq(_GCE.get_public_key(prv_key), _convert_to_bytes(pub_key))
+        except Exception:
+            return False
+
+    @staticmethod
+    def generate_keypair(pq: Optional[bool] = None, content_key: bool = False) -> Tuple[bytes, bytes]:
+        """
+        Generate a keypair.
+
+        The keypair is hybrid (Composite ML-KEM, ML-KEM-1024 + P-384) when
+        post-quantum cryptography is enabled, otherwise a legacy X25519 keypair.
+
+        With content_key, as for the key of a report, a hybrid private key
+        also carries a random content key (see GCE.content_encrypt).
+        """
+        if pq is None:
+            pq = PQ_ENABLED
+
+        if not pq:
+            prv_key = Base64Encoder.encode(PrivateKey.generate().encode())
+        else:
+            _GCE._require_mlkem()
+            pk, sk = CompositeMLKEM.KeyGen()
+            prv_key = _GCE._build_pq_prv_key(sk, content_key=nacl_random(CONTENT_KEY_SIZE) if content_key else None)
+            return prv_key, base64.b64encode(COMPOSITE_SPKI_PREFIX + pk)
+
+        return prv_key, _GCE.get_public_key(prv_key)
+
+    @staticmethod
+    def upgrade_private_key(prv_key: Union[bytes, str]) -> bytes:
+        """
+        Upgrade a legacy X25519 private key to a hybrid key.
+
+        The composite key is freshly generated; the legacy X25519 key is kept
+        with it only to decrypt the data previously encrypted for the legacy
+        public key.
+        """
+        prv_key = _convert_to_bytes(prv_key)
+        if _GCE.is_pq_key(prv_key):
+            return prv_key
+
+        _GCE._require_mlkem()
+        _, sk = CompositeMLKEM.KeyGen()
+        return _GCE._build_pq_prv_key(sk, x25519_sk=_GCE._parse_prv_key(prv_key)[1])
 
     @staticmethod
     def generate_recovery_key(prv_key: bytes) -> Tuple[bytes, bytes]:
         rec_key = _GCE.generate_key()
-        pub_key = PrivateKey(prv_key, Base64Encoder).public_key.encode(Base64Encoder)
+        pub_key = _GCE.get_public_key(prv_key)
         bkp_key = _GCE.symmetric_encrypt(rec_key, prv_key)
         rec_key_enc = _GCE.asymmetric_encrypt(pub_key, rec_key)
         return Base64Encoder.encode(bkp_key), Base64Encoder.encode(rec_key_enc)
@@ -442,49 +1109,274 @@ class _GCE:
         return data[:-(2 + pad_len)]
 
     @staticmethod
-    def symmetric_encrypt(key: bytes, data: bytes) -> EncryptedMessage:
-        """
-        Encrypt data with SecretBox, using unified padding.
-        """
+    def _symmetric_key(key: Union[bytes, str]) -> bytes:
         key_b = _convert_to_bytes(key)
         if len(key_b) != 32:
             # allow user to pass base64 string
             try:
                 key_b = Base64Encoder.decode(key_b)
             except Exception:
-                raise ValueError("SecretBox key must be 32 bytes")
+                raise ValueError("Symmetric key must be 32 bytes")
 
-        padded = _GCE._pad_for_messages(_convert_to_bytes(data))
-        nonce = nacl_random(24)
-        return SecretBox(key_b).encrypt(padded, nonce)
+            if len(key_b) != 32:
+                raise ValueError("Symmetric key must be 32 bytes")
+
+        return key_b
 
     @staticmethod
-    def symmetric_decrypt(key: bytes, data: bytes) -> bytes:
-        key_b = _convert_to_bytes(key)
-        if len(key_b) != 32:
-            try:
-                key_b = Base64Encoder.decode(key_b)
-            except Exception:
-                raise ValueError("SecretBox key must be 32 bytes")
+    def is_aead_ciphertext(data: Union[bytes, str]) -> bool:
+        """
+        Return True if the provided ciphertext has the AES-256-GCM symmetric format.
+        """
+        data = _convert_to_bytes(data)
+        return len(data) >= len(SYM_HEADER) + AESGCM_NONCE_SIZE + AESGCM_TAG_SIZE and \
+            data[:len(SYM_HEADER)] == SYM_HEADER
 
-        plaintext = SecretBox(key_b).decrypt(_convert_to_bytes(data))
+    @staticmethod
+    def symmetric_encrypt(key: Union[bytes, str], data: Union[bytes, str]) -> bytes:
+        """
+        Encrypt data with AES-256-GCM, using unified padding.
+        """
+        key_b = _GCE._symmetric_key(key)
+        padded = _GCE._pad_for_messages(_convert_to_bytes(data))
+        nonce = nacl_random(AESGCM_NONCE_SIZE)
+        return SYM_HEADER + nonce + AESGCM(key_b).encrypt(nonce, padded, SYM_HEADER)
+
+    @staticmethod
+    def symmetric_encrypt_b64(key: Union[bytes, str], data: Union[bytes, str]) -> str:
+        """
+        Perform symmetric encryption returning the ciphertext base64 encoded, as stored in the database.
+        """
+        return Base64Encoder.encode(_GCE.symmetric_encrypt(key, data)).decode()
+
+    @staticmethod
+    def symmetric_decrypt(key: Union[bytes, str], data: Union[bytes, str]) -> bytes:
+        """
+        Decrypt data encrypted with AES-256-GCM or with legacy SecretBox.
+        """
+        key_b = _GCE._symmetric_key(key)
+        data = _convert_to_bytes(data)
+
+        if _GCE.is_aead_ciphertext(data):
+            offset = len(SYM_HEADER)
+            nonce = data[offset:offset + AESGCM_NONCE_SIZE]
+            try:
+                plaintext = AESGCM(key_b).decrypt(nonce, data[offset + AESGCM_NONCE_SIZE:], SYM_HEADER)
+                return _GCE._strip_message_padding(plaintext)
+            except InvalidTag:
+                # A legacy SecretBox ciphertext whose random nonce starts
+                # with the header; both formats are authenticated so the
+                # fallback cannot be abused.
+                pass
+
+        plaintext = SecretBox(key_b).decrypt(data)
         return _GCE._strip_message_padding(plaintext)
+
+    @staticmethod
+    def symmetric_decrypt_b64(key: Union[bytes, str], data: Union[bytes, str]) -> bytes:
+        """
+        Perform symmetric decryption of a base64 encoded ciphertext, as stored in the database.
+        """
+        return _GCE.symmetric_decrypt(key, Base64Encoder.decode(_convert_to_bytes(data)))
+
+    @staticmethod
+    def content_encrypt(pub_key: Union[bytes, str], data: Union[bytes, str], prv_key: Optional[Union[bytes, str]] = None) -> bytes:
+        """
+        Encrypt data for a key, typically the content of a report for the key of the report.
+
+        When the private key is provided it must match the public key: a
+        public key replaced (e.g. with the legacy key it upgraded, or with
+        the key of another party) is rejected. With a hybrid private key the
+        data is encrypted with AES-256-GCM with the content key carried by
+        the key, avoiding the size and the cost of a key encapsulation per
+        message; otherwise it is encrypted with GCE.asymmetric_encrypt.
+
+        A hybrid key requires the private key: the content of a report
+        having a hybrid key is accepted only in this format (see
+        GCE.content_decrypt).
+        """
+        data = _convert_to_bytes(data)
+
+        if prv_key is None:
+            if _GCE.is_pq_key(pub_key):
+                raise ValueError("The private key is required")
+
+            return _GCE.asymmetric_encrypt(pub_key, data)
+
+        # The whole key is verified, ML-KEM component included: content
+        # encrypted with a key not matching the public key would not be
+        # decryptable by the other holders of the key
+        if not constant_time.bytes_eq(_GCE.get_public_key(prv_key), _convert_to_bytes(pub_key)):
+            raise ValueError("The private key does not match the public key")
+
+        if not _GCE.is_pq_key(prv_key):
+            return _GCE.asymmetric_encrypt(pub_key, data)
+
+        key = _GCE._content_key(prv_key)
+        if key is None:
+            raise ValueError("The key has no content key")
+
+        nonce = nacl_random(AESGCM_NONCE_SIZE)
+        return CONTENT_HEADER + nonce + AESGCM(key).encrypt(nonce, data, CONTENT_HEADER)
+
+    @staticmethod
+    def content_encrypt_b64(pub_key: Union[bytes, str], data: Union[bytes, str], prv_key: Optional[Union[bytes, str]] = None) -> str:
+        """
+        Perform GCE.content_encrypt returning the ciphertext base64 encoded, as stored in the database.
+        """
+        return Base64Encoder.encode(_GCE.content_encrypt(pub_key, data, prv_key)).decode()
+
+    @staticmethod
+    def _content_decrypt(key: bytes, data: bytes) -> bytes:
+        offset = len(CONTENT_HEADER) + AESGCM_NONCE_SIZE
+        return AESGCM(key).decrypt(data[len(CONTENT_HEADER):offset], data[offset:], CONTENT_HEADER)
+
+    @staticmethod
+    def content_decrypt(prv_key: Union[bytes, str], data: Union[bytes, str]) -> bytes:
+        """
+        Decrypt the content of a report encrypted with GCE.content_encrypt.
+
+        With a hybrid key only the content format is accepted: the other
+        formats can be produced by anyone knowing the public key, whereas
+        the content format requires the content key. With a legacy key the
+        content is a legacy ciphertext for the public key.
+        """
+        data = _convert_to_bytes(data)
+
+        sk, x25519_sk, key = _GCE._parse_prv_key(prv_key)
+        if sk is None:
+            return SealedBox(PrivateKey(x25519_sk)).decrypt(data)
+
+        if key is None or not _GCE.is_content_ciphertext(data):
+            raise CryptoError("Content not encrypted with the key of the report")
+
+        try:
+            return _GCE._content_decrypt(key, data)
+        except InvalidTag:
+            raise CryptoError("Decryption failed") from None
+
+    @staticmethod
+    def content_decrypt_b64(prv_key: Union[bytes, str], data: Union[bytes, str]) -> bytes:
+        """
+        Perform GCE.content_decrypt of a base64 encoded ciphertext, as stored in the database.
+        """
+        return _GCE.content_decrypt(prv_key, Base64Encoder.decode(_convert_to_bytes(data)))
 
     @staticmethod
     def asymmetric_encrypt(pub_key: Union[bytes, str], data: Union[bytes, str]) -> bytes:
         """
-        Perform asymmetric encryption using libsodium sealedbox (Curve25519, XSalsa20-Poly1305).
+        Perform asymmetric encryption.
+
+        Legacy X25519 public keys: libsodium sealedbox (X25519, XSalsa20-Poly1305).
+        Hybrid public keys: Composite ML-KEM (ML-KEM-1024 + P-384), AES-256-GCM.
         """
-        pub = PublicKey(pub_key, Base64Encoder)
-        return SealedBox(pub).encrypt(_convert_to_bytes(data))
+        data = _convert_to_bytes(data)
+        pk, x25519_pk = _GCE._parse_pub_key(pub_key)
+
+        if pk is None:
+            return SealedBox(PublicKey(x25519_pk)).encrypt(data)
+
+        _GCE._require_mlkem()
+
+        key, ct = CompositeMLKEM.Encaps(pk)
+        header = MAGIC_KEM + struct.pack('>B', KEM_VERSION_1) + ct
+
+        return header + AESGCM(key).encrypt(KEM_NONCE, data, header)
 
     @staticmethod
-    def asymmetric_decrypt(prv_key: bytes, data: bytes) -> bytes:
+    def asymmetric_encrypt_b64(pub_key: Union[bytes, str], data: Union[bytes, str]) -> str:
         """
-        Perform asymmetric decryption using libsodium sealedbox (Curve25519, XSalsa20-Poly1305).
+        Perform asymmetric encryption returning the ciphertext base64 encoded, as stored in the database.
         """
-        prv = PrivateKey(prv_key, Base64Encoder)
-        return SealedBox(prv).decrypt(_convert_to_bytes(data))
+        return Base64Encoder.encode(_GCE.asymmetric_encrypt(pub_key, data)).decode()
+
+    @staticmethod
+    def asymmetric_decrypt(prv_key: Union[bytes, str], data: Union[bytes, str]) -> bytes:
+        """
+        Perform asymmetric decryption.
+
+        Hybrid private keys are able to decrypt hybrid ciphertexts, data
+        encrypted with their content key (see GCE.content_encrypt) and, if
+        upgraded from a legacy key, the legacy sealedbox ciphertexts produced
+        for it.
+        """
+        return _GCE._asymmetric_decrypt(_GCE._parse_prv_key(prv_key), data)
+
+    @staticmethod
+    def _asymmetric_decrypt(key: Tuple[Optional[bytes], Optional[bytes], Optional[bytes]], data: Union[bytes, str], loaded: Optional[list] = None) -> bytes:
+        """
+        :param key: The private key (see _parse_prv_key)
+        :param loaded: A list keeping the composite key deserialized, for more decryptions
+        """
+        data = _convert_to_bytes(data)
+        sk, x25519_sk, content_key = key
+
+        if content_key is not None and _GCE.is_content_ciphertext(data):
+            try:
+                return _GCE._content_decrypt(content_key, data)
+            except InvalidTag:
+                raise CryptoError("Decryption failed") from None
+
+        if sk is not None and _GCE.is_pq_ciphertext(data):
+            _GCE._require_mlkem()
+
+            offset = len(MAGIC_KEM) + 1 + COMPOSITE_CT_SIZE
+            try:
+                # The errors of the decapsulation are forwarded (§3.5)
+                if loaded is None:
+                    loaded = []
+
+                if not loaded:
+                    loaded.append(CompositeMLKEM.LoadPrivateKey(sk))
+
+                ss = CompositeMLKEM.DecapsWithLoadedKey(loaded[0], data[len(MAGIC_KEM) + 1:offset])
+                return AESGCM(ss).decrypt(KEM_NONCE, data[offset:], data[:offset])
+            except (InvalidTag, ValueError):
+                if x25519_sk is None:
+                    raise CryptoError("Decryption failed") from None
+
+                # A legacy sealedbox ciphertext whose random ephemeral key
+                # starts with the header; all the formats are authenticated
+
+        if x25519_sk is None:
+            raise CryptoError("Unsupported ciphertext")
+
+        return SealedBox(PrivateKey(x25519_sk)).decrypt(data)
+
+    @staticmethod
+    def asymmetric_decrypt_b64(prv_key: Union[bytes, str], data: Union[bytes, str]) -> bytes:
+        """
+        Perform asymmetric decryption of a base64 encoded ciphertext, as stored in the database.
+        """
+        return _GCE.asymmetric_decrypt(prv_key, Base64Encoder.decode(_convert_to_bytes(data)))
+
+    @staticmethod
+    def asymmetric_decryptor_b64(prv_key: Union[bytes, str]) -> Callable[[Union[bytes, str]], bytes]:
+        """
+        Return a function decrypting base64 encoded ciphertexts as
+        asymmetric_decrypt_b64 does, with the private key deserialized once:
+        for the decryption of many ciphertexts with a key (e.g. the copies of
+        the keys of the reports of a user, a third faster)
+        """
+        key = _GCE._parse_prv_key(prv_key)
+        loaded = []
+
+        def decrypt(data: Union[bytes, str]) -> bytes:
+            return _GCE._asymmetric_decrypt(key, Base64Encoder.decode(_convert_to_bytes(data)), loaded)
+
+        return decrypt
+
+    @staticmethod
+    def unwrap_key(prv_key: Optional[Union[bytes, str]], wrapped_key: Optional[Union[bytes, str]]) -> Optional[bytes]:
+        """
+        Decrypt a base64 encoded copy of a private key encrypted for prv_key.
+
+        :return: The private key or None if any of the arguments is empty
+        """
+        if not prv_key or not wrapped_key:
+            return None
+
+        return _GCE.asymmetric_decrypt_b64(prv_key, wrapped_key)
 
     @staticmethod
     def streaming_encryption_open(mode: str, user_key: Union[bytes, str], filepath: str) -> _StreamingEncryptionObject:

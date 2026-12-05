@@ -3,7 +3,6 @@ import json
 
 from datetime import datetime
 
-from nacl.encoding import Base64Encoder
 from sqlalchemy.sql.expression import func, and_, or_
 
 from globaleaks import models
@@ -32,6 +31,9 @@ def get_receivertips(session, tid, receiver_id, user_key, language, args=None):
     """
     if args is None:
         args = {}
+
+    # The key of the user is deserialized once for all its reports
+    decrypt = GCE.asymmetric_decryptor_b64(user_key) if user_key else None
 
     updated_after = datetime.fromtimestamp(int(args.get(b'updated_after', [b'0'])[0]))
     updated_before = datetime.fromtimestamp(int(args.get(b'updated_before', [b'32503680000'])[0]))
@@ -73,12 +75,12 @@ def get_receivertips(session, tid, receiver_id, user_key, language, args=None):
             answers = ""  # noqa: PLW2901
             label = ""
         elif itip.crypto_tip_pub_key:
-            tip_key = GCE.asymmetric_decrypt(user_key, Base64Encoder.decode(rtip.crypto_tip_prv_key))
+            tip_key = decrypt(rtip.crypto_tip_prv_key)
 
             if label:
-                label = GCE.asymmetric_decrypt(tip_key, Base64Encoder.decode(label.encode())).decode()
+                label = GCE.content_decrypt_b64(tip_key, label).decode()
 
-            answers = json.loads(GCE.asymmetric_decrypt(tip_key, Base64Encoder.decode(answers.encode())).decode())  # noqa: PLW2901
+            answers = json.loads(GCE.content_decrypt_b64(tip_key, answers).decode())  # noqa: PLW2901
             # Index the answers as decrypt_tip does so that a temporary mask,
             # matched by field key and answer index, can be applied below.
             index_answers(answers)
