@@ -25,6 +25,8 @@ from nacl.utils import random as nacl_random
 
 from typing import Any, Callable, Optional, Tuple, Union
 
+from globaleaks.utils import mlkem_openssl
+
 # --- Optional SecretStream bindings (libsodium >= 1.0.14) ---
 try:
     from nacl.bindings import (
@@ -40,14 +42,17 @@ except Exception:
 
 
 # --- ML-KEM-1024 support ---
-# pyca/cryptography >= 48 with OpenSSL >= 3.5 (>= 47 with AWS-LC or BoringSSL)
+# Implementations, in order of preference:
+#   - pyca/cryptography >= 48 with OpenSSL >= 3.5 (>= 47 with AWS-LC or BoringSSL);
+#   - the OpenSSL library of the system >= 3.5, accessed with ctypes
+#     (globaleaks.utils.mlkem_openssl).
 try:
     from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM1024PrivateKey, MLKEM1024PublicKey
     MLKEM_CRYPTOGRAPHY = bool(default_backend().mlkem_supported())
 except Exception:
     MLKEM_CRYPTOGRAPHY = False
 
-MLKEM_AVAILABLE = MLKEM_CRYPTOGRAPHY
+MLKEM_AVAILABLE = MLKEM_CRYPTOGRAPHY or mlkem_openssl.load()
 
 
 # When True, newly generated keypairs are hybrid (ML-KEM-1024 + P-384)
@@ -256,25 +261,34 @@ def totpVerify(secret: str, token: str) -> None:
 
 
 def _mlkem_public_key(seed: bytes) -> bytes:
-    return MLKEM1024PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
+    if MLKEM_CRYPTOGRAPHY:
+        return MLKEM1024PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
+
+    return mlkem_openssl.public_key(seed)
 
 
 def _mlkem_encapsulate(pk: bytes) -> Tuple[bytes, bytes]:
     """
     :return: A tuple (shared secret, ciphertext)
     """
-    ss, ct = MLKEM1024PublicKey.from_public_bytes(pk).encapsulate()
-    if len(ss) != 32 or len(ct) != MLKEM1024_CT_SIZE:
-        raise ValueError("Unexpected ML-KEM-1024 encapsulation")
+    if MLKEM_CRYPTOGRAPHY:
+        ss, ct = MLKEM1024PublicKey.from_public_bytes(pk).encapsulate()
+        if len(ss) != 32 or len(ct) != MLKEM1024_CT_SIZE:
+            raise ValueError("Unexpected ML-KEM-1024 encapsulation")
 
-    return ss, ct
+        return ss, ct
+
+    return mlkem_openssl.encapsulate(pk)
 
 
 def _mlkem_private_key(seed: bytes) -> Any:
     """
     :return: The private key imported from its seed, having the method decapsulate(ct)
     """
-    return MLKEM1024PrivateKey.from_seed_bytes(seed)
+    if MLKEM_CRYPTOGRAPHY:
+        return MLKEM1024PrivateKey.from_seed_bytes(seed)
+
+    return mlkem_openssl.PrivateKey(seed)
 
 
 def _mlkem_decapsulate(seed: bytes, ct: bytes) -> bytes:

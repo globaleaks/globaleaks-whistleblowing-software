@@ -1,4 +1,5 @@
 import base64
+import ctypes
 import filecmp
 import json
 import os
@@ -13,6 +14,7 @@ from nacl.secret import SecretBox
 from nacl.utils import random as nacl_random
 
 import globaleaks.utils.crypto as crypto
+from globaleaks.utils import mlkem_openssl
 
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
@@ -905,3 +907,110 @@ class TestHybridCrypto(HybridKEMTests, HybridCryptoTestCase):
         self._v4_write(enc, header, frames)
         self._stream_decrypt(prv, enc, plain + ".dec")
         self.assertTrue(filecmp.cmp(plain, plain + ".dec"))
+
+
+class TestMLKEMImplementations(helpers.TestGL):
+    """
+    Verifies the ML-KEM implementations against the test vector of Appendix G of the draft and against each other
+    """
+    def implementations(self):
+        """
+        Return the available implementations as (public key from seed, encapsulate, decapsulate)
+        """
+        ret = {}
+
+        if mlkem_openssl.load():
+            ret['openssl'] = (mlkem_openssl.public_key, mlkem_openssl.encapsulate, mlkem_openssl.decapsulate)
+
+        if crypto.MLKEM_CRYPTOGRAPHY:
+            ret['cryptography'] = (lambda seed: crypto.MLKEM1024PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw(),
+                                   lambda pk: crypto.MLKEM1024PublicKey.from_public_bytes(pk).encapsulate(),
+                                   lambda seed, ct: crypto.MLKEM1024PrivateKey.from_seed_bytes(seed).decapsulate(ct))
+
+        return ret
+
+    def test_lamps_test_vector(self):
+        """
+        The ML-KEM-1024 test vector of draft-ietf-lamps-pq-composite-kem-24, Appendix G
+        """
+        if not self.implementations():
+            self.skipTest("ML-KEM not available")
+
+        tc = lamps_test_vector('id-alg-ml-kem-1024')
+
+        # implicit rejection: a tampered ciphertext gives a different secret
+        bad = bytes([tc['c'][0] ^ 1]) + tc['c'][1:]
+
+        for public_key, _, decapsulate in self.implementations().values():
+            self.assertEqual(public_key(tc['dk']), tc['ek'])
+            self.assertEqual(decapsulate(tc['dk'], tc['c']), tc['k'])
+            self.assertNotEqual(decapsulate(tc['dk'], bad), tc['k'])
+
+    def test_interoperability(self):
+        implementations = self.implementations()
+        if len(implementations) < 2:
+            self.skipTest("A single ML-KEM implementation is available")
+
+        for _ in range(3):
+            seed = os.urandom(64)
+            pk = next(iter(implementations.values()))[0](seed)
+
+            for public_key, encapsulate, _ in implementations.values():
+                self.assertEqual(public_key(seed), pk)
+                ss, ct = encapsulate(pk)
+                for _, _, decapsulate in implementations.values():
+                    self.assertEqual(decapsulate(seed, ct), ss)
+
+
+class TestHybridCryptoOpenSSL(HybridKEMTests, HybridCryptoTestCase):
+    """
+    The ML-KEM of the system OpenSSL
+    """
+    def setUp(self):
+        if not mlkem_openssl.load():
+            self.skipTest("The OpenSSL library of the system does not support ML-KEM")
+
+        if not crypto.MLKEM_CRYPTOGRAPHY:
+            self.skipTest("TestHybridCrypto runs already on the ML-KEM of the system OpenSSL")
+
+        self.patch(crypto, 'MLKEM_CRYPTOGRAPHY', False)
+        return HybridCryptoTestCase.setUp(self)
+
+
+class TestMLKEMOpenSSL(helpers.TestGL):
+    """
+    Verifies the ML-KEM of the system OpenSSL accessed with ctypes
+    """
+    def setUp(self):
+        if not mlkem_openssl.load():
+            self.skipTest("The OpenSSL library of the system does not support ML-KEM")
+
+        return helpers.TestGL.setUp(self)
+
+    def test_invalid_inputs(self):
+        seed = os.urandom(64)
+        pk = mlkem_openssl.public_key(seed)
+        _, ct = mlkem_openssl.encapsulate(pk)
+
+        self.assertRaises(ValueError, mlkem_openssl.public_key, seed[:-1])
+        self.assertRaises(ValueError, mlkem_openssl.public_key, seed + b'\x00')
+        self.assertRaises(ValueError, mlkem_openssl.encapsulate, pk[:-1])
+        self.assertRaises(ValueError, mlkem_openssl.decapsulate, seed, ct[:-1])
+        self.assertRaises(ValueError, mlkem_openssl.decapsulate, seed[:-1], ct)
+
+        # a public key whose coefficients are not reduced modulo q (FIPS 203 input check)
+        self.assertRaises(ValueError, mlkem_openssl.encapsulate, b'\xff' * mlkem_openssl.PK_SIZE)
+
+    def test_failures_leave_ssl_usable(self):
+        """The errors are removed from the error queue shared with the ssl module"""
+        peek_error = mlkem_openssl._state.lib.ERR_peek_error
+        peek_error.restype, peek_error.argtypes = ctypes.c_ulong, []
+
+        self.assertRaises(ValueError, mlkem_openssl.encapsulate, b'\xff' * mlkem_openssl.PK_SIZE)
+        self.assertEqual(peek_error(), 0)
+
+    def test_load(self):
+        try:
+            self.assertFalse(mlkem_openssl.load('libnonexistent.so'))
+        finally:
+            self.assertTrue(mlkem_openssl.load())
