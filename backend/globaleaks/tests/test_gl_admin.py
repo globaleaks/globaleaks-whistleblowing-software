@@ -4,12 +4,28 @@ Tests for gl-admin backup and restore functionality.
 These tests verify that the backup/restore logic correctly handles
 directory recreation after shutil.rmtree().
 """
+import importlib.machinery
 import os
 import shutil
 import tarfile
 import tempfile
+import types
 
 from twisted.trial import unittest
+
+from globaleaks.settings import Settings
+
+
+class TestGLAdminArguments(unittest.TestCase):
+    def test_tid_has_a_short_form(self):
+        loader = importlib.machinery.SourceFileLoader('gl_admin', os.path.join(Settings.src_path, 'bin', 'gl-admin'))
+        gl_admin = types.ModuleType(loader.name)
+        loader.exec_module(gl_admin)
+
+        parser = gl_admin.parser
+        for command in (['reset-password', 'user'], ['disable-2fa', 'user'], ['getvar', 'name'],
+                        ['setvar', 'name', 'value'], ['protect-user', 'user'], ['unprotect-user', 'user']):
+            self.assertEqual(parser.parse_args([command[0], '-t', '3'] + command[1:]).tid, 3)
 
 
 class TestGLAdminBackupRestore(unittest.TestCase):
