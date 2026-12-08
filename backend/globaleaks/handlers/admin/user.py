@@ -2,7 +2,7 @@ from nacl.encoding import Base64Encoder
 from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
-from globaleaks.handlers.admin.operation import set_tmp_key
+from globaleaks.handlers.admin.operation import db_check_escrow_key_kept, set_tmp_key
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.user import parse_pgp_options, \
                                      user_serialize_user
@@ -120,6 +120,8 @@ def db_delete_user(session, tid, user_session, user_id):
     elif user_to_be_deleted.id in db_get_protected_users(session, tid):
         # Prevent deletion of protected users
         raise errors.ForbiddenOperation
+
+    db_check_escrow_key_kept(session, tid, user_session, user_to_be_deleted)
 
     db_del(session, models.User, (models.User.tid == tid, models.User.id == user_id))
 

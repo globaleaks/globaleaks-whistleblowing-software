@@ -106,6 +106,34 @@ def db_check_escrow_backup(user, user_cc):
         raise ValueError("The escrow backup does not match the key of the user")
 
 
+def db_get_tenants_with_escrow(session):
+    """
+    Return the secondary tenants having the escrow enabled
+    """
+    return [tid for tid, in session.query(models.Tenant.id).filter(models.Tenant.id != 1)
+            if ConfigFactory(session, tid).get_val('crypto_escrow_pub_key')]
+
+
+def db_check_escrow_key_kept(session, tid, user_session, user):
+    """
+    Refuse to an operator of another tenant the revocation of the copy of the
+    escrow key of the last of its holders, unless the escrow key of the root
+    tenant holds it: the escrow key would be held by nobody
+
+    :param user: The holder whose copy is revoked or deleted
+    """
+    if user_session.user_tid == tid or not user.crypto_escrow_prv_key:
+        return
+
+    if ConfigFactory(session, tid).get_val('crypto_escrow_prv_key'):
+        return
+
+    if not session.query(models.User).filter(models.User.tid == tid,
+                                             models.User.id != user.id,
+                                             models.User.crypto_escrow_prv_key != '').count():
+        raise errors.ForbiddenOperation
+
+
 @transact
 def toggle_escrow(session, tid, user_session):
     # Serialized with the logins, that may upgrade the key of the operator
@@ -119,6 +147,13 @@ def toggle_escrow(session, tid, user_session):
     if not escrow:
         crypto_escrow_prv_key, crypto_escrow_pub_key = GCE.generate_keypair(pq=db_pq_escrow_key(session, tid))
         user = db_get(session, models.User, models.User.id == user_session.user_id)
+
+        # The escrow key of a secondary tenant is held also by the escrow key
+        # of the root tenant: enabled without it, the escrow key would be held
+        # only by the users of the tenant, and by none when enabled by an
+        # operator of another tenant
+        if tid != 1 and not root_config.get_val('crypto_escrow_pub_key'):
+            raise errors.ForbiddenOperation
 
         # The escrow backup is written with the key of the session, that may
         # precede an upgrade of the key of the user (e.g. performed by another
@@ -143,9 +178,7 @@ def toggle_escrow(session, tid, user_session):
             if user.tid == tid:
                 user.crypto_escrow_bkp2_key = crypto_escrow_bkp_key
 
-            root_config_escrow = root_config.get_val('crypto_escrow_pub_key')
-            if root_config_escrow:
-                config.set_val('crypto_escrow_prv_key', GCE.asymmetric_encrypt_b64(root_config_escrow, crypto_escrow_prv_key))
+            config.set_val('crypto_escrow_prv_key', GCE.asymmetric_encrypt_b64(root_config.get_val('crypto_escrow_pub_key'), crypto_escrow_prv_key))
 
             session.query(models.User).filter(models.User.tid == tid, models.User.id != user_session.user_id).update({'password_change_needed': True}, synchronize_session=False)
 
@@ -158,6 +191,11 @@ def toggle_escrow(session, tid, user_session):
             raise errors.ForbiddenOperation
 
         if tid == 1:
+            # The escrow key of the root tenant holds the escrow keys of the
+            # other tenants: it is disabled only after theirs
+            if db_get_tenants_with_escrow(session):
+                raise errors.ForbiddenOperation
+
             session.query(models.User).update({'crypto_escrow_bkp1_key': ''}, synchronize_session=False)
         else:
             session.query(models.User).filter(models.User.tid == tid).update({'crypto_escrow_bkp2_key': ''}, synchronize_session=False)
@@ -193,7 +231,13 @@ def toggle_user_escrow(session, tid, user_session, user_id):
         crypto_escrow_prv_key = db_get_session_escrow_key(session, user_session)
 
         if user_session.user_tid == 1 and tid != 1:
-            crypto_escrow_prv_key = GCE.asymmetric_decrypt_b64(crypto_escrow_prv_key, ConfigFactory(session, tid).get_val('crypto_escrow_prv_key'))
+            # The escrow key of the tenant is not held by the root tenant
+            # (e.g. enabled by its own operators before the one of the root)
+            tenant_escrow_prv_key = ConfigFactory(session, tid).get_val('crypto_escrow_prv_key')
+            if not tenant_escrow_prv_key:
+                raise errors.ForbiddenOperation
+
+            crypto_escrow_prv_key = GCE.asymmetric_decrypt_b64(crypto_escrow_prv_key, tenant_escrow_prv_key)
 
         if not GCE.check_public_key(crypto_escrow_prv_key, ConfigFactory(session, tid).get_val('crypto_escrow_pub_key')):
             raise ValueError("The escrow key does not match its public key")
@@ -206,6 +250,8 @@ def toggle_user_escrow(session, tid, user_session, user_id):
         protected_users = db_get_protected_users(session, tid)
         if protected_users and user_session.user_id not in protected_users:
             raise errors.ForbiddenOperation
+
+        db_check_escrow_key_kept(session, tid, user_session, user)
 
         user.crypto_escrow_prv_key = ''
 

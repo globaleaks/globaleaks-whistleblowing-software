@@ -1,11 +1,13 @@
 
 from globaleaks import models
+from globaleaks.handlers.admin import user as admin_user
 from globaleaks.handlers.admin.operation import AdminOperationHandler
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.jobs import delivery
-from globaleaks.models.config import db_get_config_variable, db_set_config_variable
-from globaleaks.orm import tw
+from globaleaks.models.config import ConfigFactory, db_get_config_variable, db_set_config_variable
+from globaleaks.orm import transact, tw
 from globaleaks.rest import errors
+from globaleaks.sessions import Sessions
 from globaleaks.tests import helpers
 
 from twisted.internet import defer
@@ -192,8 +194,15 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         return self._test_operation_handler('enable_encryption')
 
     @defer.inlineCallbacks
+    def disable_the_escrow_of_the_secondary_tenants(self):
+        # The escrow of the root tenant is disabled only after theirs
+        for tid in (2, 3):
+            yield self._test_operation_handler('toggle_escrow', tid=tid)
+
+    @defer.inlineCallbacks
     def test_admin_toggle_escrow(self):
         # double toggle is needed to test disabling and enabling
+        yield self.disable_the_escrow_of_the_secondary_tenants()
         yield self._test_operation_handler('toggle_escrow')
         yield self._test_operation_handler('toggle_escrow')
 
@@ -203,12 +212,103 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         # matching the key of the user (e.g. upgraded by another session)
         escrow = yield tw(db_get_config_variable, 1, 'crypto_escrow_pub_key')
         if escrow:
+            yield self.disable_the_escrow_of_the_secondary_tenants()
             yield self._test_operation_handler('toggle_escrow')
 
         handler = self.request({'operation': 'toggle_escrow', 'args': {}}, role='admin')
         handler.session.cc = helpers.GCE_orig_generate_keypair()[0]
         yield self.assertFailure(handler.put(), errors.ForbiddenOperation)
         self.assertEqual((yield tw(db_get_config_variable, 1, 'crypto_escrow_pub_key')), '')
+
+    @transact
+    def admin_of_the_tenant(self, session, tid):
+        return session.query(models.User.id).filter(models.User.tid == tid, models.User.role == 'admin').first()[0]
+
+    @defer.inlineCallbacks
+    def test_admin_toggle_escrow_on_secondary_tenant_requires_the_root_escrow(self):
+        # The escrow key of a secondary tenant is held also by the escrow key
+        # of the root tenant: without it, it is not enabled, neither by an
+        # operator of the root tenant nor by one of the tenant
+        yield self.disable_the_escrow_of_the_secondary_tenants()
+        yield self._test_operation_handler('toggle_escrow')
+        self.assertEqual((yield tw(db_get_config_variable, 1, 'crypto_escrow_pub_key')), '')
+
+        admin_id = yield self.admin_of_the_tenant(2)
+        for user_id in (None, admin_id):
+            handler = self.request({'operation': 'toggle_escrow', 'args': {}}, role='admin', tid=2, user_id=user_id)
+            yield self.assertFailure(handler.put(), errors.ForbiddenOperation)
+            self.assertEqual((yield tw(db_get_config_variable, 2, 'crypto_escrow_pub_key')), '')
+
+        # Enabled on the root tenant, it is enabled and held through it
+        yield self._test_operation_handler('toggle_escrow')
+        handler = self.request({'operation': 'toggle_escrow', 'args': {}}, role='admin', tid=2, user_id=admin_id)
+        yield handler.put()
+        self.assertTrue((yield tw(db_get_config_variable, 2, 'crypto_escrow_prv_key')))
+
+    @defer.inlineCallbacks
+    def test_admin_disabling_the_root_escrow_is_refused_while_a_secondary_tenant_has_an_escrow(self):
+        yield self._test_operation_handler('toggle_escrow', tid=2)
+
+        # The tenant 3 still has its escrow
+        yield self.assertFailure(self._test_operation_handler('toggle_escrow'), errors.ForbiddenOperation)
+        self.assertTrue((yield tw(db_get_config_variable, 1, 'crypto_escrow_pub_key')))
+        self.assertTrue((yield tw(db_get_config_variable, 3, 'crypto_escrow_prv_key')))
+
+        yield self._test_operation_handler('toggle_escrow', tid=3)
+        yield self._test_operation_handler('toggle_escrow')
+        self.assertEqual((yield tw(db_get_config_variable, 1, 'crypto_escrow_pub_key')), '')
+
+    @defer.inlineCallbacks
+    def test_admin_of_the_root_tenant_keeps_a_holder_of_the_escrow_key_of_a_secondary_tenant(self):
+        # The escrow key of the tenant 2 enabled by its own operators before
+        # the one of the root tenant: only its users hold it
+        def holders(session, root_copy=None):
+            if root_copy is not None:
+                ConfigFactory(session, 2).set_val('crypto_escrow_prv_key', root_copy)
+
+            return [x for x, in session.query(models.User.id).filter(models.User.tid == 2,
+                                                                     models.User.crypto_escrow_prv_key != '')]
+
+        root_copy = yield tw(db_get_config_variable, 2, 'crypto_escrow_prv_key')
+        self.assertTrue(root_copy)
+
+        users = yield tw(holders, '')
+        self.assertTrue(users)
+
+        for user_id in users[:-1]:
+            yield self._test_operation_handler('toggle_user_escrow', {'value': user_id}, tid=2)
+
+        # The last holder is neither revoked nor deleted by an operator of the root tenant
+        yield self.assertFailure(self._test_operation_handler('toggle_user_escrow', {'value': users[-1]}, tid=2),
+                                 errors.ForbiddenOperation)
+
+        session = Sessions.new(2, self.dummyAdmin['id'], 1, 'admin', helpers.USER_PRV_KEY, True)
+        yield self.assertFailure(tw(admin_user.db_delete_user, 2, session, users[-1]), errors.ForbiddenOperation)
+
+        self.assertEqual((yield tw(holders)), users[-1:])
+
+        # Held also through the escrow key of the root tenant, it is revoked
+        yield tw(holders, root_copy)
+        yield self._test_operation_handler('toggle_user_escrow', {'value': users[-1]}, tid=2)
+        self.assertEqual((yield tw(holders)), [])
+
+    @defer.inlineCallbacks
+    def test_admin_of_the_root_tenant_grants_no_escrow_key_it_does_not_hold(self):
+        # The escrow key of the tenant 2 is not held by the root tenant: the
+        # key of a user cannot be granted from it, and is refused
+        def holder(session):
+            return session.query(models.User.id).filter(models.User.tid == 2,
+                                                        models.User.crypto_escrow_prv_key != '').first()[0]
+
+        def forget_root_copy(session):
+            ConfigFactory(session, 2).set_val('crypto_escrow_prv_key', '')
+
+        user_id = yield tw(holder)
+        yield self._test_operation_handler('toggle_user_escrow', {'value': user_id}, tid=2)
+
+        yield tw(forget_root_copy)
+        yield self.assertFailure(self._test_operation_handler('toggle_user_escrow', {'value': user_id}, tid=2),
+                                 errors.ForbiddenOperation)
 
     @defer.inlineCallbacks
     def test_admin_toggle_escrow_on_secondary_tenant(self):
