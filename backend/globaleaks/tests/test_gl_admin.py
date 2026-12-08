@@ -4,16 +4,24 @@ Tests for gl-admin backup and restore functionality.
 These tests verify that the backup/restore logic correctly handles
 directory recreation after shutil.rmtree().
 """
+import argparse
+import contextlib
 import importlib.machinery
+import io
 import os
 import shutil
 import tarfile
 import tempfile
 import types
 
+from twisted.internet.defer import inlineCallbacks
 from twisted.trial import unittest
 
+from globaleaks import models
+from globaleaks.orm import transact
 from globaleaks.settings import Settings
+from globaleaks.tests import helpers
+from globaleaks.utils.crypto import GCE
 
 
 class TestGLAdminArguments(unittest.TestCase):
@@ -24,7 +32,8 @@ class TestGLAdminArguments(unittest.TestCase):
 
         parser = gl_admin.parser
         for command in (['reset-password', 'user'], ['disable-2fa', 'user'], ['getvar', 'name'],
-                        ['setvar', 'name', 'value'], ['protect-user', 'user'], ['unprotect-user', 'user']):
+                        ['setvar', 'name', 'value'], ['protect-user', 'user'], ['unprotect-user', 'user'],
+                        ['hybrid-status']):
             self.assertEqual(parser.parse_args([command[0], '-t', '3'] + command[1:]).tid, 3)
 
 
@@ -140,3 +149,73 @@ class TestGLAdminBackupRestore(unittest.TestCase):
         self.assertTrue(os.path.isdir(os.path.join(self.test_dir, 'log')))
         self.assertTrue(os.path.isdir(os.path.join(self.test_dir, 'tmp')))
 
+
+class GLAdminRunner:
+    def run_gl_admin(self, function, **kwargs):
+        """
+        Run a command of gl-admin, loaded from bin/gl-admin, without signaling the backend
+        """
+        loader = importlib.machinery.SourceFileLoader('gl_admin', os.path.join(Settings.src_path, 'bin', 'gl-admin'))
+        gl_admin = types.ModuleType(loader.name)
+        loader.exec_module(gl_admin)
+        gl_admin.reset_gl_cache = lambda: None
+        gl_admin.args = argparse.Namespace(workdir=Settings.working_path, **kwargs)
+        getattr(gl_admin, function)(gl_admin.args)
+
+
+class TestGLAdminHybridStatus(GLAdminRunner, helpers.TestGLWithPopulatedDB):
+    def hybrid_status(self, tid=None):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.run_gl_admin('hybrid_status', tid=tid)
+
+        return out.getvalue()
+
+    @inlineCallbacks
+    def test_hybrid_status(self):
+        if not GCE.is_pq_key(helpers.USER_PUB_KEY):
+            raise unittest.SkipTest("ML-KEM not available")
+
+        self.assertIn('All the users have a hybrid key', self.hybrid_status())
+
+        # A user with a legacy key is to log in
+        _, legacy_pub_key = helpers.GCE_orig_generate_keypair(pq=False)
+
+        @transact
+        def set_legacy_key(session):
+            session.query(models.User).filter(models.User.id == self.dummyReceiver_1['id']).one().crypto_pub_key = legacy_pub_key.decode()
+
+        yield set_legacy_key()
+
+        self.assertIn('Tenant 1, users still to log in: receiver1', self.hybrid_status())
+        self.assertIn('All the users have a hybrid key', self.hybrid_status(tid=2))
+
+        # A disabled user cannot log in: it is marked as such
+        @transact
+        def disable(session):
+            session.query(models.User).filter(models.User.id == self.dummyReceiver_1['id']).one().enabled = False
+
+        yield disable()
+
+        self.assertIn('Tenant 1, users still to log in: receiver1 (disabled)', self.hybrid_status())
+
+        # A legacy escrow key of the root tenant holds back the keys of the
+        # users of every tenant
+        @transact
+        def set_legacy_escrow_key(session):
+            session.query(models.Config).filter(models.Config.tid == 1,
+                                                models.Config.var_name == 'crypto_escrow_pub_key').one().value = legacy_pub_key.decode()
+
+        yield set_legacy_escrow_key()
+
+        self.assertIn('Tenant 1, escrow key still legacy', self.hybrid_status(tid=2))
+
+        # A tenant without escrow key has none to upgrade
+        @transact
+        def disable_escrow_key(session, tid):
+            session.query(models.Config).filter(models.Config.tid == tid,
+                                                models.Config.var_name == 'crypto_escrow_pub_key').one().value = ''
+
+        yield disable_escrow_key(1)
+
+        self.assertNotIn('escrow key still legacy', self.hybrid_status(tid=2))

@@ -381,6 +381,64 @@ def unprotect_user(args):
     set_user_protection(args, False)
 
 
+def hybrid_status(args):
+    """
+    Report whether the hybrid encryption is available and, for every tenant,
+    the users whose key is still legacy: their key is upgraded at their login
+    (see globaleaks.rekeying)
+    """
+    from globaleaks.utils import crypto
+
+    db_path = check_db(args.workdir)
+
+    if crypto.MLKEM_AVAILABLE:
+        print("Hybrid encryption ML-KEM-1024 + P-384 available")
+    else:
+        print("Hybrid encryption ML-KEM-1024 + P-384 not available on this system (support available only starting from Debian 13 and Ubuntu 26.04)")
+
+    conn = sqlite3.connect(db_path)
+    c = conn.cursor()
+
+    if args.tid is None:
+        c.execute("SELECT id FROM tenant ORDER BY id;")
+        tids = [x[0] for x in c.fetchall()]
+    else:
+        tids = [args.tid]
+
+    hybrid = "MIIGkjAKBggrBgEFBQcGPwOCBoIA%"
+
+    def legacy_escrow(tid):
+        # The value is JSON: a key not set is '""'
+        c.execute("SELECT 1 FROM config WHERE tid=? AND var_name='crypto_escrow_pub_key' AND length(value) > 2 AND value NOT LIKE ?;",
+                  (tid, '"' + hybrid))
+        return c.fetchone() is not None
+
+    pending = 0
+    for tid in tids:
+        # The keys of the users are upgraded only once the escrow keys holding
+        # their backups are (see rekeying.db_pq_user_key)
+        for escrow_tid in sorted({1, tid}):
+            if legacy_escrow(escrow_tid):
+                pending += 1
+                print("Tenant {}, escrow key still legacy: upgraded at the login of a user holding it, "
+                      "before the keys of the users of tenant {}".format(escrow_tid, tid))
+
+        # The disabled users are listed too: a key of theirs still legacy
+        # keeps the keys of the reports of the tenant legacy (see
+        # rekeying.db_pq_tip_key), until they are enabled and log in, or deleted
+        c.execute("SELECT username, enabled FROM user WHERE tid=? AND crypto_pub_key != '' AND crypto_pub_key NOT LIKE ? "
+                  "ORDER BY username;", (tid, hybrid))
+        usernames = [x[0] if x[1] else x[0] + ' (disabled)' for x in c.fetchall()]
+        if usernames:
+            pending += 1
+            print("Tenant {}, users still to log in: {}".format(tid, ', '.join(usernames)))
+
+    if not pending:
+        print("All the users have a hybrid key")
+
+    conn.close()
+
+
 def add_workingdir_path_arg(parser):
     parser.add_argument("-w",
                         "--workdir",
@@ -442,6 +500,11 @@ add_workingdir_path_arg(upr_p)
 upr_p.add_argument("-t", "--tid", help="the tenant id", default='1', type=int)
 upr_p.add_argument("username")
 upr_p.set_defaults(func=unprotect_user)
+
+hs_p = subp.add_parser("hybrid-status", help="list for every tenant the users whose key is still to be upgraded to the hybrid encryption")
+add_workingdir_path_arg(hs_p)
+hs_p.add_argument("-t", "--tid", help="the tenant id (default: all the tenants)", default=None, type=int)
+hs_p.set_defaults(func=hybrid_status)
 
 if __name__ == '__main__':
     try:
