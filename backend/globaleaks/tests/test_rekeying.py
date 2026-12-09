@@ -312,6 +312,7 @@ class TestRekeying(RekeyingTestCase):
         escrow_prv_key = yield self.root_escrow_key(admin_session)
 
         receiver_id = self.dummyReceiver_1['id']
+        yield self.set_user_field(receiver_id, 'clicked_recovery_key', True)
         session = yield self.login('receiver1')
         self.assertTrue(GCE.is_pq_key(session.cc))
 
@@ -330,6 +331,9 @@ class TestRekeying(RekeyingTestCase):
         # The recovery key held by the user is unchanged and unlocks the upgraded key
         self.assertEqual(GCE.asymmetric_decrypt(session.cc, Base64Encoder.decode(user.crypto_rec_key)), self.rec_key_plain)
         self.assertEqual(GCE.symmetric_decrypt(self.rec_key_plain, Base64Encoder.decode(user.crypto_bkp_key)), session.cc)
+
+        # The user is invited to view the recovery key again, replacing it
+        self.assertFalse(user.clicked_recovery_key)
 
         # The escrow backup returns the upgraded key
         self.assertTrue(is_pq_b64(user.crypto_escrow_bkp1_key))

@@ -153,14 +153,23 @@ def connection_check(tid, role, client_ip, client_using_tor):
         raise errors.InvalidAuthentication
 
 
-def db_confirmation_check(session, tid, user_id, secret):
+def db_confirmation_check(session, tid, user_id, secret, password=False):
+    """
+    Verify the confirmation of an operation: the code of the two factor
+    authentication, if enabled and if the password is not required, otherwise
+    the password
+    """
     user = db_get_user(session, tid, user_id)
 
-    if user.two_factor_secret:
+    if user.two_factor_secret and not password:
         State.totp_verify(user.two_factor_secret, secret)
     else:
         if len(user.hash) == 64:
-            hash = sha256(Base64Encoder.decode(secret.encode())).decode()
+            try:
+                hash = sha256(Base64Encoder.decode(secret.encode())).decode()
+            except ValueError:
+                # Not a key derived from a password (e.g. a two factor authentication code)
+                raise errors.InvalidAuthentication
         else:
             _, hash = GCE.calculate_key_and_hash(secret, user.salt)
 
@@ -169,8 +178,8 @@ def db_confirmation_check(session, tid, user_id, secret):
 
 
 @transact_sync
-def sync_confirmation_check(session, tid, user_id, secret):
-    return db_confirmation_check(session, tid, user_id, secret)
+def sync_confirmation_check(session, tid, user_id, secret, password=False):
+    return db_confirmation_check(session, tid, user_id, secret, password)
 
 
 class BaseHandler:
@@ -438,13 +447,13 @@ class BaseHandler:
         if not os.path.exists(filepath) or not os.path.isfile(filepath):
             raise errors.ResourceNotFound
 
-    def check_confirmation(self):
+    def check_confirmation(self, password=False):
         user_id = self.session.user_id
 
         secret = decodeString(self.request.headers.get(b'x-confirmation', b''))
 
         try:
-            sync_confirmation_check(self.session.user_tid, user_id, secret)
+            sync_confirmation_check(self.session.user_tid, user_id, secret, password)
         except (errors.InvalidAuthentication, errors.InvalidTwoFactorAuthCode):
             # Count consecutive failed confirmations and drop the session once
             # the budget is exhausted: this prevents a session-holding attacker

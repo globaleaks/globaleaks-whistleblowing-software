@@ -76,6 +76,13 @@ msgstr "Administrators authorized to change user passwords:"
 msgid "Advanced"
 msgstr "Advanced"
 
+msgid ""
+"After the change the current key will be invalidated and a new key will be "
+"generated."
+msgstr ""
+"After the change the current key will be invalidated and a new key will be "
+"generated."
+
 msgid "Allow the recipient to edit the reports' expiration date"
 msgstr "Allow the recipient to edit the reports' expiration date"
 
@@ -202,6 +209,9 @@ msgstr "Certificate"
 
 msgid "Certificate Signing Request"
 msgstr "Certificate Signing Request"
+
+msgid "Change"
+msgstr "Change"
 
 msgid "Change status"
 msgstr "Change status"

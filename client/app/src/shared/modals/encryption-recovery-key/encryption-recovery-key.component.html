@@ -15,6 +15,9 @@
     <button type="button" class="btn btn-outline-secondary" id="copy-to-clipboard" (click)="utilsService.copyToClipboard(erk)" ngbTooltip="{{'Copy to clipboard' | translate}}" [attr.aria-label]="'Copy to clipboard' | translate">
       <i class="fa-solid fa-copy" aria-hidden="true"></i>
     </button>
+    <button type="button" class="btn btn-danger" id="change-recovery-key" (click)="change()" ngbTooltip="{{'Change' | translate}}" [attr.aria-label]="'Change' | translate">
+      <i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i>
+    </button>
   </div>
   <br/>
   <div>{{'Make a copy and store it in a safe place. It will be necessary if you lose your password to recover the access to your account without data loss.'|translate}}</div>

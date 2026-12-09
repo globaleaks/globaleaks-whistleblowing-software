@@ -101,6 +101,12 @@ export class HttpService {
     }>("api/user/operations", data, options);
   }
 
+  requestRecoveryKeyChange(confirmation: string): Observable<string> {
+    const headers = {"X-Confirmation": confirmation};
+    return this.httpClient.put("api/user/operations", {"operation": "change_recovery_key", "args": {}},
+                               {headers, responseType: "text"});
+  }
+
   requestOperationsRecovery(data: {
     operation: string,
     args: Record<string, string>

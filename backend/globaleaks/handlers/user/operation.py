@@ -126,6 +126,34 @@ def get_recovery_key(session, tid, user_id, user_cc):
 
 
 @transact
+def change_recovery_key(session, tid, user_id, user_cc):
+    """
+    Transaction replacing the recovery key of a user with a new one: the
+    previous one, possibly exposed, does not restore the key anymore
+
+    :param session: An ORM session
+    :param tid: The tenant ID
+    :param user_id: The user ID
+    :param user_cc: The user key
+    :return: The new recovery key encoded base32
+    """
+    db_write_lock(session)
+
+    user = db_get_user(session, tid, user_id)
+
+    # The new recovery key restores the current key of the user
+    if not user.crypto_rec_key or not GCE.check_public_key(user_cc, user.crypto_pub_key):
+        raise errors.ForbiddenOperation
+
+    user.crypto_bkp_key, user.crypto_rec_key = GCE.generate_recovery_key(user_cc)
+    user.clicked_recovery_key = True
+
+    db_log(session, tid=tid, type='change_recovery_key', user_id=user.id)
+
+    return Base32Encoder.encode(GCE.asymmetric_decrypt_b64(user_cc, user.crypto_rec_key)).replace(b'=', b'')
+
+
+@transact
 def enable_2fa(session, tid, user_id, obj_id, secret, token):
     """
     Transact for the first step of 2fa enrollment (completion)
@@ -194,6 +222,10 @@ class UserOperationHandler(OperationHandler):
         'get_recovery_key'
     ]
 
+    require_password_confirmation = [
+        'change_recovery_key'
+    ]
+
     @inlineCallbacks
     def change_password(self, req_args, *args, **kwargs):
         cc = yield change_password(self.session.user_tid,
@@ -218,6 +250,11 @@ class UserOperationHandler(OperationHandler):
         return get_recovery_key(self.session.user_tid,
                                 self.session.user_id,
                                 self.session.cc)
+
+    def change_recovery_key(self, req_args, *args, **kwargs):
+        return change_recovery_key(self.session.user_tid,
+                                   self.session.user_id,
+                                   self.session.cc)
 
     def enable_2fa(self, req_args, *args, **kwargs):
         d = enable_2fa(self.session.user_tid,
@@ -255,6 +292,7 @@ class UserOperationHandler(OperationHandler):
             'change_password': UserOperationHandler.change_password,
             'get_users_names': UserOperationHandler.get_users_names,
             'get_recovery_key': UserOperationHandler.get_recovery_key,
+            'change_recovery_key': UserOperationHandler.change_recovery_key,
             'enable_2fa': UserOperationHandler.enable_2fa,
             'disable_2fa': UserOperationHandler.disable_2fa,
             'accepted_privacy_policy': UserOperationHandler.accepted_privacy_policy

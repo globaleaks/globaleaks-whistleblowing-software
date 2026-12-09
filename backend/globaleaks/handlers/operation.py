@@ -8,6 +8,10 @@ class OperationHandler(BaseHandler):
     """
     require_confirmation = []
 
+    # The operations confirmed with the password also by the users having
+    # the two factor authentication enabled
+    require_password_confirmation = []
+
     def operation_descriptors(self):
         raise NotImplementedError
 
@@ -16,6 +20,8 @@ class OperationHandler(BaseHandler):
 
         if request['operation'] in self.require_confirmation:
             self.check_confirmation()
+        elif request['operation'] in self.require_password_confirmation:
+            self.check_confirmation(password=True)
 
         func = self.operation_descriptors().get(request['operation'], None)
         if func:

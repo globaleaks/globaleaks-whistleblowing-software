@@ -593,7 +593,7 @@ def get_dummy_attachment(name=None, content=None):
     }
 
 
-def check_confirmation(self):
+def check_confirmation(self, password=False):
     return
 
 

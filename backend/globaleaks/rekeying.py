@@ -391,7 +391,9 @@ def db_rekey_user(session, tid, user, cc, key=None):
         if key is not None:
             changes['crypto_prv_key'] = GCE.symmetric_encrypt_b64(key, new_cc)
 
-        # The recovery key held by the user does not change
+        # The recovery key held by the user does not change: it was encrypted
+        # for the legacy key, and the user is invited to view it again
+        # and to replace it (see user.operation.change_recovery_key)
         if user.crypto_rec_key:
             rec_key = GCE.asymmetric_decrypt_b64(old_cc, user.crypto_rec_key)
             changes['crypto_bkp_key'] = GCE.symmetric_encrypt_b64(rec_key, new_cc)
@@ -402,6 +404,7 @@ def db_rekey_user(session, tid, user, cc, key=None):
 
             if user.crypto_rec_key:
                 changes['crypto_rec_key'] = GCE.asymmetric_encrypt_b64(new_pub, rec_key)
+                changes['clicked_recovery_key'] = False
 
             if key is not None:
                 root_escrow_pub_key = ConfigFactory(session, 1).get_val('crypto_escrow_pub_key')

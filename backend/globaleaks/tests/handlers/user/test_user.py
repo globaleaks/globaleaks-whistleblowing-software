@@ -1,15 +1,19 @@
+import base64
 import time
 
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.twofactor.totp import TOTP
 from cryptography.hazmat.primitives.hashes import SHA1
 
-from nacl.encoding import Base32Encoder
+from nacl.encoding import Base32Encoder, Base64Encoder
 
 from twisted.internet.defer import inlineCallbacks
 
+from globaleaks import models
 from globaleaks.handlers import user
 from globaleaks.handlers.user.operation import UserOperationHandler
+from globaleaks.handlers.base import BaseHandler
+from globaleaks.orm import tw
 from globaleaks.rest import errors
 from globaleaks.tests import helpers
 from globaleaks.utils.crypto import generateRandomPassword, GCE
@@ -196,13 +200,13 @@ class TestUser2FAEnrollment(helpers.TestHandlerWithPopulatedDB):
 class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
     _handler = UserOperationHandler
 
-    def _test_operation_handler(self, operation, args=None, properties=None):
+    def _test_operation_handler(self, operation, args=None, properties=None, headers=None):
         data_request = {
             'operation': operation,
             'args': args if args is not None else {}
         }
 
-        handler = self.request(data_request, role='receiver', properties=properties,
+        handler = self.request(data_request, role='receiver', properties=properties, headers=headers,
                                uri=b'https://globaleaks.org/api/user/operations')
         return handler.put()
 
@@ -250,6 +254,55 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
 
     def test_user_get_recovery_key(self):
         return self._test_operation_handler('get_recovery_key')
+
+    @inlineCallbacks
+    def test_user_change_recovery_key(self):
+        # The new recovery key restores the key of the user, the previous one not anymore
+        def recovery_key(session):
+            u = session.query(models.User).filter(models.User.id == self.dummyReceiver_1['id']).one()
+            return u.crypto_bkp_key, u.crypto_rec_key, u.clicked_recovery_key
+
+        def decode(key):
+            return Base32Encoder.decode(key + b'=' * (-len(key) % 8))
+
+        old_bkp_key, old_rec_key, _ = yield tw(recovery_key)
+        old_key = GCE.asymmetric_decrypt_b64(helpers.USER_PRV_KEY, old_rec_key)
+
+        new_key = decode((yield self._test_operation_handler('change_recovery_key')))
+        self.assertNotEqual(new_key, old_key)
+
+        bkp_key, rec_key, clicked_recovery_key = yield tw(recovery_key)
+        self.assertTrue(clicked_recovery_key)
+        self.assertEqual(GCE.asymmetric_decrypt_b64(helpers.USER_PRV_KEY, rec_key), new_key)
+        self.assertEqual(GCE.symmetric_decrypt(new_key, Base64Encoder.decode(bkp_key)), helpers.USER_PRV_KEY)
+        self.assertRaises(Exception, GCE.symmetric_decrypt, old_key, Base64Encoder.decode(bkp_key))
+
+        # Viewing the recovery key does not change it
+        self.assertEqual(decode((yield self._test_operation_handler('get_recovery_key'))), new_key)
+
+    @inlineCallbacks
+    def test_user_change_recovery_key_requires_the_password(self):
+        # The change is confirmed with the password, also by a user having
+        # the two factor authentication enabled
+        self.patch(BaseHandler, 'check_confirmation', BaseHandler.real_check_confirmation)
+
+        totp_secret = 'B6IZ6BEH6BMWDBZ2ND7PGAQN2GIBVOVX'
+
+        def enable_2fa(session):
+            session.query(models.User).filter(models.User.id == self.dummyReceiver_1['id']).update(
+                {'two_factor_secret': totp_secret}, synchronize_session=False)
+
+        yield tw(enable_2fa)
+
+        totp = TOTP(Base32Encoder.decode(totp_secret), 6, SHA1(), 30, default_backend())  # noqa: S303 - SHA1 mandated by the TOTP standard (RFC 6238)
+        token = base64.b64encode(totp.generate(time.time()).decode().encode('utf-16-le')).decode()
+
+        self.assertRaises(errors.InvalidAuthentication,
+                          self._test_operation_handler, 'change_recovery_key',
+                          headers={'x-confirmation': token})
+
+        yield self._test_operation_handler('change_recovery_key',
+                                           headers={'x-confirmation': helpers.VALID_CONFIRMATION})
 
     def test_user_get_usernames(self):
         return self._test_operation_handler('get_users_names')
