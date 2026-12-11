@@ -416,6 +416,11 @@ class TenantAuthSwitchHandler(BaseHandler):
 
         tid = int(tid)
 
+        # A session opened on the root tenant would end the session it is
+        # opened from (see Sessions.new) and outlive it
+        if tid == 1:
+            raise errors.InvalidAuthentication
+
         # A site created a moment ago is not in the state yet: the answer to
         # its creation returns before the reload of the cache, and until then
         # the site has no name to be addressed by. It is loaded here, so that
@@ -425,13 +430,19 @@ class TenantAuthSwitchHandler(BaseHandler):
             from globaleaks.db import refresh_tenant_cache
             yield refresh_tenant_cache(tid)
 
+            # The session may have ended meanwhile: the session opened from
+            # it would not end with it
+            if self.session.id not in Sessions:
+                raise errors.InvalidAuthentication
+
         session = Sessions.new(tid,
                                self.session.user_id,
                                self.session.user_tid,
                                self.session.role,
                                self.session.cc,
                                self.session.ek,
-                               dpop_jkt=self.get_dpop_thumbprint())
+                               dpop_jkt=self.get_dpop_thumbprint(),
+                               parent=self.session.id)
 
         session.properties['management_session'] = True
         session.properties['authtoken'] = True

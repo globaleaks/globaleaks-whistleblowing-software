@@ -284,8 +284,8 @@ def dpop_htu(request):
 _orig_sessions_new = Sessions.new
 
 
-def _test_sessions_new(tid, user_id, user_tid, user_role, cc='', ek='', dpop_jkt=''):
-    return _orig_sessions_new(tid, user_id, user_tid, user_role, cc, ek, dpop_jkt or DPOP_JKT)
+def _test_sessions_new(tid, user_id, user_tid, user_role, cc='', ek='', dpop_jkt='', parent=None):
+    return _orig_sessions_new(tid, user_id, user_tid, user_role, cc, ek, dpop_jkt or DPOP_JKT, parent)
 
 
 Sessions.new = _test_sessions_new

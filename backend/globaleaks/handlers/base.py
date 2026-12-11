@@ -583,15 +583,29 @@ class BaseHandler:
             # the budget is exhausted: this prevents a session-holding attacker
             # from brute forcing the six-digit TOTP or the password used to
             # authorize sensitive operations (e.g. disable_2fa, get_recovery_key).
-            failures = self.session.properties.get('confirmation_failures', 0) + 1
+            # Counted on the session the user logged in with, as the sessions
+            # opened from it on the other tenants (see Session.parent) are
+            # opened again with a new budget
+            holder = self.budget_session()
+            failures = holder.properties.get('confirmation_failures', 0) + 1
             if failures >= 5:
+                # Also the session this one has been opened from (see
+                # Session.parent), which would open new ones with a new budget
+                Sessions.revoke(self.session.user_tid, self.session.user_id)
                 Sessions.revoke(self.session.tid, self.session.user_id)
             else:
-                self.session.properties['confirmation_failures'] = failures
+                holder.properties['confirmation_failures'] = failures
 
             raise
 
-        self.session.properties.pop('confirmation_failures', None)
+        self.budget_session().properties.pop('confirmation_failures', None)
+
+    def budget_session(self):
+        """
+        Return the session counting the failed confirmations of the session of the request
+        """
+        parent = dict.get(Sessions, self.session.parent) if self.session.parent else None
+        return parent if parent is not None else self.session
 
     def open_file(self, filepath):
         self.check_file_presence(filepath)

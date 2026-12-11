@@ -1,5 +1,7 @@
 import copy
+import threading
 from nacl.utils import random as nacl_random
+from globaleaks.rest import errors
 from globaleaks.settings import Settings
 from globaleaks.state import State
 from globaleaks.utils.crypto import sha256, GCE
@@ -28,7 +30,11 @@ class Session(dict):
             'permissions': {},
             # RFC 9449 DPoP binding: thumbprint (jkt) of the client public key
             # bound to this session.
-            'dpop_jkt': ''
+            'dpop_jkt': '',
+            # The (hashed) id of the session from which this session has been
+            # opened (e.g. by an administrator of the root tenant on another
+            # tenant): this session ends with it (see SessionsFactory)
+            'parent': None
         }
 
     def __getattr__(self, name):
@@ -76,8 +82,61 @@ class Session(dict):
 
 
 class SessionsFactory(TempDict):
-    """Extends TempDict to provide session management functions ontop of temp session keys"""
+    """
+    Extends TempDict to provide session management functions ontop of temp session keys
+
+    A session opened from another one (see Session.parent) ends when the
+    session it has been opened from ends, by logout, revocation or
+    expiration; its activity keeps that session alive as well.
+    """
     reset_timeout_on_access = False
+
+    def __init__(self, *args, **kwargs):
+        TempDict.__init__(self, *args, **kwargs)
+
+        # {(hashed) id of a session: (hashed) ids of the sessions opened from it}
+        self.children = {}
+
+        # The sessions are opened and revoked by the reactor and by the
+        # threads of the transactions (e.g. at the login, at the change of a
+        # user): a session opened from another one while that one is being
+        # revoked would not end with it
+        self.lock = threading.RLock()
+
+    def __setitem__(self, key, value):
+        with self.lock:
+            # A session opened from one that has ended meanwhile would not end with it
+            if value.parent and not dict.__contains__(self, value.parent):
+                raise errors.InvalidAuthentication
+
+            TempDict.__setitem__(self, key, value)
+
+            if value.parent:
+                self.children.setdefault(value.parent, set()).add(key)
+
+    def __delitem__(self, key):
+        with self.lock:
+            value = dict.get(self, key)
+
+            TempDict.__delitem__(self, key)
+
+            if value is not None and value.parent in self.children:
+                self.children[value.parent].discard(key)
+                if not self.children[value.parent]:
+                    del self.children[value.parent]
+
+            for child in self.children.pop(key, ()):
+                del self[child]
+
+    def clear(self):
+        with self.lock:
+            TempDict.clear(self)
+            self.children.clear()
+
+    def reset_timeout(self, value):
+        while value is not None:
+            TempDict.reset_timeout(self, value)
+            value = dict.get(self, value.parent) if value.parent else None
 
     def get(self, key):
         session = TempDict.get(self, sha256(key))
@@ -88,17 +147,23 @@ class SessionsFactory(TempDict):
             return decrypted_copy
 
     def revoke(self, tid, user_id):
-        for k, v in list(self.items()):
-            if v.tid == tid and v.user_id == user_id:
-                del self[k]
+        with self.lock:
+            for k, v in list(self.items()):
+                if v.tid == tid and v.user_id == user_id:
+                    del self[k]
 
-    def new(self, tid, user_id, user_tid, user_role, cc='', ek='', dpop_jkt=''):
-        self.revoke(tid, user_id)
-        session = Session(tid, user_id, user_tid, user_role, cc, ek)
-        session.dpop_jkt = dpop_jkt
-        encrypted_session = session.encrypt()
-        self[encrypted_session.id] = encrypted_session
-        return session
+    def new(self, tid, user_id, user_tid, user_role, cc='', ek='', dpop_jkt='', parent=None):
+        """
+        :param parent: The (hashed) id of the session from which the session is opened
+        """
+        with self.lock:
+            self.revoke(tid, user_id)
+            session = Session(tid, user_id, user_tid, user_role, cc, ek)
+            session.dpop_jkt = dpop_jkt
+            session.parent = parent
+            encrypted_session = session.encrypt()
+            self[encrypted_session.id] = encrypted_session
+            return session
 
     def update_cc(self, session_id, cc):
         """
@@ -117,16 +182,17 @@ class SessionsFactory(TempDict):
         return True
 
     def regenerate(self, session, dpop_jkt=None):
-        del self[session.id]
-        session.id = nacl_random(32).hex()
-        # A regenerated session (e.g. cross-tenant handoff) is presented by a
-        # freshly loaded client with a new key pair: rebind the thumbprint so
-        # the handoff is bound to the new key.
-        if dpop_jkt is not None:
-            session.dpop_jkt = dpop_jkt
-        encrypted_session = session.encrypt()
-        self[encrypted_session.id] = encrypted_session
-        return session
+        with self.lock:
+            del self[session.id]
+            session.id = nacl_random(32).hex()
+            # A regenerated session (e.g. cross-tenant handoff) is presented by a
+            # freshly loaded client with a new key pair: rebind the thumbprint so
+            # the handoff is bound to the new key.
+            if dpop_jkt is not None:
+                session.dpop_jkt = dpop_jkt
+            encrypted_session = session.encrypt()
+            self[encrypted_session.id] = encrypted_session
+            return session
 
 
 Sessions = SessionsFactory(timeout=Settings.authentication_lifetime)
