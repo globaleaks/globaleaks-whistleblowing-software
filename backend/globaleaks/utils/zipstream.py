@@ -5,7 +5,6 @@
 # that is initially derived from zipfile.py and then changed heavily for
 # our purpose (that's the reason why is not in third party)
 import binascii
-import contextlib
 import struct
 import time
 import zlib
@@ -14,6 +13,7 @@ from twisted.internet import abstract
 from twisted.internet.defer import Deferred
 
 from globaleaks.utils.crypto import GCE
+from globaleaks.utils.log import log
 
 __all__ = ["ZipStream"]
 
@@ -300,7 +300,7 @@ class ZipStream:
         for f in self.files:
             # Per-entry resilience: skip a single unreadable/corrupt file
             # rather than aborting the whole archive download.
-            with contextlib.suppress(Exception):
+            try:
                 if 'key' in f:
                     with GCE.streaming_encryption_open('DECRYPT', f['key'], f['path']) as fo:
                         for data in self.zip_fo(fo, f['name']):
@@ -313,6 +313,9 @@ class ZipStream:
                     with open(f['path'], "rb") as fo:
                         for data in self.zip_fo(fo, f['name']):
                             yield data
+            except Exception as e:
+                # The name of a file is part of the content of a report: not logged
+                log.err("Unable to add the file %s to the archive: %s", f.get('id', ''), e)
 
         yield self.archive_footer()
 

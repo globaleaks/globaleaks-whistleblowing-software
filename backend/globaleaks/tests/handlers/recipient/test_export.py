@@ -1,7 +1,7 @@
 import io
 import zipfile
 
-from globaleaks import models
+from globaleaks import models, rekeying
 from globaleaks.handlers.recipient import export, rtip
 from globaleaks.jobs.delivery import Delivery
 from globaleaks.orm import transact
@@ -64,6 +64,9 @@ class TestExportHandler(helpers.TestHandlerWithPopulatedDB):
 
         yield handler.get(rtips_desc[0]['id'])
         self.assertNotEqual(handler.request.getResponseBody(), b'')
+
+        # The keys of the files of the report can be upgraded again
+        self.assertFalse(rekeying.files_in_use)
 
     @inlineCallbacks
     def test_concurrent_exports_same_user_serialized_and_cleaned_up(self):

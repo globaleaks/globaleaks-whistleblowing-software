@@ -183,6 +183,32 @@ def sync_confirmation_check(session, tid, user_id, secret, password=False):
     return db_confirmation_check(session, tid, user_id, secret, password)
 
 
+
+def open_tip_file(cc, wrapped_tip_prv_key, name, path, wrapped_files_prv_key=None):
+    """
+    Decrypt the name of a file of a report and open the file for decryption,
+    to be run in a thread: the key of a report is decapsulated with the hybrid KEM
+
+    :param cc: The private key of the user or of the whistleblower
+    :param wrapped_tip_prv_key: Its copy of the key of the report
+    :param wrapped_files_prv_key: Its copy of the key of the files of the
+                                  previous encryption models, if any
+    :return: A tuple (name, file object)
+    """
+    tip_prv_key = GCE.asymmetric_decrypt_b64(cc, wrapped_tip_prv_key)
+    name = GCE.content_decrypt_b64(tip_prv_key, name).decode()
+
+    try:
+        return name, GCE.streaming_encryption_open('DECRYPT', tip_prv_key, path)
+    except Exception:
+        if not wrapped_files_prv_key:
+            raise
+
+        files_prv_key = GCE.asymmetric_decrypt_b64(cc, wrapped_files_prv_key)
+        return name, GCE.streaming_encryption_open('DECRYPT', files_prv_key, path)
+
+
+
 # The attempts of with_tip_key
 TIP_KEY_ATTEMPTS = 5
 

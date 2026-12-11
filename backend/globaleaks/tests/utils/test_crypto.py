@@ -204,6 +204,168 @@ class TestCryptoUtils(helpers.TestGL):
                 if last:
                     break
 
+    def test_streaming_key_upgrade(self):
+        """
+        The key of a file written for an X25519 key is upgraded without
+        rewriting the file: appended to it and removed from the header
+        """
+        if not crypto.PQ_ENABLED:
+            self.skipTest("ML-KEM not available")
+
+        legacy_prv, legacy_pub = helpers.GCE_orig_generate_keypair(pq=False)
+        prv = crypto.GCE.upgrade_private_key(legacy_prv)
+        pub = crypto.GCE.get_public_key(prv)
+
+        src = os.path.join(Settings.tmp_path, "upgrade_plain")
+        dec = os.path.join(Settings.tmp_path, "upgrade_dec")
+        with open(src, "wb") as f:
+            f.write(os.urandom(3 * CHUNK_SIZE + 17))
+
+        def read(path):
+            with open(path, "rb") as f:
+                return f.read()
+
+        def check(path, key):
+            self._stream_decrypt(key, path, dec)
+            self.assertTrue(filecmp.cmp(src, dec, shallow=False))
+
+        for version in (1, 2, 4):
+            enc = os.path.join(Settings.tmp_path, "upgrade_enc_%d" % version)
+            if version == crypto.VERSION_V4:
+                self._stream_encrypt(legacy_pub, src, enc)
+            else:
+                self._stream_encrypt_legacy(legacy_pub, src, enc, version)
+
+            original = read(enc)
+            check(enc, prv)
+
+            # An interrupted upgrade: the key is appended, the header is intact
+            trailer = crypto.GCE.asymmetric_encrypt(pub, crypto.GCE.asymmetric_decrypt(
+                legacy_prv, original[{1: 0, 2: 5}.get(version, 7):][:80]))
+            with open(enc, "ab") as f:
+                f.write(trailer + crypto.STREAM_TRAILER_MAGIC)
+            check(enc, prv)
+            check(enc, legacy_prv)
+            if version == 4:
+                # An append interrupted by a crash leaves the file readable
+                # with the key of its header
+                appended = trailer + crypto.STREAM_TRAILER_MAGIC
+                for remains in (appended[:1], appended[:len(trailer) // 2], appended[:-1],
+                                appended[:-1] + b'\x01', bytes(len(appended))):
+                    with open(enc, "wb") as f:
+                        f.write(original + remains)
+                    check(enc, prv)
+                    check(enc, legacy_prv)
+
+                # but nothing longer than the appended key is accepted
+                with open(enc, "wb") as f:
+                    f.write(original + bytes(len(appended) + 1))
+                self.assertRaises(ValueError, self._stream_decrypt, prv, enc, dec)
+
+                with open(enc, "wb") as f:
+                    f.write(original + appended[:len(trailer) // 2])
+            elif version == 1:
+                with open(enc, "wb") as f:
+                    f.write(original)
+
+            self.assertTrue(crypto.GCE.streaming_encryption_upgrade_key(prv, pub, enc))
+
+            upgraded = read(enc)
+            self.assertEqual(len(upgraded), len(original) + crypto.STREAM_TRAILER_SIZE)
+            self.assertTrue(upgraded.endswith(crypto.STREAM_TRAILER_MAGIC))
+            offset = {1: 0, 2: 5}.get(version, 7)
+            self.assertEqual(upgraded[offset:offset + 80], bytes(80))
+            self.assertEqual(upgraded[:offset], original[:offset])
+            self.assertEqual(upgraded[offset + 80:len(original)], original[offset + 80:])
+
+            # Readable with the hybrid key only, and not upgraded twice
+            check(enc, prv)
+            self.assertRaises(CryptoError, self._stream_decrypt, legacy_prv, enc, dec)
+            self.assertFalse(crypto.GCE.streaming_encryption_upgrade_key(prv, pub, enc))
+            self.assertEqual(read(enc), upgraded)
+
+            # An interrupted overwrite of the key of the header is completed
+            for n in (1, 40, 79):
+                with open(enc, "wb") as f:
+                    f.write(upgraded[:offset + n] + original[offset + n:len(original)] + upgraded[len(original):])
+                check(enc, prv)
+                # Nothing is left to overwrite when the remaining bytes are zero already
+                pending = original[offset + n:offset + 80] != bytes(80 - n)
+                self.assertEqual(crypto.GCE.streaming_encryption_upgrade_key(prv, pub, enc), pending)
+                self.assertEqual(read(enc), upgraded)
+
+            # An appended ciphertext not read back as the key of the file, as
+            # one written only in part before a crash or by someone else, does
+            # not replace the key of the header: it is removed and appended again
+            appended = crypto.GCE.asymmetric_encrypt(pub, os.urandom(32))
+            for remains in (bytes(len(appended)), appended[:len(appended) // 2] + bytes(len(appended) - len(appended) // 2), appended):
+                with open(enc, "wb") as f:
+                    f.write(original + remains + crypto.STREAM_TRAILER_MAGIC)
+                check(enc, prv)
+                check(enc, legacy_prv)
+                self.assertTrue(crypto.GCE.streaming_encryption_upgrade_key(prv, pub, enc))
+                self.assertEqual(len(read(enc)), len(upgraded))
+                self.assertEqual(read(enc)[:len(original)], upgraded[:len(original)])
+                check(enc, prv)
+                self.assertRaises(CryptoError, self._stream_decrypt, legacy_prv, enc, dec)
+                self.assertFalse(crypto.GCE.streaming_encryption_upgrade_key(prv, pub, enc))
+
+        # The files of another key and the files written for a hybrid key are not touched
+        other_prv = crypto.GCE.upgrade_private_key(helpers.GCE_orig_generate_keypair(pq=False)[0])
+        with open(enc, "wb") as f:
+            f.write(original)
+        self.assertRaises(CryptoError, crypto.GCE.streaming_encryption_upgrade_key,
+                          other_prv, crypto.GCE.get_public_key(other_prv), enc)
+        self.assertRaises(ValueError, crypto.GCE.streaming_encryption_upgrade_key, legacy_prv, legacy_pub, enc)
+        self.assertEqual(read(enc), original)
+
+        self._stream_encrypt(pub, src, enc)
+        original = read(enc)
+        self.assertFalse(crypto.GCE.streaming_encryption_upgrade_key(prv, pub, enc))
+        self.assertEqual(read(enc), original)
+
+        # and nothing is accepted after their last frame
+        with open(enc, "ab") as f:
+            f.write(crypto.GCE.asymmetric_encrypt(pub, os.urandom(32)) + crypto.STREAM_TRAILER_MAGIC)
+        self.assertRaises(ValueError, self._stream_decrypt, prv, enc, dec)
+
+    def test_streaming_key_upgraded_while_opening(self):
+        """
+        A file whose key is upgraded between its opening and the reading of
+        its header is read with the key appended to it
+        """
+        if not crypto.PQ_ENABLED:
+            self.skipTest("ML-KEM not available")
+
+        legacy_prv, legacy_pub = helpers.GCE_orig_generate_keypair(pq=False)
+        prv = crypto.GCE.upgrade_private_key(legacy_prv)
+        pub = crypto.GCE.get_public_key(prv)
+
+        src = os.path.join(Settings.tmp_path, "opening_plain")
+        dec = os.path.join(Settings.tmp_path, "opening_dec")
+        with open(src, "wb") as f:
+            f.write(os.urandom(3 * CHUNK_SIZE + 17))
+
+        stream_trailer = crypto._stream_trailer
+
+        def upgrade_after_the_opening(fd, size):
+            patch.restore()
+            ret = stream_trailer(fd, size)
+            self.assertTrue(crypto.GCE.streaming_encryption_upgrade_key(prv, pub, enc))
+            return ret
+
+        for version in (1, 2, 4):
+            enc = os.path.join(Settings.tmp_path, "opening_enc_%d" % version)
+            if version == crypto.VERSION_V4:
+                self._stream_encrypt(legacy_pub, src, enc)
+            else:
+                self._stream_encrypt_legacy(legacy_pub, src, enc, version)
+
+            patch = self.patch(crypto, '_stream_trailer', upgrade_after_the_opening)
+            self._stream_decrypt(prv, enc, dec)
+            self.assertIs(crypto._stream_trailer, stream_trailer)
+            self.assertTrue(filecmp.cmp(src, dec, shallow=False))
+
     def test_streaming_v2_roundtrip(self):
         """Normal v2 roundtrip with padding enabled."""
         prv, pub = helpers.GCE_orig_generate_keypair(pq=False)

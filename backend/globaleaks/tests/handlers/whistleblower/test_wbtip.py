@@ -1,6 +1,6 @@
 from twisted.internet.defer import inlineCallbacks
 
-from globaleaks import models
+from globaleaks import models, rekeying
 from globaleaks.handlers import auth
 from globaleaks.handlers.whistleblower import wbtip
 from globaleaks.jobs.delivery import Delivery
@@ -72,6 +72,26 @@ class TestWhistleblowerFileDownload(helpers.TestHandlerWithPopulatedDB):
                 handler = self.request(role='whistleblower', user_id=wbtip_desc['id'])
                 yield handler.get(wbfile_id)
                 self.assertNotEqual(handler.request.getResponseBody(), '')
+
+    @inlineCallbacks
+    def test_the_keys_of_the_files_are_not_upgraded_while_they_are_read(self):
+        # A key of the files upgraded while a download has read the old one
+        # would leave the download unable to decrypt the file
+        yield self.perform_minimal_submission_actions()
+        yield Delivery().run()
+
+        wbtip_desc = (yield self.get_wbtips())[0]
+        wbfile_id = (yield self.get_ifiles_by_wbtip_id(wbtip_desc['id']))[0]
+
+        in_use = []
+        open_tip_file = wbtip.open_tip_file
+        self.patch(wbtip, 'open_tip_file', lambda *args: (in_use.append(rekeying._tip_files_in_use(wbtip_desc['id'])),
+                                                           open_tip_file(*args))[1])
+
+        yield self.request(role='whistleblower', user_id=wbtip_desc['id']).get(wbfile_id)
+
+        self.assertEqual(in_use, [True])
+        self.assertFalse(rekeying.files_in_use)
 
 
 class WBTipIdentityHandler(helpers.TestHandlerWithPopulatedDB):

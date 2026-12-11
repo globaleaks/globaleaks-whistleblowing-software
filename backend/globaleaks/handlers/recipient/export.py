@@ -16,6 +16,7 @@ from globaleaks.handlers.whistleblower.submission import decrypt_tip
 from globaleaks.handlers.user import user_serialize_user
 from globaleaks.models import serializers
 from globaleaks.orm import db_log, db_write_lock, transact
+from globaleaks.rekeying import release_tip_files, use_tip_files
 from globaleaks.rest import errors
 from globaleaks.settings import Settings
 from globaleaks.utils.crypto import GCE
@@ -154,20 +155,23 @@ def create_pdf_report(input_text, data):
 def prepare_tip_export(user_session, tip_export):
     tip_export['tip']['rfiles'] = list(filter(lambda x: x['visibility'] != 'personal', tip_export['tip']['rfiles']))
 
+    tip_prv_key = None
     if tip_export['crypto_tip_prv_key']:
-        tip_export['tip'] = yield deferToThread(decrypt_tip, user_session.cc, tip_export['crypto_tip_prv_key'], tip_export['tip'])
+        # Decrypted once for the content and for all the files (a hybrid decapsulation)
+        tip_prv_key = yield deferToThread(GCE.asymmetric_decrypt_b64, user_session.cc, tip_export['crypto_tip_prv_key'])
+        tip_export['tip'] = yield deferToThread(decrypt_tip, user_session.cc, tip_export['crypto_tip_prv_key'], tip_export['tip'], tip_prv_key)
 
     # Flag masked files (and mask redacted text) before assembling the archive
     # so that masked content is never exported, regardless of encryption.
     tip_export['tip'] = yield redact_report(user_session.user_id, tip_export['tip'])
 
     if tip_export['crypto_tip_prv_key']:
-        for file_dict in tip_export['tip']['wbfiles']:
-            if tip_export['deprecated_crypto_files_prv_key']:
-                files_prv_key = GCE.asymmetric_decrypt(user_session.cc, tip_export['deprecated_crypto_files_prv_key'])
-            else:
-                files_prv_key = GCE.asymmetric_decrypt_b64(user_session.cc, tip_export['crypto_tip_prv_key'])
+        if tip_export['deprecated_crypto_files_prv_key'] and tip_export['tip']['wbfiles']:
+            files_prv_key = GCE.asymmetric_decrypt(user_session.cc, tip_export['deprecated_crypto_files_prv_key'])
+        else:
+            files_prv_key = tip_prv_key
 
+        for file_dict in tip_export['tip']['wbfiles']:
             filelocation = os.path.join(Settings.attachments_path, file_dict['id'])
             if not os.path.exists(filelocation):
                 filelocation = os.path.join(Settings.attachments_path, file_dict['ifile_id'])
@@ -178,7 +182,6 @@ def prepare_tip_export(user_session, tip_export):
             del filelocation
 
         for file_dict in tip_export['tip']['rfiles']:
-            tip_prv_key = GCE.asymmetric_decrypt_b64(user_session.cc, tip_export['crypto_tip_prv_key'])
             filelocation = os.path.join(Settings.attachments_path, file_dict['id'])
             directory_traversal_check(Settings.attachments_path, filelocation)
             file_dict['key'] = tip_prv_key
@@ -226,11 +229,21 @@ class ExportHandler(BaseHandler):
 
     @inlineCallbacks
     def _export(self, itip_id):
-        pgp_key, tip_export = yield get_tip_export(self.request.tid,
-                                                   self.session.user_id,
-                                                   itip_id,
-                                                   self.request.language)
+        # The keys of the files are not upgraded until the export is
+        # complete: the files are read with the key of the report read here
+        use_tip_files(itip_id, self)
+        try:
+            pgp_key, tip_export = yield get_tip_export(self.request.tid,
+                                                       self.session.user_id,
+                                                       itip_id,
+                                                       self.request.language)
 
+            yield self._write_export(pgp_key, tip_export)
+        finally:
+            release_tip_files(self)
+
+    @inlineCallbacks
+    def _write_export(self, pgp_key, tip_export):
         filename = "report-" + str(tip_export["tip"]["progressive"]) + ".zip"
 
         files = yield prepare_tip_export(self.session, tip_export)

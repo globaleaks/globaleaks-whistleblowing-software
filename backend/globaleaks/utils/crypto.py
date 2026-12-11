@@ -1,5 +1,6 @@
 import base64
 import binascii
+import fcntl
 import hashlib
 import os
 import pyotp
@@ -192,7 +193,8 @@ VERSION_V2 = 2
 # construction: nonce = prefix || counter (4, big endian) || last (1), with
 # MAGIC || version as associated data. Reordered, duplicated, removed or
 # truncated frames are detected; a stream not ending with a last frame or
-# with data after the last frame is rejected. The sealed key is not
+# with data after the last frame is rejected, except the remains of an
+# interrupted upgrade of its key (see STREAM_TRAILER_MAGIC). The sealed key is not
 # authenticated with the frames so that the key of the file can be
 # encrypted again for a new key without rewriting the content.
 VERSION_V4 = 4
@@ -202,6 +204,33 @@ V4_AAD = MAGIC + bytes([VERSION_V4])
 # The maximum size of a chunk of a v4 stream: a frame declaring a bigger size
 # is rejected before reading it
 V4_MAX_CHUNK_SIZE = 1 << 20
+
+# Upgrade of the key of the files written by the previous versions
+#
+# The key of a file encrypted for an X25519 public key (80 bytes in the
+# header) is re-encrypted for the hybrid public key without rewriting the
+# file: the new ciphertext is appended to the file, followed by a magic, and
+# the one in the header is overwritten with zeros.
+#
+#     file || hybrid ciphertext of the file key || STREAM_TRAILER_MAGIC
+STREAM_LEGACY_SEALED_SIZE = 80
+STREAM_TRAILER_MAGIC = b'GCE-FILE-KEY-V1\x00'
+STREAM_TRAILER_SIZE = KEM_HEADER_SIZE + 32 + AESGCM_TAG_SIZE + len(STREAM_TRAILER_MAGIC)
+
+
+def _stream_trailer(fd: Any, size: int) -> Optional[bytes]:
+    """
+    Return the ciphertext of the file key appended to a file, if any
+    """
+    if size <= STREAM_TRAILER_SIZE:
+        return None
+
+    fd.seek(size - STREAM_TRAILER_SIZE)
+    trailer = fd.read(STREAM_TRAILER_SIZE)
+    if trailer[-len(STREAM_TRAILER_MAGIC):] != STREAM_TRAILER_MAGIC:
+        return None
+
+    return trailer[:-len(STREAM_TRAILER_MAGIC)]
 
 
 def _convert_to_bytes(arg: Union[bytes, str]) -> bytes:
@@ -570,12 +599,57 @@ class _StreamingEncryptionObject:
         self.index = 0
         self.use_secretstream = False
         self.version: Optional[int] = None
+        self.data_end = 0
+        self.trailer: Optional[bytes] = None
 
         self.fd = open(filepath, 'wb' if mode == 'ENCRYPT' else 'rb')  # noqa: SIM115 - long-lived handle for streaming (de)cryption, closed explicitly
-        if mode == 'ENCRYPT':
-            self._init_encrypt()
-        else:
-            self._init_decrypt()
+        try:
+            if mode == 'ENCRYPT':
+                self._init_encrypt()
+            else:
+                self._init_decrypt()
+        except Exception:
+            self.close()
+            raise
+
+    def _read(self, size: int) -> bytes:
+        """
+        Read the encrypted data, that ends where the file ended when opened
+        or where the appended file key begins
+        """
+        return self.fd.read(max(0, min(size, self.data_end - self.fd.tell())))
+
+    def _unseal(self, sealed: bytes) -> bytes:
+        """
+        Decrypt the file key, read from the end of the file if the one of the header has been replaced
+        """
+        if len(sealed) != STREAM_LEGACY_SEALED_SIZE and self.trailer is not None:
+            # Only the files with a key encrypted with X25519 alone have their key appended
+            self.data_end += STREAM_TRAILER_SIZE
+            self.trailer = None
+
+        replaced = sealed == bytes(STREAM_LEGACY_SEALED_SIZE)
+
+        if replaced and self.trailer is None:
+            # The key has been upgraded after the opening of the file
+            pos = self.fd.tell()
+            self.data_end = os.fstat(self.fd.fileno()).st_size
+            self.trailer = _stream_trailer(self.fd, self.data_end)
+            if self.trailer is not None:
+                self.data_end -= STREAM_TRAILER_SIZE
+            self.fd.seek(pos)
+
+        if self.trailer is None:
+            return _GCE.asymmetric_decrypt(self.user_key, sealed)
+
+        if replaced:
+            return _GCE.asymmetric_decrypt(self.user_key, self.trailer)
+
+        try:
+            return _GCE.asymmetric_decrypt(self.user_key, sealed)
+        except Exception:
+            # An interrupted overwrite of the key of the header
+            return _GCE.asymmetric_decrypt(self.user_key, self.trailer)
 
     def _pad_bytes(self, data: bytes) -> bytes:
         data = _convert_to_bytes(data)
@@ -614,7 +688,7 @@ class _StreamingEncryptionObject:
         sealed = self.fd.read(80)
         if len(sealed) != 80:
             raise ValueError("Corrupted v1 header")
-        self.key = _GCE.asymmetric_decrypt(self.user_key, sealed)
+        self.key = self._unseal(sealed)
         self.partial_nonce = self.fd.read(16)
         if len(self.partial_nonce) != 16:
             raise ValueError("Corrupted v1 header: nonce")
@@ -629,7 +703,10 @@ class _StreamingEncryptionObject:
         sealed = self.fd.read(sealed_len)
         if len(sealed) != sealed_len:
             raise ValueError("Corrupted v4 header: sealed key")
-        self.key = _GCE.asymmetric_decrypt(self.user_key, sealed)
+        self.key = self._unseal(sealed)
+        # A file whose key is read from its header can end with the remains of
+        # an interrupted append of its key, if encrypted with X25519 alone
+        self.v4_remains = self.trailer is None and sealed_len == STREAM_LEGACY_SEALED_SIZE
         self.partial_nonce = self.fd.read(V4_NONCE_PREFIX_SIZE)
         if len(self.partial_nonce) != V4_NONCE_PREFIX_SIZE:
             raise ValueError("Corrupted v4 header: nonce")
@@ -655,7 +732,7 @@ class _StreamingEncryptionObject:
         sealed = self.fd.read(80)
         if len(sealed) != 80:
             raise ValueError("Corrupted v2 header: sealed key")
-        self.key = _GCE.asymmetric_decrypt(self.user_key, sealed)
+        self.key = self._unseal(sealed)
         self.partial_nonce = self.fd.read(16)
         if len(self.partial_nonce) != 16:
             raise ValueError("Corrupted v2 header: nonce")
@@ -666,6 +743,12 @@ class _StreamingEncryptionObject:
         crypto_secretstream_xchacha20poly1305_init_pull(self.ss_state, ss_header, self.key)
 
     def _init_decrypt(self) -> None:
+        self.data_end = os.fstat(self.fd.fileno()).st_size
+        self.trailer = _stream_trailer(self.fd, self.data_end)
+        if self.trailer is not None:
+            self.data_end -= STREAM_TRAILER_SIZE
+
+        self.fd.seek(0)
         if self.fd.read(len(MAGIC)) == MAGIC:
             self._read_header_v2()
         else:
@@ -706,30 +789,30 @@ class _StreamingEncryptionObject:
         self._encrypt_chunk_v4(_convert_to_bytes(chunk), last)
 
     def _decrypt_chunk_v1(self) -> Tuple[int, bytes]:
-        last_flag = self.fd.read(1)
+        last_flag = self._read(1)
         if not last_flag:
             self.EOF = True
             return 1, b''
         last = struct.unpack('>B', last_flag)[0]
         self.EOF = bool(last)
-        len_b = self.fd.read(4)
+        len_b = self._read(4)
         if len(len_b) < 4:
             raise ValueError("Corrupted v1 stream: missing length")
         chunk_len = struct.unpack('>I', len_b)[0]
-        ct = self.fd.read(chunk_len + 16)
+        ct = self._read(chunk_len + 16)
         if len(ct) < chunk_len + 16:
             raise ValueError("Corrupted v1 stream: truncated ciphertext")
         return last, self.box.decrypt(ct, self.getNextNonce(last))
 
     def _decrypt_chunk_v2(self) -> Tuple[int, bytes]:
-        sz = self.fd.read(4)
+        sz = self._read(4)
         if not sz:
             self.EOF = True
             return 1, b''
         if len(sz) < 4:
             raise ValueError("Corrupted v2 stream: frame size")
         frame_len = struct.unpack('>I', sz)[0]
-        frame = self.fd.read(frame_len)
+        frame = self._read(frame_len)
         if len(frame) < frame_len:
             raise ValueError("Corrupted v2 stream: truncated frame")
         msg, tag = crypto_secretstream_xchacha20poly1305_pull(self.ss_state, frame, b"")
@@ -741,7 +824,7 @@ class _StreamingEncryptionObject:
         if self.last_seen:
             self.EOF = True
             return 1, b''
-        hdr = self.fd.read(5)
+        hdr = self._read(5)
         if len(hdr) < 5:
             raise ValueError("Corrupted v4 stream: truncated")
         flag, frame_len = struct.unpack('>BI', hdr)
@@ -749,7 +832,7 @@ class _StreamingEncryptionObject:
             raise ValueError("Corrupted v4 stream: invalid frame")
         if frame_len > V4_MAX_CHUNK_SIZE + self.PADDING_MAX + 2 + AESGCM_TAG_SIZE:
             raise ValueError("Corrupted v4 stream: invalid frame size")
-        frame = self.fd.read(frame_len)
+        frame = self._read(frame_len)
         if len(frame) < frame_len:
             raise ValueError("Corrupted v4 stream: truncated frame")
         try:
@@ -757,7 +840,8 @@ class _StreamingEncryptionObject:
         except InvalidTag:
             raise ValueError("Corrupted v4 stream: authentication failed")
         if flag:
-            if self.fd.read(1):
+            remains = self.data_end - self.fd.tell()
+            if remains > 0 and not (self.v4_remains and remains <= STREAM_TRAILER_SIZE):
                 raise ValueError("Corrupted v4 stream: data after the last frame")
             self.last_seen = self.EOF = True
         return flag, self._strip_padded_bytes(msg)
@@ -1441,6 +1525,122 @@ class _GCE:
             return None
 
         return _GCE.asymmetric_decrypt_b64(prv_key, wrapped_key)
+
+    @staticmethod
+    def streaming_encryption_upgrade_key(prv_key: Union[bytes, str], pub_key: Union[bytes, str], filepath: str) -> bool:
+        """
+        Re-encrypt for a hybrid public key the key of a file encrypted for
+        its X25519 component, without rewriting the file (see STREAM_TRAILER_MAGIC).
+
+        The ciphertext is appended before the one of the header is overwritten:
+        an interrupted upgrade leaves the file readable and is completed by the
+        following one. An appended ciphertext that is not read back as the key
+        of the file (e.g. written only in part before a crash) is removed and
+        appended again; the key of the header is overwritten only once the
+        appended one is read back.
+
+        :return: True if the key of the file has been upgraded, False if not needed
+        """
+        if not _GCE.is_pq_key(pub_key) or not _GCE.check_public_key(prv_key, pub_key):
+            raise ValueError("A matching hybrid keypair is required")
+
+        with open(filepath, 'r+b', buffering=0) as fd:
+            # The upgrades of a file are serialized: two appends would leave a
+            # key that the reading of a v4 file takes for data after its end
+            fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
+
+            size = os.fstat(fd.fileno()).st_size
+
+            head = fd.read(7)
+            if head[:len(MAGIC)] != MAGIC:
+                version, offset, sealed_len = 1, 0, STREAM_LEGACY_SEALED_SIZE
+            elif len(head) == 7 and head[4] == VERSION_V2:
+                version, offset, sealed_len = VERSION_V2, 5, STREAM_LEGACY_SEALED_SIZE
+            elif len(head) == 7 and head[4] == VERSION_V4:
+                version, offset, sealed_len = VERSION_V4, 7, struct.unpack('>H', head[5:7])[0]
+            else:
+                raise ValueError("Unsupported or corrupted header")
+
+            if sealed_len != STREAM_LEGACY_SEALED_SIZE:
+                return False
+
+            fd.seek(offset)
+            sealed = fd.read(sealed_len)
+            if len(sealed) != sealed_len:
+                raise ValueError("Corrupted header")
+
+            if sealed == bytes(sealed_len):
+                return False
+
+            trailer = _stream_trailer(fd, size)
+
+            try:
+                key = _GCE.asymmetric_decrypt(prv_key, sealed)
+            except Exception:
+                # An interrupted overwrite of the key of the header is
+                # completed if the appended key is encrypted for this keypair
+                if trailer is None:
+                    raise
+
+                key = _GCE.asymmetric_decrypt(prv_key, trailer)
+            else:
+                if trailer is not None:
+                    try:
+                        appended = constant_time.bytes_eq(_GCE.asymmetric_decrypt(prv_key, trailer), key)
+                    except Exception:
+                        appended = False
+
+                    if not appended:
+                        # Not the key of the file: the remains of an
+                        # interrupted append, removed and appended again
+                        size -= STREAM_TRAILER_SIZE
+                        os.ftruncate(fd.fileno(), size)
+                        trailer = None
+
+            if trailer is None:
+                if version == VERSION_V4:
+                    # The remains of an interrupted upgrade, ignored by the
+                    # reading of the file, are removed
+                    pos = offset + sealed_len + V4_NONCE_PREFIX_SIZE
+                    while True:
+                        fd.seek(pos)
+                        hdr = fd.read(5)
+                        if len(hdr) != 5:
+                            raise ValueError("Corrupted v4 stream: truncated")
+                        flag, frame_len = struct.unpack('>BI', hdr)
+                        pos += 5 + frame_len
+                        if pos > size:
+                            raise ValueError("Corrupted v4 stream: truncated")
+                        if flag:
+                            break
+
+                    if pos != size:
+                        fd.truncate(pos)
+                        size = pos
+
+                trailer = _GCE.asymmetric_encrypt(pub_key, key)
+
+                try:
+                    fd.seek(size)
+                    if fd.write(trailer + STREAM_TRAILER_MAGIC) != STREAM_TRAILER_SIZE:
+                        raise OSError("Unable to append the file key")
+                    os.fsync(fd.fileno())
+                except Exception:
+                    os.ftruncate(fd.fileno(), size)
+                    raise
+
+                trailer = _stream_trailer(fd, size + STREAM_TRAILER_SIZE)
+
+            # The key of the header is removed only once the appended one is read back from the file
+            if trailer is None or not constant_time.bytes_eq(_GCE.asymmetric_decrypt(prv_key, trailer), key):
+                raise ValueError("The file key appended to the file is not the key of the file")
+
+            fd.seek(offset)
+            if fd.write(bytes(sealed_len)) != sealed_len:
+                raise OSError("Unable to overwrite the file key")
+            os.fsync(fd.fileno())
+
+        return True
 
     @staticmethod
     def streaming_encryption_open(mode: str, user_key: Union[bytes, str], filepath: str) -> _StreamingEncryptionObject:
