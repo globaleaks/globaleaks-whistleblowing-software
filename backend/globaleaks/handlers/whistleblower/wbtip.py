@@ -10,13 +10,14 @@ from globaleaks.handlers.admin.node import db_admin_serialize_node
 from globaleaks.handlers.admin.notification import db_get_notification
 from globaleaks.handlers.public import db_get_submission_statuses
 from globaleaks.handlers.auth import db_set_receipt_hash
-from globaleaks.handlers.base import BaseHandler, db_tip_key, with_tip_key
+from globaleaks.handlers.base import BaseHandler, db_tip_key, open_tip_file, with_tip_key
 from globaleaks.handlers.whistleblower.submission import decrypt_tip, \
     db_set_internaltip_answers, db_archive_questionnaire_schema, \
     db_set_internaltip_data, db_validate_answers
 from globaleaks.handlers.user import user_serialize_user
 from globaleaks.models import serializers
 from globaleaks.orm import db_get, db_log, db_write_lock, transact
+from globaleaks.rekeying import release_tip_files, use_tip_files
 from globaleaks.rest import errors, requests
 from globaleaks.state import State
 from globaleaks.utils.crypto import GCE
@@ -292,6 +293,11 @@ class WhistleblowerFileDownload(BaseHandler):
 
     @transact
     def download_wbfile(self, session, tid, user_id, file_id):
+        # The key of the report is read under the write lock, so that a
+        # following upgrade of the keys of its files waits for the opening
+        # of the file (see rekeying.use_tip_files)
+        db_write_lock(session)
+
         ifile, itip = db_get(session,
                              (models.InternalFile,
                               models.InternalTip),
@@ -309,17 +315,23 @@ class WhistleblowerFileDownload(BaseHandler):
 
     @inlineCallbacks
     def get(self, wbfile_id):
-        name, ifile_id, tip_prv_key = yield self.download_wbfile(self.request.tid, self.session.user_id, wbfile_id)
+        # Declared here and not by the transaction, performed in a thread: on
+        # the disconnection of the client the request is cancelled and the
+        # files are released while the transaction may still be running
+        use_tip_files(self.session.user_id, self)
 
-        filelocation = os.path.join(self.state.settings.attachments_path, ifile_id)
+        try:
+            name, ifile_id, tip_prv_key = yield self.download_wbfile(self.request.tid, self.session.user_id, wbfile_id)
 
-        directory_traversal_check(self.state.settings.attachments_path, filelocation)
-        self.check_file_presence(filelocation)
+            filelocation = os.path.join(self.state.settings.attachments_path, ifile_id)
 
-        if tip_prv_key:
-            tip_prv_key = GCE.asymmetric_decrypt_b64(self.session.cc, tip_prv_key)
-            name = GCE.content_decrypt_b64(tip_prv_key, name).decode()
-            filelocation = GCE.streaming_encryption_open('DECRYPT', tip_prv_key, filelocation)
+            directory_traversal_check(self.state.settings.attachments_path, filelocation)
+            self.check_file_presence(filelocation)
+
+            if tip_prv_key:
+                name, filelocation = yield deferToThread(open_tip_file, self.session.cc, tip_prv_key, name, filelocation)
+        finally:
+            release_tip_files(self)
 
         yield self.write_file_as_download(name, filelocation)
 
@@ -330,6 +342,11 @@ class ReceiverFileDownload(BaseHandler):
 
     @transact
     def download_rfile(self, session, tid, file_id):
+        # The key of the report is read under the write lock, so that a
+        # following upgrade of the keys of its files waits for the opening
+        # of the file (see rekeying.use_tip_files)
+        db_write_lock(session)
+
         rfile, wbtip = db_get(session,
                                (models.ReceiverFile, models.InternalTip),
                                (models.ReceiverFile.id == file_id,
@@ -353,15 +370,19 @@ class ReceiverFileDownload(BaseHandler):
 
     @inlineCallbacks
     def get(self, rfile_id):
-        name, filelocation, tip_prv_key, pgp_key = yield self.download_rfile(self.request.tid, rfile_id)
+        # Declared here and not by the transaction (see WhistleblowerFileDownload)
+        use_tip_files(self.session.user_id, self)
 
-        filelocation = os.path.join(self.state.settings.attachments_path, filelocation)
-        directory_traversal_check(self.state.settings.attachments_path, filelocation)
+        try:
+            name, filelocation, tip_prv_key, pgp_key = yield self.download_rfile(self.request.tid, rfile_id)
 
-        if tip_prv_key:
-            tip_prv_key = GCE.asymmetric_decrypt_b64(self.session.cc, tip_prv_key)
-            name = GCE.content_decrypt_b64(tip_prv_key, name).decode()
-            filelocation = GCE.streaming_encryption_open('DECRYPT', tip_prv_key, filelocation)
+            filelocation = os.path.join(self.state.settings.attachments_path, filelocation)
+            directory_traversal_check(self.state.settings.attachments_path, filelocation)
+
+            if tip_prv_key:
+                name, filelocation = yield deferToThread(open_tip_file, self.session.cc, tip_prv_key, name, filelocation)
+        finally:
+            release_tip_files(self)
 
         yield self.write_file_as_download(name, filelocation, pgp_key)
 

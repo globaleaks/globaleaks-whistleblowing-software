@@ -1,6 +1,6 @@
 from twisted.internet.defer import inlineCallbacks
 
-from globaleaks import models
+from globaleaks import models, rekeying
 from globaleaks.handlers.recipient import rtip
 from globaleaks.handlers.whistleblower import wbtip
 from globaleaks.jobs.delivery import Delivery
@@ -79,6 +79,9 @@ class TestWBFileWorkFlow(helpers.TestHandlerWithPopulatedDB):
                 handler = self.request(role='receiver', user_id=rtip_desc['receiver_id'])
                 yield handler.get(rfile_desc['id'])
                 self.assertTrue(handler.request.getResponseBody())
+
+        # The keys of the files of the reports can be upgraded again
+        self.assertFalse(rekeying.files_in_use)
 
         # A recipient without the permission cannot download the masked file.
         rtips_desc = yield self.get_rtips()

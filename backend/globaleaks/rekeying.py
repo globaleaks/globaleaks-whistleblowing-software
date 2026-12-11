@@ -7,7 +7,9 @@ Current cryptography (see the section "Current cryptography" below):
   - asymmetric ciphertexts: hybrid KEM with AES-256-GCM ('GCEK' v1);
   - content of the reports: AES-256-GCM with the content key carried by the
     key of the report ('GCET' v1);
-  - symmetric ciphertexts: AES-256-GCM ('GCES' v1).
+  - symmetric ciphertexts: AES-256-GCM ('GCES' v1);
+  - files: streaming format v4 (AES-256-GCM) with the file key encrypted
+    for the hybrid key of the report.
 
 Data produced by previous versions remains readable and is upgraded
 incrementally without database migrations:
@@ -21,7 +23,8 @@ incrementally without database migrations:
   - asynchronously, by the Rekeying job, the data accessible with those
     keys: the escrow keys of the secondary tenants, accessible with the
     escrow key of the root tenant, and the reports accessible by the user or
-    by the whistleblower, with their content and the copies of their key. A login enqueues a task carrying the private
+    by the whistleblower, with their content, the copies of their key and
+    the keys of their files. A login enqueues a task carrying the private
     key of the user or of the whistleblower, kept in memory for a limited
     time and only if there is work for it.
 
@@ -38,9 +41,11 @@ upgraded together with the content, re-encrypted in the same transaction
 with the content key of the upgraded key: the content of a report having a
 hybrid key is accepted only in that format.
 
-The existing files are not changed: they remain decryptable with the
-upgraded key of their report, that keeps the legacy X25519 key; the files
-stored after the upgrade use the current format.
+The existing files are not rewritten: they remain decryptable with the
+upgraded key of their report, that keeps the legacy X25519 key, and once
+the key of their report is upgraded their file key is encrypted for it and
+appended to the file (see GCE.streaming_encryption_upgrade_key); only the
+files stored after the upgrade use the current format.
 
 A key is upgraded only once the keys for which its copies are encrypted are
 upgraded: the key of a user once the escrow keys holding its escrow backups,
@@ -66,7 +71,11 @@ report replaced meanwhile.
 
 The data still to be upgraded is identified with SQL queries on the
 prefixes of the keys and of the ciphertexts: once the upgrade is completed
-a task is not even enqueued.
+a task is not even enqueued, except, once after each restart of the
+process, to verify the files of the reports with an upgraded key, as the
+files verified are remembered only in memory (see files_done): the files
+are verified by their header, and the key of their report is decrypted only
+if the key of one of them is to be upgraded.
 
 A future change of the cryptography requires updating the section
 "Current cryptography" and GCE.upgrade_private_key. As the content of a
@@ -74,9 +83,13 @@ report is encrypted with the content key carried by its key, a change of
 the key of a report requires re-encrypting its content in the same
 transaction (see rekey_tip).
 """
+import os
+import struct
+import threading
 import time
 
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
+from datetime import timedelta
 
 from nacl.encoding import Base64Encoder
 from nacl.exceptions import CryptoError
@@ -86,13 +99,17 @@ from sqlalchemy.orm import object_session
 from globaleaks import models
 from globaleaks.models.config import ConfigFactory
 from globaleaks.orm import db_write_lock, transact, transact_sync
+from globaleaks.settings import Settings
 from globaleaks.utils import crypto
 from globaleaks.utils.crypto import GCE
+from globaleaks.utils.fs import directory_traversal_check
 from globaleaks.utils.log import log
+from globaleaks.utils.utility import datetime_now
 
 from twisted.internet import reactor
 from twisted.internet.defer import inlineCallbacks
 from twisted.internet.task import deferLater
+from twisted.internet.threads import deferToThread
 
 
 # Maximum time a task (and the private key it carries) is kept in memory
@@ -108,8 +125,15 @@ TIME_BUDGET = 5
 # to back would keep the requests waiting for it for most of a run
 STEP_PAUSE = 0.02
 
+# The files modified more recently than this number of seconds may still be
+# written: the upgrade of their key is left to a following task
+FILES_MIN_AGE = 3600
+
 # Tasks enqueued at login, processed by the Rekeying job
 queue = OrderedDict()
+
+# The reports whose files have been verified since the start of the process
+files_done = set()
 
 # The reports that the key of a holder (a user or the whistleblower) failed
 # to upgrade for a reason that does not change by itself (e.g. a copy of the
@@ -122,7 +146,8 @@ tips_failed = set()
 #
 # The holders of a tenant are forgotten when work may arise for them: the
 # upgrade of the key of a user or of a whistleblower of the tenant, that
-# makes its reports upgradable (see _forget_idle). The time limit is for
+# makes its reports upgradable, and the upgrade of the key of a report, whose
+# files are then to be verified (see _forget_idle). The time limit is for
 # what is not signalled here: a report created with a legacy key by a
 # submission started before the upgrade of the last user of its tenant, the
 # deletion of the last user having a legacy key, an access given to a report
@@ -131,13 +156,23 @@ tips_failed = set()
 idle = {}
 IDLE_LIFETIME = 3600
 
+# The reports whose files are being read (e.g. exported) with a key read
+# before a possible upgrade of the key of the report: the keys of their files
+# are not upgraded meanwhile, as the overwritten key of a file would not be
+# readable with it (see use_tip_files): {itip id: set of readers}
+files_in_use = defaultdict(set)
+files_in_use_lock = threading.Lock()
+
 
 def reset_state():
     secondary_escrow['done'] = False
     secondary_escrow['failed'].clear()
     queue.clear()
+    files_done.clear()
     tips_failed.clear()
     idle.clear()
+    with files_in_use_lock:
+        files_in_use.clear()
 
 
 #
@@ -968,6 +1003,9 @@ def apply_tip_rekey(session, itip_id, prepared):
     # with an upgraded key always has its content in the content format
     db_rekey_tip_content(session, itip, prepared['tip_prv_key'], prepared['new_prv_key'])
 
+    # The files of the report are to be verified
+    _forget_idle(session, itip.tid)
+
 
 @inlineCallbacks
 def rekey_tip(itip_id, source):
@@ -1057,6 +1095,235 @@ def get_tips_to_rekey(session, tid, user_id=None, itip_id=None):
 
 
 #
+# Files
+#
+def db_query_tips_with_files(session, tid, user_id=None, itip_id=None):
+    """
+    Return the query of the reports with an upgraded key and with files,
+    accessible by a user or by a whistleblower
+    """
+    ITip = models.InternalTip
+
+    query = session.query(ITip.id).filter(_sql_tid(tid, user_id or itip_id),
+                                          sql_current_key(ITip.crypto_tip_pub_key),
+                                          or_(exists().where(models.InternalFile.internaltip_id == ITip.id),
+                                              exists().where(models.ReceiverFile.internaltip_id == ITip.id)))
+
+    if itip_id is not None:
+        query = query.filter(ITip.id == itip_id)
+
+    if user_id is not None:
+        # A non correlated subquery: the reports are looked up from the ones of the user
+        query = query.filter(ITip.id.in_(session.query(models.ReceiverTip.internaltip_id)
+                                                .filter(models.ReceiverTip.receiver_id == user_id,
+                                                        models.ReceiverTip.crypto_tip_prv_key != '')))
+
+    return query
+
+
+def db_get_tips_with_files(session, tid, user_id=None, itip_id=None):
+    """
+    Return the ids of the reports with an upgraded key and with files,
+    accessible by a user or by a whistleblower, whose files are still to be
+    verified
+    """
+    holder = user_id or itip_id
+    return [x[0] for x in db_query_tips_with_files(session, tid, user_id, itip_id)
+            if x[0] not in files_done and (holder, x[0]) not in tips_failed]
+
+
+@transact
+def get_tips_with_files(session, tid, user_id=None, itip_id=None):
+    return db_get_tips_with_files(session, tid, user_id, itip_id)
+
+
+@transact
+def get_tip_files(session, itip_id, source=None):
+    """
+    Return the key of a report with an upgraded key and the ids of its files
+
+    :param source: The key giving access to the report; without it the key
+                   of the report is not decrypted (see rekey_tip_files)
+    :return: A tuple (private key of the report, public key of the report,
+             ids of the files, ids of the files of the previous storage
+             models, id of the report, ids of the files that may still be
+             written), or None
+    """
+    itip = session.query(models.InternalTip).filter(models.InternalTip.id == itip_id).one_or_none()
+    if itip is None or not is_current_key(itip.crypto_tip_pub_key):
+        return None
+
+    tip_prv_key = None
+    if source is not None:
+        tip_prv_key = _db_get_tip_prv_key(session, itip, source)
+        if not GCE.check_public_key(tip_prv_key, itip.crypto_tip_pub_key):
+            raise ValueError("The key of the tip does not match its public key")
+
+    files = session.query(models.InternalFile.id, models.InternalFile.creation_date) \
+                   .filter(models.InternalFile.internaltip_id == itip.id).all()
+    files += session.query(models.ReceiverFile.id, models.ReceiverFile.creation_date) \
+                    .filter(models.ReceiverFile.internaltip_id == itip.id).all()
+    ids = [x[0] for x in files]
+    recent = {x[0] for x in files if x[1] > datetime_now() - timedelta(seconds=FILES_MIN_AGE)}
+
+    # Present on disk only if stored by previous versions of the software
+    old_ids = [x[0] for x in session.query(models.WhistleblowerFile.id)
+                                    .filter(models.WhistleblowerFile.internalfile_id == models.InternalFile.id,
+                                            models.InternalFile.internaltip_id == itip.id)]
+
+    return tip_prv_key, itip.crypto_tip_pub_key, ids, old_ids, itip.id, recent
+
+
+def use_tip_files(itip_id, reader):
+    """
+    Declare that the files of a report are going to be read: to be called
+    before reading the key of the report, and followed by
+    release_tip_files(reader) once the files are read, also on failure. The
+    keys of the files are not upgraded meanwhile.
+
+    Idempotent for a reader (e.g. the handler of a request): a transaction
+    calling it may be retried.
+    """
+    with files_in_use_lock:
+        files_in_use[itip_id].add(reader)
+
+
+def release_tip_files(reader):
+    """
+    Release the reports declared by a reader (see use_tip_files); a reader
+    that has declared none is ignored
+    """
+    with files_in_use_lock:
+        for itip_id in [k for k, v in files_in_use.items() if reader in v]:
+            files_in_use[itip_id].discard(reader)
+            if not files_in_use[itip_id]:
+                del files_in_use[itip_id]
+
+
+def _tip_files_in_use(itip_id):
+    with files_in_use_lock:
+        return bool(files_in_use.get(itip_id))
+
+
+def _has_legacy_file_key(path):
+    """
+    Return False if the header of a file tells, without any key, that the
+    key of the file is not to be upgraded: not encrypted for an X25519 key
+    or already upgraded (see GCE.streaming_encryption_upgrade_key)
+    """
+    size = crypto.STREAM_LEGACY_SEALED_SIZE
+
+    with open(path, 'rb') as fd:
+        head = fd.read(7)
+        if head[:len(crypto.MAGIC)] != crypto.MAGIC:
+            offset = 0
+        elif len(head) == 7 and head[4] == crypto.VERSION_V2:
+            offset = 5
+        elif len(head) == 7 and head[4] == crypto.VERSION_V4:
+            if struct.unpack('>H', head[5:7])[0] != size:
+                return False
+
+            offset = 7
+        else:
+            return True
+
+        fd.seek(offset)
+        return fd.read(size) != bytes(size)
+
+
+# The result of rekey_files without the key of the report, if needed
+NEEDS_KEY = 'needs key'
+
+
+def rekey_files(tip_prv_key, tip_pub_key, ids, old_ids, itip_id=None, recent=None, deadline=None):
+    """
+    Upgrade the keys of the files of a report written before the upgrade of
+    its key (see GCE.streaming_encryption_upgrade_key); the files are not rewritten.
+
+    The files of a report being read (see use_tip_files) are left to a
+    following task: checked before each file, as whoever reads them declares
+    it before reading the key of the report, read after the upgrade of the
+    key of the report that precedes the upgrade of its files.
+
+    :param tip_prv_key: The key of the report, None to only verify by
+                        their header that no key is to be upgraded
+    :param recent: The ids of the files that may still be written, waited
+                   for if missing (by default all); the others are missing
+                   because never stored (e.g. a failed delivery)
+    :param deadline: The time (time.monotonic) after which no further file is upgraded
+    :return: True if no file is left to be upgraded, INTERRUPTED if the
+             deadline has been reached, NEEDS_KEY if the key of a file is
+             to be upgraded and the key of the report is not provided
+    """
+    ret = True
+    for file_id in ids + old_ids:
+        if itip_id is not None and _tip_files_in_use(itip_id):
+            return False
+
+        if deadline is not None and _expired(deadline):
+            return INTERRUPTED
+
+        path = os.path.join(Settings.attachments_path, file_id)
+
+        try:
+            directory_traversal_check(Settings.attachments_path, path)
+
+            # The header first: the upgrade of the key writes the file, that
+            # checked by its age would seem still to be written for a while
+            if not _has_legacy_file_key(path):
+                continue
+
+            if time.time() - os.path.getmtime(path) < FILES_MIN_AGE:
+                ret = False
+                continue
+
+            if tip_prv_key is None:
+                return NEEDS_KEY
+
+            GCE.streaming_encryption_upgrade_key(tip_prv_key, tip_pub_key, path)
+        except FileNotFoundError:
+            # A file not yet stored is left to a following task
+            if file_id in ids:
+                if recent is None or file_id in recent:
+                    ret = False
+                else:
+                    log.err("The file %s is missing: its key is not upgraded", file_id)
+        except OSError as e:
+            ret = False
+            log.err("Unable to upgrade the key of file %s: %s", file_id, e)
+        except CryptoError:
+            # A file encrypted with a key of the previous encryption models
+            pass
+        except Exception as e:
+            log.err("The key of file %s is not upgraded: %s", file_id, e)
+
+    return ret
+
+
+@inlineCallbacks
+def rekey_tip_files(itip_id, source, deadline=None):
+    """
+    Upgrade the keys of the files of a report, outside of the database transaction
+
+    The files are first verified by their header: the key of the report is
+    decrypted, a hybrid decapsulation, only if the key of a file is to be
+    upgraded, and not for every report at every restart of the process.
+
+    :return: As rekey_files
+    """
+    for key in (None, source):
+        ret = yield get_tip_files(itip_id, key)
+        if ret is None:
+            return True
+
+        ret = yield deferToThread(rekey_files, *ret, deadline=deadline)
+        if ret != NEEDS_KEY:
+            break
+
+    return ret
+
+
+#
 # Tasks
 #
 def _remove_expired_tasks():
@@ -1090,9 +1357,11 @@ def _enqueue(key, task):
 @transact
 def has_work(session, tid, user_id=None, itip_id=None):
     """
-    Return True if reports accessible by a user or by a whistleblower are to be upgraded
+    Return True if reports accessible by a user or by a whistleblower are to
+    be upgraded or have files to be verified
     """
-    return bool(db_get_tip_ids_to_rekey(session, tid, user_id, itip_id))
+    return bool(db_get_tip_ids_to_rekey(session, tid, user_id, itip_id)) or \
+        bool(db_get_tips_with_files(session, tid, user_id, itip_id))
 
 
 @inlineCallbacks
@@ -1161,6 +1430,10 @@ def enqueue_whistleblower(tid, itip_id, wb_cc):
         log.err("Unable to enqueue the upgrade of the encryption of tip %s: %s", itip_id, e)
 
 
+# The result of a step interrupted by the deadline, resumed by the following run
+INTERRUPTED = 'interrupted'
+
+
 def _pause():
     return deferLater(reactor, STEP_PAUSE, lambda: None)
 
@@ -1186,7 +1459,8 @@ def _for_each_tip(task, step, ids, deadline):
 
         done.add((name, itip_id))
 
-        yield function(itip_id)
+        if (yield function(itip_id)) == INTERRUPTED:
+            done.discard((name, itip_id))
 
         yield _pause()
 
@@ -1220,6 +1494,19 @@ def _rekey_tip(itip_id, source):
     except Exception as e:
         _tip_failed(itip_id, source, e)
         log.err("Unable to upgrade the encryption of tip %s: %s", itip_id, e)
+
+
+@inlineCallbacks
+def _rekey_files_of_tip(itip_id, source, deadline=None):
+    try:
+        ret = yield rekey_tip_files(itip_id, source, deadline)
+        if ret is True:
+            files_done.add(itip_id)
+
+        return ret
+    except Exception as e:
+        _tip_failed(itip_id, source, e)
+        log.err("Unable to upgrade the keys of the files of tip %s: %s", itip_id, e)
 
 
 @inlineCallbacks
@@ -1280,7 +1567,11 @@ def process_task(task, deadline):
         filters = {'user_id': task['id']}
 
     ids = yield get_tips_to_rekey(task['tid'], **filters)
-    return (yield _for_each_tip(task, ('tips', lambda itip_id: _rekey_tip(itip_id, source)), ids, deadline))
+    if not (yield _for_each_tip(task, ('tips', lambda itip_id: _rekey_tip(itip_id, source)), ids, deadline)):
+        return False
+
+    ids = yield get_tips_with_files(task['tid'], **filters)
+    return (yield _for_each_tip(task, ('files', lambda itip_id: _rekey_files_of_tip(itip_id, source, deadline)), ids, deadline))
 
 
 @inlineCallbacks

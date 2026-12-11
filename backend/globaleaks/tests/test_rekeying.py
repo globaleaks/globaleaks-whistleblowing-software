@@ -1448,6 +1448,8 @@ class TestReportsRekeying(RekeyingTestCase):
         self.assertEqual(GCE.asymmetric_decrypt_b64(sessions['receiver1'].cc, rtips[0].crypto_tip_prv_key), tip_prv_key)
 
         # Nothing is left to be done for the whistleblower
+        self.patch(rekeying, 'FILES_MIN_AGE', 0)
+        yield self.rekey_whistleblower(session.user_id, session.cc)
         self.assertFalse((yield rekeying.has_work(1, itip_id=session.user_id)))
 
     @transact
@@ -1650,9 +1652,109 @@ class TestReportsRekeying(RekeyingTestCase):
         self.assertIn(b'receiver comment', plaintexts)
 
     @inlineCallbacks
+    def test_interrupted_step_is_resumed(self):
+        """A step interrupted by the deadline is resumed by the following run, the others are not repeated"""
+        calls = []
+
+        def step(itip_id):
+            calls.append(itip_id)
+            return succeed(rekeying.INTERRUPTED if itip_id == 'a' and calls.count('a') == 1 else False)
+
+        task = {}
+        for _ in range(3):
+            yield rekeying._for_each_tip(task, ('files', step), ['a', 'b'], time.monotonic() + 3600)
+
+        self.assertEqual(calls, ['a', 'b', 'a'])
+
+    @inlineCallbacks
+    def test_files_key_upgrade(self):
+        """
+        The keys of the files written before the upgrade of the key of their
+        report are upgraded without rewriting the files
+        """
+        # The files that may still be written are left untouched
+        session, _, _ = yield self.upgrade_reports()
+        self.assertFalse(rekeying.files_done)
+        for path, (_, _, raw) in self.reports['files'].items():
+            self.assertEqual(raw_file(path), raw)
+
+        self.patch(rekeying, 'FILES_MIN_AGE', 0)
+        yield self.rekey(self.dummyReceiver_1['id'], session.cc)
+
+        reports = yield self.take_reports_snapshot(session.cc)
+        self.assertEqual(set(reports['files']), set(self.reports['files']))
+        for path, (itip_id, plaintext, raw) in self.reports['files'].items():
+            self.assertEqual(reports['files'][path][1], plaintext)
+            self.assertEqual(len(reports['files'][path][2]), len(raw) + crypto.STREAM_TRAILER_SIZE)
+            self.assertIn(itip_id, rekeying.files_done)
+
+            # Not readable anymore with the X25519 key alone
+            self.assertRaises(CryptoError, read_file, path, self.reports['tips'][itip_id])
+
+        # The reports are verified once
+        self.assertEqual((yield rekeying.get_tips_with_files(1, user_id=self.dummyReceiver_1['id'])), [])
+        self.assertFalse((yield rekeying.has_work(1, user_id=self.dummyReceiver_1['id'])))
+
+        # After a restart the files are verified again and not modified, also
+        # just after their upgrade, that writes them
+        rekeying.reset_state()
+        self.patch(rekeying, 'FILES_MIN_AGE', 3600)
+        yield self.rekey(self.dummyReceiver_1['id'], session.cc)
+        self.assertTrue(rekeying.files_done)
+        for path, value in reports['files'].items():
+            self.assertEqual(raw_file(path), value[2])
+
+    def test_files_not_upgradable(self):
+        """
+        The files not yet stored or too recent are waited for, the files not
+        encrypted with the key of the report are left untouched
+        """
+        tip_prv_key = GCE.upgrade_private_key(self.legacy_prv_key, content_key=True)
+        tip_pub_key = GCE.get_public_key(tip_prv_key)
+        _, other_pub_key = helpers.GCE_orig_generate_keypair(pq=False)
+
+        path = os.path.join(Settings.attachments_path, 'other')
+        with GCE.streaming_encryption_open('ENCRYPT', other_pub_key, path) as f:
+            f.encrypt_chunk(b'data', 1)
+        raw = raw_file(path)
+
+        self.assertFalse(rekeying.rekey_files(tip_prv_key, tip_pub_key, ['missing'], []))
+        self.assertFalse(rekeying.rekey_files(tip_prv_key, tip_pub_key, ['missing'], [], recent={'missing'}))
+
+        # A file never stored (e.g. a failed delivery) does not keep the report pending
+        self.assertTrue(rekeying.rekey_files(tip_prv_key, tip_pub_key, ['missing'], [], recent=set()))
+        self.assertTrue(rekeying.rekey_files(tip_prv_key, tip_pub_key, [], ['missing']))
+        self.assertFalse(rekeying.rekey_files(tip_prv_key, tip_pub_key, ['other'], []))
+
+        self.patch(rekeying, 'FILES_MIN_AGE', 0)
+        self.assertEqual(rekeying.rekey_files(tip_prv_key, tip_pub_key, ['other'], [], deadline=time.monotonic()),
+                         rekeying.INTERRUPTED)
+        self.assertTrue(rekeying.rekey_files(tip_prv_key, tip_pub_key, ['other'], []))
+        self.assertEqual(raw_file(path), raw)
+
+        # Without the key of the report: the missing files are waited for
+        # as with it, the key of a file encrypted for an X25519 key requires it
+        self.assertFalse(rekeying.rekey_files(None, None, ['missing'], []))
+        self.assertTrue(rekeying.rekey_files(None, None, ['missing'], [], recent=set()))
+        self.assertEqual(rekeying.rekey_files(None, None, ['other'], []), rekeying.NEEDS_KEY)
+
+        # A file written for a hybrid key has no key to be upgraded
+        path = os.path.join(Settings.attachments_path, 'hybrid')
+        with GCE.streaming_encryption_open('ENCRYPT', tip_pub_key, path) as f:
+            f.encrypt_chunk(b'data', 1)
+
+        self.assertTrue(rekeying.rekey_files(None, None, ['hybrid'], []))
+
+    @inlineCallbacks
     def test_upgrade_is_incremental(self):
         """Once completed, the upgrade does not read again the content."""
         session, _, _ = yield self.upgrade_reports()
+        self.patch(rekeying, 'FILES_MIN_AGE', 0)
+        yield self.rekey(self.dummyReceiver_1['id'], session.cc)
+
+        # A new login: nothing to do, not even a task
+        yield rekeying.enqueue_user(1, self.dummyReceiver_1['id'], session.cc)
+        self.assertFalse(rekeying.queue)
 
         calls = []
         real = GCE.asymmetric_decrypt_b64
@@ -1663,13 +1765,47 @@ class TestReportsRekeying(RekeyingTestCase):
 
         self.patch(GCE, 'asymmetric_decrypt_b64', asymmetric_decrypt_b64)
 
-        # A new login, also after a restart: nothing to do, not even a task
-        for _ in range(2):
-            yield rekeying.enqueue_user(1, self.dummyReceiver_1['id'], session.cc)
-            self.assertFalse(rekeying.queue)
-            rekeying.reset_state()
-
+        # After a restart only the files are verified again, by their
+        # header: the keys of their reports are not decrypted
+        rekeying.reset_state()
+        yield self.rekey(self.dummyReceiver_1['id'], session.cc)
         self.assertEqual(calls, [])
+        self.assertEqual(rekeying.files_done, {itip_id for itip_id, _, _ in self.reports['files'].values()})
+        yield rekeying.enqueue_user(1, self.dummyReceiver_1['id'], session.cc)
+        self.assertFalse(rekeying.queue)
+
+    def test_files_in_use_are_waited_for(self):
+        """
+        The keys of the files of a report being read are not upgraded until
+        the reading is complete
+        """
+        tip_prv_key = GCE.upgrade_private_key(self.legacy_prv_key, content_key=True)
+        tip_pub_key = GCE.get_public_key(tip_prv_key)
+
+        path = os.path.join(Settings.attachments_path, 'used')
+        with GCE.streaming_encryption_open('ENCRYPT', GCE.get_public_key(self.legacy_prv_key), path) as f:
+            f.encrypt_chunk(b'data', 1)
+        raw = raw_file(path)
+        self.patch(rekeying, 'FILES_MIN_AGE', 0)
+
+        # Declared twice by a reader, as by a retried transaction
+        rekeying.use_tip_files('itip', 'reader1')
+        rekeying.use_tip_files('itip', 'reader1')
+        rekeying.use_tip_files('itip', 'reader2')
+        rekeying.release_tip_files('other reader')
+        self.assertFalse(rekeying.rekey_files(tip_prv_key, tip_pub_key, ['used'], [], 'itip'))
+        rekeying.release_tip_files('reader1')
+        self.assertFalse(rekeying.rekey_files(tip_prv_key, tip_pub_key, ['used'], [], 'itip'))
+        self.assertEqual(raw_file(path), raw)
+
+        rekeying.release_tip_files('reader2')
+        self.assertFalse(rekeying.files_in_use)
+        self.assertEqual(rekeying.rekey_files(None, None, ['used'], [], 'itip'), rekeying.NEEDS_KEY)
+        self.assertTrue(rekeying.rekey_files(tip_prv_key, tip_pub_key, ['used'], [], 'itip'))
+        self.assertEqual(len(raw_file(path)), len(raw) + crypto.STREAM_TRAILER_SIZE)
+
+        # Once upgraded, the header of the file tells it without the key
+        self.assertTrue(rekeying.rekey_files(None, None, ['used'], [], 'itip'))
 
     @inlineCallbacks
     def test_reports_not_accessible_are_not_retried(self):
@@ -1705,6 +1841,7 @@ class TestReportsRekeying(RekeyingTestCase):
             return real(itip_id, source)
 
         self.patch(rekeying, 'prepare_tip_rekey', prepare_tip_rekey)
+        self.patch(rekeying, 'FILES_MIN_AGE', 0)
 
         yield self.rekey(receiver_id, session.cc)
         for itip in (yield self.get_itips()):
@@ -1904,7 +2041,12 @@ class TestReportsRekeying(RekeyingTestCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual(list(rekeying.queue), [('user', receiver_id)])
 
+        # The upgrade of a report gives them its files to verify
         rekeying.queue.clear()
+        yield rekeying.enqueue_whistleblower(1, 'other', wb_cc)
+        self.assertIn('other', rekeying.idle[1])
+        yield rekeying.rekey_tip(itip_id, ('whistleblower', wb_cc))
+        self.assertNotIn(1, rekeying.idle)
 
         # A holder looked up while the holders of its tenant are forgotten is not remembered
         def has_work_meanwhile(*args, **kwargs):
@@ -1928,15 +2070,10 @@ class TestReportsRekeying(RekeyingTestCase):
 
     @transact
     def get_query_plans(self, session, user_id, itip_id):
-        ITip = models.InternalTip
-        files = session.query(ITip.id).filter(rekeying._sql_tid(1, user_id),
-                                              ITip.id.in_(session.query(models.ReceiverTip.internaltip_id)
-                                                                 .filter(models.ReceiverTip.receiver_id == user_id)))
-
         ret = []
         for query in [rekeying.db_get_tips_to_rekey(session, 1, user_id=user_id),
                       rekeying.db_get_tips_to_rekey(session, 1, itip_id=itip_id),
-                      files]:
+                      rekeying.db_query_tips_with_files(session, 1, user_id=user_id)]:
             sql = str(query.statement.compile(session.get_bind(), compile_kwargs={'literal_binds': True}))
             ret.append(' / '.join(x[3] for x in session.execute(text('EXPLAIN QUERY PLAN ' + sql))))
 
