@@ -1,7 +1,8 @@
 from twisted.internet.defer import inlineCallbacks
 
-from globaleaks import models
+from globaleaks import db, models
 from globaleaks.handlers import auth
+from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.user import UserInstance
 from globaleaks.handlers.whistleblower.wbtip import WBTipInstance
 from globaleaks.orm import transact
@@ -123,6 +124,174 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
         self.assertTrue('redirect' in response)
 
     @inlineCallbacks
+    def switch_tenant(self):
+        """
+        Login on the root tenant and open a session on the tenant 2
+
+        :return: A tuple (id of the session on the root tenant, id of the session on the tenant 2)
+        """
+        handler = self.request({
+            'tid': 1,
+            'username': 'admin',
+            'password': helpers.VALID_KEY,
+            'authcode': ''
+        })
+
+        parent_id = (yield handler.post())['id']
+
+        handler = self.request({}, headers={'x-session': parent_id}, handler_cls=auth.TenantAuthSwitchHandler)
+        child_id = (yield handler.get(2))['redirect'].split('token=')[1]
+
+        self.assertEqual(Sessions.get(child_id).tid, 2)
+
+        return parent_id, child_id
+
+    @inlineCallbacks
+    def test_switched_session_ends_with_its_parent(self):
+        # Logout or revocation of the session on the root tenant
+        for end in (lambda parent_id: Sessions.__delitem__(Sessions.get(parent_id).id),
+                    lambda parent_id: Sessions.revoke(1, Sessions.get(parent_id).user_id)):
+            parent_id, child_id = yield self.switch_tenant()
+            end(parent_id)
+            self.assertIsNone(Sessions.get(parent_id))
+            self.assertIsNone(Sessions.get(child_id))
+
+        # Also after the login with the token of the redirect, regenerating the session
+        parent_id, child_id = yield self.switch_tenant()
+        child = Sessions.regenerate(Sessions.get(child_id))
+        self.assertIsNone(Sessions.get(child_id))
+        self.assertIsNotNone(Sessions.get(child.id))
+        del Sessions[Sessions.get(parent_id).id]
+        self.assertIsNone(Sessions.get(child.id))
+
+        # A session is not opened, nor regenerated, from a session ended
+        # meanwhile (e.g. revoked by another thread): it would not end with it
+        parent_id, child_id = yield self.switch_tenant()
+        child = Sessions.get(child_id)
+        parent = Sessions.get(parent_id)
+        dict.__delitem__(Sessions, parent.id)
+        self.assertRaises(errors.InvalidAuthentication, Sessions.regenerate, child)
+        self.assertRaises(errors.InvalidAuthentication, Sessions.new, 2, parent.user_id, 1, 'admin', parent=parent.id)
+
+        # The end of the session on the tenant 2 leaves the other
+        parent_id, child_id = yield self.switch_tenant()
+        del Sessions[Sessions.get(child_id).id]
+        self.assertIsNotNone(Sessions.get(parent_id))
+
+    @inlineCallbacks
+    def test_failed_confirmations_end_the_parent_session(self):
+        """
+        The failed confirmations exhausting the budget of a session opened on
+        another tenant end the session it has been opened from, which would
+        open new sessions with a new budget
+        """
+        parent_id, child_id = yield self.switch_tenant()
+
+        handler = self.request({}, tid=2, headers={'x-session': child_id, 'x-confirmation': b'MDAwMDAw'},
+                               handler_cls=auth.SessionHandler)
+
+        for _ in range(5):
+            self.assertRaises((errors.InvalidAuthentication, errors.InvalidTwoFactorAuthCode),
+                              BaseHandler.real_check_confirmation, handler)
+
+        self.assertIsNone(Sessions.get(child_id))
+        self.assertIsNone(Sessions.get(parent_id))
+
+    @inlineCallbacks
+    def test_failed_confirmations_are_counted_across_the_sessions_opened_again(self):
+        """
+        The budget of the failed confirmations is not renewed by opening again
+        the session on the other tenant
+        """
+        parent_id, child_id = yield self.switch_tenant()
+
+        for failures in [4, 1]:
+            handler = self.request({}, tid=2, headers={'x-session': child_id, 'x-confirmation': b'MDAwMDAw'},
+                                   handler_cls=auth.SessionHandler)
+
+            for _ in range(failures):
+                try:
+                    yield BaseHandler.real_check_confirmation(handler)
+                except (errors.InvalidAuthentication, errors.InvalidTwoFactorAuthCode):
+                    pass
+
+            handler = self.request({}, headers={'x-session': parent_id}, handler_cls=auth.TenantAuthSwitchHandler)
+            if Sessions.get(parent_id) is not None:
+                child_id = (yield handler.get(2))['redirect'].split('token=')[1]
+
+        self.assertIsNone(Sessions.get(parent_id))
+
+    @inlineCallbacks
+    def test_switch_to_the_root_tenant_refused(self):
+        handler = self.request({
+            'tid': 1,
+            'username': 'admin',
+            'password': helpers.VALID_KEY,
+            'authcode': ''
+        })
+
+        parent_id = (yield handler.post())['id']
+
+        handler = self.request({}, headers={'x-session': parent_id}, handler_cls=auth.TenantAuthSwitchHandler)
+        yield self.assertFailure(handler.get(1), errors.InvalidAuthentication)
+        self.assertIsNotNone(Sessions.get(parent_id))
+
+    @inlineCallbacks
+    def test_switch_refused_if_the_session_ends_meanwhile(self):
+        """
+        A session ending while the tenant to switch to is loaded does not
+        open a session that would not end with it
+        """
+        handler = self.request({
+            'tid': 1,
+            'username': 'admin',
+            'password': helpers.VALID_KEY,
+            'authcode': ''
+        })
+
+        parent_id = (yield handler.post())['id']
+        sessions = len(Sessions)
+
+        def refresh_tenant_cache(tid=None):
+            del Sessions[Sessions.get(parent_id).id]
+            return refresh(tid)
+
+        refresh = db.refresh_tenant_cache
+        self.patch(db, 'refresh_tenant_cache', refresh_tenant_cache)
+        self.patch(State.tenants[2].cache, 'uuid', '')
+
+        handler = self.request({}, headers={'x-session': parent_id}, handler_cls=auth.TenantAuthSwitchHandler)
+        yield self.assertFailure(handler.get(2), errors.InvalidAuthentication)
+        self.assertEqual(len(Sessions), sessions - 1)
+
+    @inlineCallbacks
+    def test_switched_session_keeps_its_parent_alive(self):
+        parent_id, child_id = yield self.switch_tenant()
+
+        # The activity of the session on the tenant 2 keeps alive the session
+        # it has been opened from
+        for _ in range(3):
+            self.test_reactor.advance(Sessions.timeout - 1)
+            Sessions.reset_timeout(Sessions.get(child_id))
+
+        self.assertIsNotNone(Sessions.get(parent_id))
+        self.assertIsNotNone(Sessions.get(child_id))
+
+        # Both expire once inactive
+        self.test_reactor.advance(Sessions.timeout + 1)
+        self.assertIsNone(Sessions.get(parent_id))
+        self.assertIsNone(Sessions.get(child_id))
+
+        # The expiration of the session on the root tenant ends the other
+        parent_id, child_id = yield self.switch_tenant()
+        Sessions.reset_timeout(Sessions.get(parent_id))
+        self.test_reactor.advance(Sessions.timeout - 1)
+        Sessions.get(child_id).expireCall.reset(Sessions.timeout)
+        self.test_reactor.advance(2)
+        self.assertIsNone(Sessions.get(parent_id))
+        self.assertIsNone(Sessions.get(child_id))
+
+    @inlineCallbacks
     def test_accept_login_in_https(self):
         handler = self.request({
             'tid': 1,
@@ -170,6 +339,21 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
         yield self.assertFailure(handler.post(), errors.InvalidAuthentication)
 
         self.assertEqual((yield count_audit_entries('login_failure')), 1)
+
+    @inlineCallbacks
+    def test_invalid_login_on_another_tenant_is_recorded_in_its_audit_log(self):
+        # A login on the tenant 2 requested through the root tenant
+        for username in ('admin', 'unexistent'):
+            handler = self.request({
+                'tid': 2,
+                'username': username,
+                'password': 'INVALIDPASSWORD',
+                'authcode': '',
+            })
+
+            yield self.assertFailure(handler.post(), errors.InvalidAuthentication)
+
+        self.assertEqual((yield count_tenant_audit_entries(2, 'login_failure')), 2)
 
     @inlineCallbacks
     def test_invalid_login_of_unexistent_user_is_recorded_in_the_audit_log(self):
