@@ -118,6 +118,24 @@ class TestWBFileWorkFlow(helpers.TestHandlerWithPopulatedDB):
         yield self.assertFailure(handler.get(rfile_id), errors.ResourceNotFound)
 
     @inlineCallbacks
+    def test_upload_requires_a_valid_visibility(self):
+        # The visibility is a parameter of the upload: missing, or of a value
+        # that is not a visibility, it is refused in place of failing.
+        yield self.perform_full_submission_actions()
+
+        self._handler = rtip.ReceiverFileUpload
+        rtip_desc = (yield self.get_rtips())[0]
+
+        for visibility in ['', b'', b'invalid', b'\xff']:
+            attachment = self.get_dummy_attachment(content=file_content)
+            attachment['visibility'] = visibility
+            handler = self.request(role='receiver', user_id=self.dummyReceiver_1['id'], attachment=attachment)
+            yield self.assertFailure(handler.post(rtip_desc['id']), errors.InputValidationError)
+
+        rtip_desc = (yield self.get_rtips())[0]
+        self.assertEqual(rtip_desc['rfiles'], [])
+
+    @inlineCallbacks
     def test_upload_not_written_is_not_registered(self):
         # A file registered and not written to disk would be offered to the
         # whistleblower and never served

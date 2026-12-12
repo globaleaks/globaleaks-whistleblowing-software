@@ -721,6 +721,14 @@ def _register_rfile_on_db(session, tid, user_id, itip_id, uploaded_file, tip_key
     :param uploaded_file: A file to be attached
     :return: A descriptor of the file
     """
+    # The visibility is a parameter of the upload, missing or of any value
+    visibility = uploaded_file['visibility']
+    if isinstance(visibility, bytes):
+        visibility = visibility.decode(errors='replace')
+
+    if visibility not in ('public', 'internal', 'personal'):
+        raise errors.InputValidationError
+
     db_write_lock(session)
 
     rtip, itip = session.query(models.ReceiverTip, models.InternalTip) \
@@ -730,7 +738,7 @@ def _register_rfile_on_db(session, tid, user_id, itip_id, uploaded_file, tip_key
                                 models.InternalTip.tid == tid).one()
 
     rtip.last_access = datetime_now()
-    if uploaded_file['visibility'].decode() == 'public':
+    if visibility == 'public':
         itip.update_date = rtip.last_access
 
     if itip.crypto_tip_pub_key:
@@ -750,7 +758,7 @@ def _register_rfile_on_db(session, tid, user_id, itip_id, uploaded_file, tip_key
     new_file.content_type = uploaded_file['type']
     new_file.size = uploaded_file['size']
     new_file.internaltip_id = itip.id
-    new_file.visibility = uploaded_file['visibility']
+    new_file.visibility = visibility
 
     session.add(new_file)
 
