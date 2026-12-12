@@ -1,6 +1,6 @@
 import json
 
-from globaleaks.handlers.base import BaseHandler, content_disposition_attachment
+from globaleaks.handlers.base import BaseHandler, content_disposition_attachment, serve_file
 from globaleaks.rest.errors import FileTooBig, InputValidationError, ResourceNotFound
 from globaleaks.sessions import Sessions
 from globaleaks.tests import helpers
@@ -193,3 +193,13 @@ class TestBaseHandler(helpers.TestHandlerWithPopulatedDB):
     def test_validate_regexp_valid(self):
         self.assertTrue(BaseHandler.validate_regexp('Foca', r'\w+'))
         self.assertFalse(BaseHandler.validate_regexp('Foca', r'\d+'))
+
+
+class TestServeFile(helpers.TestGL):
+    def test_the_file_of_a_request_already_ended_is_closed(self):
+        request = helpers.forge_request()
+        request.finished = True
+
+        with open(__file__, 'rb') as fo:
+            serve_file(request, fo)
+            self.assertTrue(fo.closed)
