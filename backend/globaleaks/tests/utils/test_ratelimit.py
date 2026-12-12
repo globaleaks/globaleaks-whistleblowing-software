@@ -76,3 +76,25 @@ class RateLimitTests(unittest.TestCase):
         # Subsequent checks increment rate_limit_count
         self.assertEqual(rate_limit.check(key, limit, refill_interval), 1)
         self.assertEqual(rate_limit.check(key, limit, refill_interval), 2)
+
+    def test_counters_of_the_system_of_the_tenants_and_of_the_users_are_not_evicted(self):
+        rate_limit = RateLimit(100)
+
+        shared_keys = [b'logins_per_minute_per_system', b'logins_per_minute_per_tenant:1',
+                       b'password_resets_per_hour_per_user:x']
+
+        # The counters are exhausted
+        for key in shared_keys:
+            self.assertEqual(rate_limit.check(key, 1, 3600), 0)
+            self.assertEqual(rate_limit.check(key, 1, 3600), 1)
+
+        # More counters per session and per IP address than the ones kept
+        for i in range(200):
+            rate_limit.check(b'operations_per_hour_per_report:%d' % i, 50, 3600)
+            rate_limit.check(b'logins_per_minute_per_tenant_per_ip:1:%d' % i, 50, 60)
+
+        self.assertEqual(len(rate_limit), 100)
+
+        # The exhausted counters are not born again
+        for key in shared_keys:
+            self.assertEqual(rate_limit.check(key, 1, 3600), 2)
