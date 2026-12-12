@@ -711,9 +711,18 @@ class BaseHandler:
                 if block:
                     raise errors.ForbiddenOperation()
 
+            # An upload starts from its first chunk: any other one belongs to
+            # an upload whose file has expired, and acknowledged would let the
+            # client complete an upload of which nothing is kept
+            if chunk_number != 1:
+                raise errors.ResourceNotFound
+
             self.state.TempUploadFiles[file_id] = SecureTemporaryFile(Settings.tmp_path)
 
         f = self.state.TempUploadFiles[file_id]
+
+        # The file expires when no chunk is received for the timeout, however long the upload lasts
+        self.state.TempUploadFiles.reset_timeout(f)
 
         max_file_size = self.state.tenants[self.request.tid].cache.maximum_filesize
         max_file_size_bytes = max_file_size * 1024 * 1024

@@ -134,6 +134,13 @@ class SessionsFactory(TempDict):
             self.children.clear()
 
     def reset_timeout(self, value):
+        # The files uploaded for a report still to be sent are kept as long
+        # as the session holding them: they would otherwise expire, and be
+        # missing from the report, when its writing takes longer than their timeout
+        if value is not None:
+            for uploaded_file in value.files:
+                State.TempUploadFiles.reset_timeout(uploaded_file['body'])
+
         while value is not None:
             TempDict.reset_timeout(self, value)
             value = dict.get(self, value.parent) if value.parent else None
