@@ -4,6 +4,7 @@ from globaleaks import models
 from globaleaks.handlers.admin import submission_statuses
 from globaleaks.handlers.public import db_get_submission_status, db_get_submission_statuses
 from globaleaks.orm import tw, transact
+from globaleaks.rest import errors
 from globaleaks.tests import helpers
 
 
@@ -70,6 +71,22 @@ class SubmissionStatusCollectionDesc(helpers.TestHandlerWithPopulatedDB):
         self.assertEqual(len(check_status['substatuses']), 1)
         substatus = check_status['substatuses'].pop()
         self.assertEqual(substatus['label'], "Test1")
+
+
+    @inlineCallbacks
+    def test_put_order_elements(self):
+        ids = [x['id'] for x in (yield tw(db_get_submission_statuses, 1, 'en'))][::-1]
+
+        handler = self.request({'operation': 'order_elements', 'args': {'ids': ids}}, role='admin')
+        yield handler.put()
+
+        statuses = yield tw(db_get_submission_statuses, 1, 'en')
+        self.assertEqual([x['id'] for x in sorted(statuses, key=lambda x: x['order'])], ids)
+
+        # Each status is to be given an order, once
+        for args in ({'ids': ids[1:]}, {'ids': ids + ids[:1]}, {'ids': ['unknown']}, {'ids': [{}]}, {'ids': 'unknown'}, {'ids': None}, {}):
+            handler = self.request({'operation': 'order_elements', 'args': args}, role='admin')
+            yield self.assertFailure(handler.put(), errors.InputValidationError)
 
 
 class SubmissionStatusInstanceDesc(helpers.TestHandlerWithPopulatedDB):
@@ -185,6 +202,24 @@ class SubmissionSubStatusCollectionDesc(helpers.TestHandlerWithPopulatedDB):
         submission_status = yield tw(db_get_submission_status, 1, 'new', 'en')
         self.assertEqual(len(submission_status['substatuses']), 1)
 
+    @inlineCallbacks
+    def test_put_order_elements(self):
+        yield create_substatus(u'new')
+        yield create_substatus(u'new')
+
+        submission_status = yield tw(db_get_submission_status, 1, 'new', 'en')
+        ids = [x['id'] for x in submission_status['substatuses']][::-1]
+
+        handler = self.request({'operation': 'order_elements', 'args': {'ids': ids}}, role='admin')
+        yield handler.put(u'new')
+
+        submission_status = yield tw(db_get_submission_status, 1, 'new', 'en')
+        self.assertEqual([x['id'] for x in submission_status['substatuses']], ids)
+
+        # Each substatus is to be given an order, once
+        for args in ({'ids': ids[1:]}, {'ids': ids[:1] * len(ids)}, {'ids': ['unknown']}, {'ids': [{}]}, {'ids': 'unknown'}, {'ids': None}, {}):
+            handler = self.request({'operation': 'order_elements', 'args': args}, role='admin')
+            yield self.assertFailure(handler.put(u'new'), errors.InputValidationError)
 
 class SubmissionSubStatusInstanceDesc(helpers.TestHandlerWithPopulatedDB):
     _handler = submission_statuses.SubmissionSubStatusInstance

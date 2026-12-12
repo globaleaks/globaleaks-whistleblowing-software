@@ -1,12 +1,14 @@
 from twisted.internet.defer import inlineCallbacks
 
+from globaleaks import models
 from globaleaks.handlers import admin
 from globaleaks.handlers.admin.step import db_create_step
-from globaleaks.orm import tw
+from globaleaks.orm import transact, tw
+from globaleaks.rest import errors
 from globaleaks.tests import helpers
 
 
-class TestStepCollection(helpers.TestHandler):
+class TestStepCollection(helpers.TestHandlerWithPopulatedDB):
     _handler = admin.step.StepCollection
 
     @inlineCallbacks
@@ -20,6 +22,40 @@ class TestStepCollection(helpers.TestHandler):
         response = yield handler.post()
         self.assertIn('id', response)
         self.assertNotEqual(response.get('questionnaire_id'), None)
+
+    @inlineCallbacks
+    def test_put_order_elements(self):
+        steps = []
+        for _ in range(2):
+            step = helpers.get_dummy_step()
+            step['questionnaire_id'] = self.dummyQuestionnaire['id']
+            step = yield tw(db_create_step, 1, step, 'en')
+            steps.append(step['id'])
+
+        @transact
+        def get_steps(session):
+            return [x[0] for x in session.query(models.Step.id)
+                                         .filter(models.Step.questionnaire_id == self.dummyQuestionnaire['id'])
+                                         .order_by(models.Step.order)]
+
+        ids = (yield get_steps())[::-1]
+        self.assertTrue(set(steps).issubset(ids))
+
+        args = {'questionnaire_id': self.dummyQuestionnaire['id'], 'ids': ids}
+        handler = self.request({'operation': 'order_elements', 'args': args}, role='admin')
+        yield handler.put()
+
+        self.assertEqual((yield get_steps()), ids)
+
+        # Each step is to be given an order, once
+        for invalid in (ids[1:], ids[:1] * len(ids), ['unknown'] * len(ids), [{}] * len(ids), 'unknown', None):
+            args = {'questionnaire_id': self.dummyQuestionnaire['id'], 'ids': invalid}
+            handler = self.request({'operation': 'order_elements', 'args': args}, role='admin')
+            yield self.assertFailure(handler.put(), errors.InputValidationError)
+
+        for args in ({}, {'ids': ids}, {'questionnaire_id': {}, 'ids': ids}):
+            handler = self.request({'operation': 'order_elements', 'args': args}, role='admin')
+            yield self.assertFailure(handler.put(), errors.InputValidationError)
 
 
 class TestStepInstance(helpers.TestHandler):

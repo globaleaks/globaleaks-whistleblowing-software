@@ -8,6 +8,7 @@ from sqlalchemy.sql.expression import func, and_, or_
 from globaleaks import models
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.orm import transact
+from globaleaks.rest import errors
 from globaleaks.utils.crypto import GCE
 
 import globaleaks.handlers.recipient.export
@@ -15,6 +16,22 @@ import globaleaks.handlers.recipient.insertion
 
 from globaleaks.handlers.recipient.rtip import db_user_can_bypass_masking, redact_answers
 from globaleaks.handlers.whistleblower.submission import index_answers
+
+
+def get_timestamp_arg(args, name, default):
+    """
+    Return the date of a timestamp in seconds passed as argument of a request
+
+    :param args: The arguments of the request
+    :param name: The name of the argument
+    :param default: The value used when the argument is missing
+    :return: A datetime
+    """
+    try:
+        return datetime.fromtimestamp(int(args.get(name, [default])[0]))
+    except (ValueError, OverflowError, OSError):
+        # What is not a number or is not a date is an error of who sends it
+        raise errors.InputValidationError
 
 
 @transact
@@ -35,8 +52,8 @@ def get_receivertips(session, tid, receiver_id, user_key, language, args=None):
     # The key of the user is deserialized once for all its reports
     decrypt = GCE.asymmetric_decryptor_b64(user_key) if user_key else None
 
-    updated_after = datetime.fromtimestamp(int(args.get(b'updated_after', [b'0'])[0]))
-    updated_before = datetime.fromtimestamp(int(args.get(b'updated_before', [b'32503680000'])[0]))
+    updated_after = get_timestamp_arg(args, b'updated_after', b'0')
+    updated_before = get_timestamp_arg(args, b'updated_before', b'32503680000')
 
     # Retrieve all channels that include this recipient, but only if
     # the recipients of those channels are not selectable.

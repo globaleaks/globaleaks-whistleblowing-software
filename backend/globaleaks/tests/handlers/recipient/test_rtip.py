@@ -103,6 +103,21 @@ class TestRTipInstance(helpers.TestHandlerWithPopulatedDB):
             self.assertTrue(rtip_desc['expiration_date'] == self.one_year_from_now_datetime)
 
     @inlineCallbacks
+    def test_operations_refuse_invalid_values(self):
+        rtip_desc = (yield self.get_rtips())[0]
+
+        operations = [('postpone', {'value': value}) for value in ('x', 1e30, -1e30, float('nan'), None, [1], {}, True)]
+        operations += [('postpone', {})]
+        operations += [('set_reminder', {'value': value}) for value in ('x', -1e30, float('nan'), None, [1], {}, True)]
+        operations += [('set', {'key': key, 'value': value}) for key in ('important', 'enable_notifications') for value in ({}, [1], 'x', 1, None)]
+        operations += [('set', {'key': 'label', 'value': value}) for value in ({}, [1], 1, True, None)]
+        operations += [('set', {'key': 'label'}), ('set', {'key': []})]
+
+        for operation, args in operations:
+            handler = self.request({'operation': operation, 'args': args}, role='receiver', user_id=rtip_desc['receiver_id'])
+            yield self.assertFailure(handler.put(rtip_desc['id']), errors.InputValidationError)
+
+    @inlineCallbacks
     def test_postpone_of_reports_with_no_expiration(self):
         yield self.set_itips_expiration(datetime_never())
 

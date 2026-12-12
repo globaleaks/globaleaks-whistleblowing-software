@@ -938,6 +938,28 @@ def db_delete_itip(session, itip_id):
     db_del(session, models.InternalTip, models.InternalTip.id == itip_id)
 
 
+def datetime_from_timestamp_ms(value, maximum=None):
+    """
+    Return the date of a timestamp in milliseconds sent with a request
+
+    :param value: The value sent with the request
+    :param maximum: The timestamp in seconds that longer ones are limited to
+    :return: A datetime
+    """
+    # What is not a number or is not a date is an error of who sends it
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise errors.InputValidationError
+
+    try:
+        value = value / 1000
+        if maximum is not None:
+            value = min(value, maximum)
+
+        return datetime.fromtimestamp(value)
+    except (ValueError, OverflowError, OSError):
+        raise errors.InputValidationError
+
+
 def db_postpone_expiration(session, itip, expiration_date):
     """
     Transaction for postponing the expiration of a submission
@@ -948,8 +970,7 @@ def db_postpone_expiration(session, itip, expiration_date):
     """
     policy = db_get_ttl(session, models.Context, itip.context_id)
 
-    expiration_date = expiration_date / 1000
-    expiration_date = datetime.fromtimestamp(expiration_date)
+    expiration_date = datetime_from_timestamp_ms(expiration_date)
 
     # Enable to anticipate but not before 90 days since current day
     min_date = time.time() + 90 * 86400
@@ -987,11 +1008,7 @@ def db_set_reminder(session, itip, reminder_date):
     :param itip: A submission model to be postponed
     :param reminder_date: The date timestamp to be set in milliseconds
     """
-    reminder_date = reminder_date / 1000
-    reminder_date = min(reminder_date, 32503680000)
-    reminder_date = datetime.fromtimestamp(reminder_date)
-
-    itip.reminder_date = reminder_date
+    itip.reminder_date = datetime_from_timestamp_ms(reminder_date, 32503680000)
 
 
 @transact
@@ -1678,8 +1695,16 @@ class RTipInstance(OperationHandler):
         }
 
     def set_tip_val(self, req_args, itip_id, *args, **kwargs):
-        value = req_args['value']
-        key = req_args['key']
+        value = req_args.get('value')
+        key = req_args.get('key')
+
+        if not isinstance(key, str):
+            raise errors.InputValidationError
+
+        # The value is written as it is in the column of the key
+        if key in ['enable_notifications', 'important', 'label'] and \
+                not isinstance(value, str if key == 'label' else bool):
+            raise errors.InputValidationError
 
         if key == 'enable_notifications':
             return set_receivertip_variable(self.request.tid, self.session.user_id, itip_id, key, value)
@@ -1699,13 +1724,13 @@ class RTipInstance(OperationHandler):
         return transfer_tip_access(self.request.tid, self.session.user_id, self.session.cc, itip_id, req_args['receiver'])
 
     def postpone_expiration(self, req_args, itip_id, *args, **kwargs):
-        return postpone_expiration(self.request.tid, self.session.user_id, itip_id, req_args['value'])
+        return postpone_expiration(self.request.tid, self.session.user_id, itip_id, req_args.get('value'))
 
     def reset_expiration(self, req_args, itip_id, *args, **kwargs):
         return reset_expiration(self.request.tid, self.session.user_id, itip_id)
 
     def set_reminder(self, req_args, itip_id, *args, **kwargs):
-        return set_reminder(self.request.tid, self.session.user_id, itip_id, req_args['value'])
+        return set_reminder(self.request.tid, self.session.user_id, itip_id, req_args.get('value'))
 
     def update_submission_status(self, req_args, rtip_id, *args, **kwargs):
         return update_tip_submission_status(self.request.tid, self.session.user_id, rtip_id,

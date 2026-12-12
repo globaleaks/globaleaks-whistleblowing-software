@@ -90,16 +90,22 @@ def db_delete_step(session, tid, step_id):
 
 @transact
 def order_elements(session, handler, req_args, *args, **kwargs):
+    questionnaire_id = req_args.get('questionnaire_id')
+    ids = req_args.get('ids')
+
+    if not isinstance(questionnaire_id, str) or not isinstance(ids, list):
+        raise errors.InputValidationError
+
     steps = session.query(models.Step) \
-                   .filter(models.Step.questionnaire_id == req_args['questionnaire_id'],
-                           models.Questionnaire.id == req_args['questionnaire_id'],
+                   .filter(models.Step.questionnaire_id == questionnaire_id,
+                           models.Questionnaire.id == questionnaire_id,
                            models.Questionnaire.tid == handler.request.tid)
 
     id_dict = {step.id: step for step in steps}
-    ids = req_args['ids']
 
-    if len(ids) != len(id_dict) and set(ids) != set(id_dict):
-        raise errors.InputValidationError('list does not contain all context ids')
+    # Each step of the questionnaire is given an order, once
+    if not isinstance(ids, list) or any(not isinstance(x, str) for x in ids) or sorted(ids) != sorted(id_dict):
+        raise errors.InputValidationError
 
     for i, step_id in enumerate(ids):
         id_dict[step_id].order = i
