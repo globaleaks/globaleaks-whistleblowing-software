@@ -2,6 +2,8 @@ from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import __version__
 from globaleaks.handlers.admin import node
+from globaleaks.models.config import db_get_config_variable, db_set_config_variable
+from globaleaks.orm import tw
 from globaleaks.rest.errors import InputValidationError
 from globaleaks.tests import helpers
 
@@ -56,3 +58,22 @@ class TestNodeInstance(helpers.TestHandlerWithPopulatedDB):
         resp = yield handler.put()
 
         self.assertNotEqual('version', resp['version'])
+
+    @inlineCallbacks
+    def test_put_changes_the_mode_and_the_signup_only_on_the_root_tenant(self):
+        # The mode of a secondary tenant is changed only through the management
+        # of the tenants, and the signup is a setting of the root tenant
+        initial = {'mode': 'demo', 'enable_signup': False, 'rootdomain': ''}
+        sent = {'mode': 'default', 'enable_signup': True, 'rootdomain': 'example.org'}
+
+        for tid in (1, 2):
+            for var, value in initial.items():
+                yield tw(db_set_config_variable, tid, var, value)
+
+            self.dummyNode.update(sent, maximum_filesize=100)
+            yield self.request(self.dummyNode, tid=tid, role='admin').put()
+
+            for var in initial:
+                self.assertEqual((yield tw(db_get_config_variable, tid, var)), sent[var] if tid == 1 else initial[var])
+
+            self.assertEqual((yield tw(db_get_config_variable, tid, 'maximum_filesize')), 100)
