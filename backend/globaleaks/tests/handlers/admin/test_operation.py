@@ -220,6 +220,31 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         yield self.assertFailure(handler.put(), errors.ForbiddenOperation)
         self.assertEqual((yield tw(db_get_config_variable, 1, 'crypto_escrow_pub_key')), '')
 
+    @defer.inlineCallbacks
+    def test_admin_credentials_operations_refused_without_a_recoverable_key(self):
+        # Refused, and not failing, when the key of the user cannot be
+        # recovered: its escrow backup is missing, or the session of the
+        # operator holds a key that no longer opens its escrow key
+        def clear_escrow_backups(session):
+            session.query(models.User).filter(models.User.id == self.dummyReceiver_1['id']).update(
+                {'crypto_escrow_bkp1_key': '', 'crypto_escrow_bkp2_key': ''}, synchronize_session=False)
+
+        operations = [('set_user_password', {'user_id': self.dummyReceiver_1['id'], 'password': helpers.VALID_KEY}),
+                      ('send_password_reset_email', {'value': self.dummyReceiver_1['id']})]
+
+        for operation, args in operations:
+            handler = self.request({'operation': operation, 'args': args}, role='admin',
+                                   headers={'x-confirmation': helpers.VALID_CONFIRMATION})
+            handler.session.cc = helpers.GCE_orig_generate_keypair()[0]
+            yield self.assertFailure(handler.put(), errors.ForbiddenOperation)
+
+        yield tw(clear_escrow_backups)
+
+        for operation, args in operations:
+            handler = self.request({'operation': operation, 'args': args}, role='admin',
+                                   headers={'x-confirmation': helpers.VALID_CONFIRMATION})
+            yield self.assertFailure(handler.put(), errors.ForbiddenOperation)
+
     @transact
     def admin_of_the_tenant(self, session, tid):
         return session.query(models.User.id).filter(models.User.tid == tid, models.User.role == 'admin').first()[0]
