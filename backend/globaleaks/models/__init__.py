@@ -242,7 +242,7 @@ class _Comment(Model):
     author_id = Column(UnicodeText(36))
     content = Column(UnicodeText, nullable=False)
     visibility = Column(Enum(EnumVisibility), default='public', nullable=False)
-    new = Column(Boolean, default=True, nullable=False)
+    new = Column(Boolean, default=True, nullable=False, index=True)
 
     @declared_attr
     def __table_args__(self):
@@ -604,7 +604,7 @@ class _InternalFile(Model):
     name = Column(UnicodeText, nullable=False)
     content_type = Column(JSON, default='', nullable=False)
     size = Column(JSON, default='', nullable=False)
-    new = Column(Boolean, default=True, nullable=False)
+    new = Column(Boolean, default=True, nullable=False, index=True)
     reference_id = Column(UnicodeText(36), default='', nullable=False)
 
     @declared_attr
@@ -747,7 +747,7 @@ class _WhistleblowerFile(Model):
     internalfile_id = Column(UnicodeText(36), nullable=False, index=True)
     receivertip_id = Column(UnicodeText(36), nullable=False, index=True)
     access_date = Column(DateTime, default=datetime_null, nullable=False)
-    new = Column(Boolean, default=True, nullable=False)
+    new = Column(Boolean, default=True, nullable=False, index=True)
 
     @declared_attr
     def __table_args__(self):
@@ -769,7 +769,7 @@ class _ReceiverTip(Model):
     access_date = Column(DateTime, default=datetime_null, nullable=False)
     last_access = Column(DateTime, default=datetime_null, nullable=False)
     last_notification = Column(DateTime, default=datetime_null, nullable=False)
-    new = Column(Boolean, default=True, nullable=False)
+    new = Column(Boolean, default=True, nullable=False, index=True)
     enable_notifications = Column(Boolean, default=True, nullable=False)
     crypto_tip_prv_key = Column(UnicodeText(84), default='', nullable=False)
     deprecated_crypto_files_prv_key = Column(UnicodeText(84), default='', nullable=False)
@@ -1042,7 +1042,7 @@ class _ReceiverFile(Model):
     access_date = Column(DateTime, default=datetime_null, nullable=False)
     description = Column(UnicodeText, default="", nullable=False)
     visibility = Column(Enum(EnumVisibility), default='public', nullable=False)
-    new = Column(Boolean, default=True, nullable=False)
+    new = Column(Boolean, default=True, nullable=False, index=True)
 
     @declared_attr
     def __table_args__(self):

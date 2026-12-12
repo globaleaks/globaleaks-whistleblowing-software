@@ -9,10 +9,15 @@ import os
 import shutil
 import sqlite3
 
+from sqlalchemy import create_engine, event
+from sqlalchemy.engine import Engine
+from twisted.internet.defer import inlineCallbacks
 from twisted.trial import unittest
 
 from globaleaks import DATABASE_VERSION, FIRST_DATABASE_VERSION_SUPPORTED
 from globaleaks.db import get_db_file, update_db
+from globaleaks.jobs.delivery import file_delivery
+from globaleaks.models import Base
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
 
@@ -69,3 +74,27 @@ path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'db', 'populate
 
 for i in range(FIRST_DATABASE_VERSION_SUPPORTED, DATABASE_VERSION + 1):
     setattr(TestMigrationRoutines, "test_db_migration_%d" % i, test(path, i))
+
+
+class TestIndexes(helpers.TestGL):
+    @inlineCallbacks
+    def test_the_jobs_look_for_the_rows_to_deliver_through_the_indexes(self):
+        # The indexes are created with the tables, on a new database: the
+        # one archived for the tests is older than them
+        statements = []
+
+        def record(conn, cursor, statement, parameters, context, executemany):
+            statements.append((statement, parameters))
+
+        event.listen(Engine, 'before_cursor_execute', record)
+        self.addCleanup(event.remove, Engine, 'before_cursor_execute', record)
+        yield file_delivery()
+
+        statement, parameters = [x for x in statements if 'FROM internalfile' in x[0]][0]
+
+        engine = create_engine('sqlite://')
+        Base.metadata.create_all(engine)
+        with engine.connect() as conn:
+            plan = ' '.join(row[-1] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + statement, parameters))
+
+        self.assertIn('ix_internalfile_new', plan)
