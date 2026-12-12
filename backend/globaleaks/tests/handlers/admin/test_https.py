@@ -131,6 +131,28 @@ class TestFileHandler(helpers.TestHandler):
         yield self.get_and_check(n, False)
 
 
+class TestTLSConfigs(helpers.TestGLWithPopulatedDB):
+    @inlineCallbacks
+    def test_configs_of_all_the_tenants(self):
+        """
+        The configurations loaded all together at the startup are the ones
+        loaded tenant by tenant
+        """
+        yield tw(config.db_set_config_variable, 1, 'https_enabled', True)
+        yield tw(config.db_set_config_variable, 1, 'hostname', 'www.globaleaks.org')
+
+        configs = yield tw(https.db_load_tls_configs)
+
+        self.assertEqual([c['tid'] for c in configs], sorted(State.tenants))
+        self.assertTrue(len(configs) > 1)
+
+        for c in configs:
+            self.assertEqual(c, (yield tw(https.db_load_tls_config, c['tid'])))
+
+        self.assertEqual(configs[0]['hostname'], 'www.globaleaks.org')
+        self.assertEqual(configs[1]['hostname'], '127.0.0.1')
+
+
 class TestConfigHandler(helpers.TestHandler):
     _handler = https.ConfigHandler
 
