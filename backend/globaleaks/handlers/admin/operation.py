@@ -1,6 +1,7 @@
 import contextlib
 import os
 from nacl.encoding import Base64Encoder
+from nacl.exceptions import CryptoError
 from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
@@ -305,6 +306,29 @@ def reset_templates(session, tid, user_id):
     db_log(session, tid=tid, type='reset_templates', user_id=user_id)
 
 
+def db_get_user_escrow_cc(session, user_session, user):
+    """
+    Return the key of the user recovered with the escrow key of the operator
+
+    Refused, instead of failing, where the key cannot be recovered: e.g. no
+    escrow backup yet, written at the next login of the user, or a session
+    opened before the key of the operator was upgraded
+    """
+    try:
+        crypto_escrow_prv_key = db_get_session_escrow_key(session, user_session)
+
+        if user_session.user_tid == 1:
+            user_cc = GCE.asymmetric_decrypt_b64(crypto_escrow_prv_key, user.crypto_escrow_bkp1_key)
+        else:
+            user_cc = GCE.asymmetric_decrypt_b64(crypto_escrow_prv_key, user.crypto_escrow_bkp2_key)
+
+        db_check_escrow_backup(user, user_cc)
+    except (CryptoError, ValueError):
+        raise errors.ForbiddenOperation
+
+    return user_cc
+
+
 def db_set_user_password(session, tid, user_session, user_id, key):
     user = db_get_user(session, tid, user_id)
 
@@ -319,14 +343,7 @@ def db_set_user_password(session, tid, user_session, user_id, key):
     key = Base64Encoder.decode(key.encode())
 
     if user.crypto_pub_key and user_session.ek:
-        crypto_escrow_prv_key = db_get_session_escrow_key(session, user_session)
-
-        if user_session.user_tid == 1:
-            user_cc = GCE.asymmetric_decrypt_b64(crypto_escrow_prv_key, user.crypto_escrow_bkp1_key)
-        else:
-            user_cc = GCE.asymmetric_decrypt_b64(crypto_escrow_prv_key, user.crypto_escrow_bkp2_key)
-
-        db_check_escrow_backup(user, user_cc)
+        user_cc = db_get_user_escrow_cc(session, user_session, user)
 
         user.crypto_prv_key = GCE.symmetric_encrypt_b64(key, user_cc)
 
@@ -351,14 +368,7 @@ def set_user_password(session, tid, user_session, user_id, password):
 
 def set_tmp_key(session, user_session, user, token, user_cc=''):
     if not user_cc:
-        crypto_escrow_prv_key = db_get_session_escrow_key(session, user_session)
-
-        if user_session.user_tid == 1:
-            user_cc = GCE.asymmetric_decrypt_b64(crypto_escrow_prv_key, user.crypto_escrow_bkp1_key)
-        else:
-            user_cc = GCE.asymmetric_decrypt_b64(crypto_escrow_prv_key, user.crypto_escrow_bkp2_key)
-
-        db_check_escrow_backup(user, user_cc)
+        user_cc = db_get_user_escrow_cc(session, user_session, user)
 
     key = Base64Encoder.decode(GCE.derive_key(token, user.salt).encode())
     key = GCE.symmetric_encrypt_b64(key, user_cc).encode()
