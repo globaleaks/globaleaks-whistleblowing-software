@@ -212,11 +212,6 @@ class FileResource:
     def db_serialize(session, tid):
         raise errors.MethodNotImplemented
 
-    @classmethod
-    @transact
-    def serialize(cls, session, tid):
-        return cls.db_serialize(session)
-
 
 class KeyFileRes(FileResource):
     @classmethod
