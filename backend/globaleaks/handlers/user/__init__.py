@@ -198,6 +198,7 @@ class UserInstance(BaseHandler):
     """
     check_roles = 'user'
     invalidate_cache = True
+    invalidate_cache_of_tenant_only = True
 
     def get(self):
         return get_user(self.session.user_tid,

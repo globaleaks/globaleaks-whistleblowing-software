@@ -140,13 +140,23 @@ def decorator_cache_invalidate(f):
     def wrapper(self, *args, **kwargs):
         d = defer.maybeDeferred(f, self, *args, **kwargs)
 
-        if self.invalidate_cache:
-            def callback(result):
-                Cache.invalidate(self.request.tid)
-                deferToThread(sync_refresh_tenant_cache, self.request.tid)
+        def callback(result):
+            # The handler may find out that it has changed nothing
+            if not self.invalidate_cache:
                 return result
 
-            d.addCallback(callback)
+            # The tenant of the request, or the one that the handler tells
+            # to have changed (see BaseHandler.invalidate_cache_tid)
+            tid = self.request.tid if self.invalidate_cache_tid is None else self.invalidate_cache_tid
+
+            # The root tenant is refreshed with all the others, depending
+            # on its configuration, unless the handler changes only data
+            # of its own tenant (see BaseHandler.invalidate_cache_of_tenant_only)
+            Cache.invalidate(tid, self.invalidate_cache_of_tenant_only)
+            deferToThread(sync_refresh_tenant_cache, tid, self.invalidate_cache_of_tenant_only)
+            return result
+
+        d.addCallback(callback)
 
         return d
 

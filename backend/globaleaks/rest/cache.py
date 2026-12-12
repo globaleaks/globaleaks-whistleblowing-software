@@ -50,9 +50,12 @@ class Cache:
         return value
 
     @classmethod
-    def invalidate(cls, tid=1):
+    def invalidate(cls, tid=1, tenant_only=False):
+        """
+        :param tenant_only: Invalidate only the root tenant and not, with it, all the others
+        """
         with cls._lock:
-            if tid == 1:
+            if tid == 1 and not tenant_only:
                 # global flush (root tenant semantics preserved)
                 cls._tenants.clear()
             else:

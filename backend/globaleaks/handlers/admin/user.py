@@ -224,6 +224,7 @@ def db_get_users(session, tid, role=None, language=None):
 class UsersCollection(BaseHandler):
     check_roles = 'admin'
     invalidate_cache = True
+    invalidate_cache_of_tenant_only = True
 
     def get(self):
         """
@@ -247,6 +248,7 @@ class UsersCollection(BaseHandler):
 class UserInstance(BaseHandler):
     check_roles = 'admin'
     invalidate_cache = True
+    invalidate_cache_of_tenant_only = True
 
     def put(self, user_id):
         """

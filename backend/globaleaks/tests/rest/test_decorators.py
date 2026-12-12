@@ -32,6 +32,7 @@ class FakeSession:
 class FakeHandler:
     upload_handler = False
     invalidate_cache = False
+    invalidate_cache_tid = None
     token = False
     session = False
 
@@ -211,6 +212,7 @@ class TestDecorators(unittest.TestCase):
         self.handler.token = None
         self.handler.request = FakeRequest()
         self.handler.invalidate_cache = True
+        self.handler.invalidate_cache_of_tenant_only = False
 
         Cache.set(1, b"/test", "en", b"application/json", "cached_response")
 
@@ -220,6 +222,64 @@ class TestDecorators(unittest.TestCase):
 
         result = yield test_func(self.handler)
         self.assertEqual(result, "Updated")
+
+    def test_decorator_cache_invalidate_of_a_tenant_only(self):
+        # A handler of the root tenant changing another tenant, or only data
+        # of the root tenant (e.g. its users): the root tenant is not refreshed
+        # with all the others
+        for changed_tid, tenant_only in ((2, False), (1, True)):
+            self.handler = FakeHandler()
+            self.handler.request = FakeRequest()
+            self.handler.invalidate_cache = True
+            self.handler.invalidate_cache_of_tenant_only = tenant_only
+
+            for tid in (1, 2, 3):
+                Cache.set(tid, b"/test", "en", b"application/json", "cached_response")
+
+            @decorator_cache_invalidate
+            def test_func(self):
+                if changed_tid != 1:
+                    self.invalidate_cache_tid = changed_tid
+
+                return defer.succeed("Updated")
+
+            with patch("globaleaks.rest.decorators.deferToThread") as deferToThread:
+                self.assertEqual(self.successResultOf(test_func(self.handler)), "Updated")
+
+            self.assertEqual(deferToThread.call_args.args[1:], (changed_tid, tenant_only))
+            for tid in (1, 2, 3):
+                self.assertEqual(Cache.get(tid, b"/test", "en") is None, tid == changed_tid)
+
+            Cache.invalidate()
+
+    def test_decorator_cache_invalidate_given_up_by_the_handler(self):
+        self.handler = FakeHandler()
+        self.handler.request = FakeRequest()
+        self.handler.invalidate_cache = True
+        self.handler.invalidate_cache_of_tenant_only = False
+
+        Cache.set(1, b"/test", "en", b"application/json", "cached_response")
+
+        pending = defer.Deferred()
+
+        @decorator_cache_invalidate
+        def test_func(self):
+            # The handler knows that nothing has changed only once its transaction is over
+            def unchanged(result):
+                self.invalidate_cache = False
+                return result
+
+            return pending.addCallback(unchanged)
+
+        with patch("globaleaks.rest.decorators.deferToThread") as deferToThread:
+            d = test_func(self.handler)
+            pending.callback("Unchanged")
+            self.assertEqual(self.successResultOf(d), "Unchanged")
+
+        deferToThread.assert_not_called()
+        self.assertIsNotNone(Cache.get(1, b"/test", "en"))
+
+        Cache.invalidate()
 
     @defer.inlineCallbacks
     def test_decorator_rate_limit_no_limit(self):
