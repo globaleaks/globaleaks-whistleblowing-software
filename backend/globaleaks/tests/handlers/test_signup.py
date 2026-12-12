@@ -1,4 +1,5 @@
 import re
+import sqlite3
 
 from unittest import mock
 
@@ -11,8 +12,10 @@ from globaleaks.models.config import db_set_config_variable
 from globaleaks.orm import transact, tw
 from globaleaks.rest import errors
 from globaleaks.rest.decorators import decorator_cache_invalidate
+from globaleaks.settings import Settings
 from globaleaks.state import State
 from globaleaks.tests import helpers
+from globaleaks.utils.crypto import GCE
 
 
 @transact
@@ -97,6 +100,32 @@ class TestSignupActivation(helpers.TestHandler):
         yield self._signup('wbpa')
 
         yield self.test_model_count(models.User, 1)
+
+    @inlineCallbacks
+    def test_keys_are_derived_before_taking_the_write_lock(self):
+        locked = []
+
+        derive_key = GCE.derive_key
+
+        def derive_key_checking_the_lock(*args, **kwargs):
+            # Another connection can write only while the transaction has not written yet
+            connection = sqlite3.connect(Settings.db_file_path, timeout=0)
+            try:
+                connection.execute('BEGIN IMMEDIATE')
+                connection.rollback()
+                locked.append(False)
+            except sqlite3.OperationalError:
+                locked.append(True)
+            finally:
+                connection.close()
+
+            return derive_key(*args, **kwargs)
+
+        with mock.patch.object(GCE, 'derive_key', derive_key_checking_the_lock):
+            yield self._signup('default')
+
+        # The keys of the administrator and of the recipient
+        self.assertEqual(locked, [False, False])
 
     @inlineCallbacks
     def test_invalid_signup_with_invalid_activation_token(self):
