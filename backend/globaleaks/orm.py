@@ -1,5 +1,8 @@
+import functools
+import inspect
 import random
 import sqlite3
+import sys
 import threading
 import time
 
@@ -226,14 +229,40 @@ class transact:
 
     def __init__(self, method):
         self.method = method
-        self.instance = None
+        self.checked = False
 
     def __get__(self, instance, owner):
-        self.instance = instance
-        return self
+        if instance is None:
+            return self
+
+        # The instance is bound to the call: kept on the decorator, shared
+        # by all the instances, a transaction could run, or be retried, on
+        # the instance of a call following it
+        return functools.partial(self._call, instance)
 
     def __call__(self, *args, **kwargs):
-        return self.run(self._wrap, self.method, *args, **kwargs)
+        return self._call(None, *args, **kwargs)
+
+    def _check(self):
+        """
+        Refuse the class methods: a classmethod calls the decorator with
+        the class as first argument, that would be taken as the session
+        """
+        owner = sys.modules.get(getattr(self.method, '__module__', None))
+        for name in getattr(self.method, '__qualname__', '').split('.')[:-1]:
+            owner = getattr(owner, name, None)
+
+        if inspect.isclass(owner) and \
+           isinstance(inspect.getattr_static(owner, self.method.__name__, None), classmethod):
+            raise TypeError("%s: transact does not support class methods" % self.method.__qualname__)
+
+        self.checked = True
+
+    def _call(self, instance, *args, **kwargs):
+        if not self.checked:
+            self._check()
+
+        return self.run(self._wrap, instance, self.method, *args, **kwargs)
 
     def run(self, function, *args, **kwargs):
         return deferToThreadPool(reactor,
@@ -242,7 +271,7 @@ class transact:
                                  *args,
                                  **kwargs)
 
-    def _wrap(self, function, *args, **kwargs):
+    def _wrap(self, instance, function, *args, **kwargs):
         """
         Wrap provided function calling it inside a thread and
         passing the ORM session to it.
@@ -254,8 +283,8 @@ class transact:
         try:
             while True:
                 try:
-                    if self.instance:
-                        result = function(self.instance, session, *args, **kwargs)
+                    if instance is not None:
+                        result = function(instance, session, *args, **kwargs)
                     else:
                         result = function(session, *args, **kwargs)
 
