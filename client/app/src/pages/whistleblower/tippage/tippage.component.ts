@@ -44,6 +44,7 @@ export class TippageComponent implements OnInit {
   answers = {};
   uploads: Record<string, any> = {};
   score = 0;
+  sendingIdentity = false;
   ctx: string;
   rows: Children[];
   questionnaire: any;
@@ -179,6 +180,14 @@ export class TippageComponent implements OnInit {
   }
 
   provideIdentityInformation() {
+    // Sent once: every click started its own wait for the uploads, each one
+    // sending the identity and notifying the recipients again
+    if (this.sendingIdentity) {
+      return;
+    }
+
+    this.sendingIdentity = true;
+
     this.utilsService.resumeFileUploads(this.uploads);
 
     const intervalId = setInterval(() => {
@@ -193,19 +202,24 @@ export class TippageComponent implements OnInit {
       // that the user can upload the file again or remove it and then submit.
       if (this.utilsService.hasFailedUploads(this.uploads)) {
         clearInterval(intervalId);
+        this.sendingIdentity = false;
         return;
       }
+
+      // Stop polling before the request starts: stopped only on its response, every
+      // tick elapsed in the meantime sent the identity once more.
+      clearInterval(intervalId);
 
       this.httpService.whistleBlowerIdentityUpdate({
         "identity_field_id": this.tip.whistleblower_identity_field.id,
         "identity_field_answers": this.answers
       }).subscribe({
           next: () => {
-            clearInterval(intervalId);
+            this.sendingIdentity = false;
             this.reload();
           },
           error: () => {
-            clearInterval(intervalId);
+            this.sendingIdentity = false;
             this.reload();
           }
         }
