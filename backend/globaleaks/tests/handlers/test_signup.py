@@ -2,7 +2,7 @@ import re
 
 from unittest import mock
 
-from twisted.internet.defer import inlineCallbacks
+from twisted.internet.defer import inlineCallbacks, maybeDeferred
 from globaleaks import models
 from globaleaks.db import sync_refresh_tenant_cache
 from globaleaks.handlers import signup
@@ -127,7 +127,7 @@ class TestSignupActivation(helpers.TestHandler):
         post = decorator_cache_invalidate(signup.SignupActivation.post.undecorated)
 
         # The refresh is run here in place of in a thread
-        with mock.patch('globaleaks.rest.decorators.deferToThread', lambda f, *args: f(*args)), \
+        with mock.patch('globaleaks.rest.decorators.deferToThread', maybeDeferred), \
              mock.patch('globaleaks.rest.decorators.sync_refresh_tenant_cache', wraps=sync_refresh_tenant_cache) as refresh:
             yield post(handler, token)
 

@@ -205,6 +205,36 @@ class TestDecorators(unittest.TestCase):
         result = yield test_func(self.handler)
         self.assertEqual(result, "cached_response")
 
+    def test_decorator_cache_get_does_not_cache_what_was_read_before_an_invalidation(self):
+        # (tenant of the request, arguments of the invalidation, whether what was read is cached)
+        for tid, invalidation, cached in ((1, (1, True), False),
+                                          (1, (1, False), False),
+                                          (2, (2, False), False),
+                                          (2, (1, False), False),
+                                          (2, (1, True), True),
+                                          (2, (3, False), True),
+                                          (1, (2, False), True)):
+            with self.subTest(tid=tid, invalidation=invalidation):
+                Cache.invalidate()
+
+                self.handler = FakeHandler()
+                self.handler.request = FakeRequest(tid=tid)
+
+                pending = defer.Deferred()
+
+                @decorator_cache_get
+                def test_func(self): return pending
+
+                # The data is read, then a change is committed and invalidates the cache
+                d = test_func(self.handler)
+                Cache.invalidate(*invalidation)
+                pending.callback({"message": "response"})
+
+                self.assertEqual(self.successResultOf(d), '{"message": "response"}')
+                self.assertEqual(Cache.get(tid, b"/test", "en") is not None, cached)
+
+        Cache.invalidate()
+
     @defer.inlineCallbacks
     def test_decorator_cache_invalidate(self):
         self.handler = FakeHandler()
@@ -222,6 +252,45 @@ class TestDecorators(unittest.TestCase):
 
         result = yield test_func(self.handler)
         self.assertEqual(result, "Updated")
+
+    @defer.inlineCallbacks
+    def test_decorator_cache_invalidate_discards_what_was_read_during_the_refresh(self):
+        """
+        An answer read while the tenants are refreshed, from the ones not
+        refreshed yet, was stored as current until the following change
+        """
+        self.handler = FakeHandler()
+        self.handler.session = FakeSession()
+        self.handler.token = None
+        self.handler.request = FakeRequest()
+        self.handler.invalidate_cache = True
+        self.handler.invalidate_cache_of_tenant_only = False
+
+        @decorator_cache_invalidate
+        def test_func(self):
+            return defer.succeed("Updated")
+
+        refresh = defer.Deferred()
+        with patch("globaleaks.rest.decorators.deferToThread", return_value=refresh):
+            yield test_func(self.handler)
+
+        Cache.set(1, b"/test", "en", b"application/json", "read during the refresh", Cache.generation(1))
+        self.assertIsNotNone(Cache.get(1, b"/test", "en"))
+
+        refresh.callback(None)
+        self.assertIsNone(Cache.get(1, b"/test", "en"))
+
+        # Also when the refresh fails, that is logged
+        refresh = defer.Deferred()
+        with patch("globaleaks.rest.decorators.deferToThread", return_value=refresh):
+            yield test_func(self.handler)
+
+        Cache.set(1, b"/test", "en", b"application/json", "read during the refresh", Cache.generation(1))
+        with patch("globaleaks.rest.decorators.log") as log:
+            refresh.errback(Exception('refresh failed'))
+            self.assertTrue(log.err.called)
+
+        self.assertIsNone(Cache.get(1, b"/test", "en"))
 
     def test_decorator_cache_invalidate_of_a_tenant_only(self):
         # A handler of the root tenant changing another tenant, or only data

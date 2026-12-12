@@ -10,6 +10,19 @@ class Cache:
     _tenants = {}
     _lock = RLock()
 
+    # The invalidations of every tenant and of each one, counted: what was
+    # read before an invalidation is recognized by them and is not cached
+    _generation = 0
+    _generations = {}
+
+    @classmethod
+    def generation(cls, tid):
+        """
+        :return: A value changing at every invalidation of the cache of a tenant
+        """
+        with cls._lock:
+            return cls._generation, cls._generations.get(tid, 0)
+
     @classmethod
     def get(cls, tid, resource, language):
         key = (resource, language)
@@ -28,11 +41,18 @@ class Cache:
                 return None
 
     @classmethod
-    def set(cls, tid, resource, language, content_type, data):
+    def set(cls, tid, resource, language, content_type, data, generation=None):
+        """
+        :param generation: The generation of the cache when the data was read: after an
+                           invalidation the data, possibly preceding the change, is not cached
+        """
         key = (resource, language)
         value = (content_type, data)
 
         with cls._lock:
+            if generation is not None and generation != cls.generation(tid):
+                return value
+
             tenant_cache = cls._tenants.get(tid)
 
             if tenant_cache is None:
@@ -58,5 +78,7 @@ class Cache:
             if tid == 1 and not tenant_only:
                 # global flush (root tenant semantics preserved)
                 cls._tenants.clear()
+                cls._generation += 1
             else:
                 cls._tenants.pop(tid, None)
+                cls._generations[tid] = cls._generations.get(tid, 0) + 1
