@@ -98,6 +98,12 @@ class JobsTiming(BaseHandler):
     def get(self):
         response = []
 
+        # The jobs are the ones of the whole instance: their timings are
+        # served on the root tenant only. The other tenants get none in
+        # place of a refusal, as their administrators load them as well
+        if self.request.tid != 1:
+            return response
+
         for job in State.jobs:
             response.append({
                 'name': job.name,
