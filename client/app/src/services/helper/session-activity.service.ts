@@ -8,7 +8,8 @@ import {HttpService} from "@app/shared/services/http.service";
  * Keeps an authenticated session alive while the operator is active and
  * terminates it after a period of inactivity.
  *
- * Activity is any pointer, keyboard, touch or scroll event on the document.
+ * Activity is any pointer, keyboard, touch or scroll event on the document
+ * and any chunk of a file upload being sent.
  * Every KEEPALIVE_SECONDS the session token is refreshed; once no activity
  * has been observed for IDLE_SECONDS the session is deleted.
  */
@@ -31,6 +32,13 @@ export class SessionActivityService implements OnDestroy {
   private readonly onActivity = () => {
     this.lastActivity = Date.now();
   };
+
+  // A long upload proceeds without any event from the operator: every chunk
+  // sent is counted as activity, otherwise the session would be deleted, and
+  // the page with it, while the files of a report are still being uploaded.
+  notifyActivity(): void {
+    this.onActivity();
+  }
 
   start(): void {
     if (this.timer !== null) {
