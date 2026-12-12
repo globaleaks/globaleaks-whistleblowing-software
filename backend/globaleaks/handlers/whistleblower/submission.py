@@ -706,7 +706,22 @@ def db_create_receivertip(session, receiver, internaltip, tip_key):
     return receivertip
 
 
+def db_is_submitted(session, tid, user_session):
+    """
+    Return whether the report of a session has been submitted
+
+    A session submits one report: a request repeated by a client that lost
+    the response to the first one (e.g. on a network failing) is answered as
+    that one was, instead of failing on the receipt already used
+    """
+    return session.query(models.InternalTip.id).filter(models.InternalTip.tid == tid,
+                                                       models.InternalTip.id == user_session.user_id).one_or_none() is not None
+
+
 def db_create_submission(session, tid, request, user_session, client_using_tor, client_using_mobile):
+    if db_is_submitted(session, tid, user_session):
+        return
+
     # Re-evaluate the intake gates at finalization time so that an already
     # issued submission session cannot complete a report after submissions
     # have been administratively disabled or stopped by the low-disk lockout.

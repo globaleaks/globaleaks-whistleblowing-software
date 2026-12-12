@@ -41,6 +41,7 @@ export class SubmissionComponent implements OnInit {
   protected whistleblowerSubmissionService = inject(WhistleblowerSubmissionService);
   private titleService = inject(TitleService);
   private router = inject(Router);
+  private receipt?: string;
   private appConfigService = inject(AppConfigService);
   private whistleblowerLoginResolver = inject(WhistleblowerLoginResolver);
   protected authenticationService = inject(AuthenticationService);
@@ -304,16 +305,25 @@ export class SubmissionComponent implements OnInit {
   }
 
   private async finalizeSubmission() {
-    const receipt = this.cryptoService.generateReceipt();
+    // The receipt is generated once: a submission sent again after a failure
+    // may be the one already received by the server, whose receipt is this
+    this.receipt ??= this.cryptoService.generateReceipt();
+    const receipt = this.receipt;
 
-    const res = await firstValueFrom(this.httpService.requestAuthType(JSON.stringify({'username': "" /* whistleblower */ })));
+    try {
+      const res = await firstValueFrom(this.httpService.requestAuthType(JSON.stringify({'username': "" /* whistleblower */ })));
 
-    if (res.type == 'key') {
-      this.appDataService.updateShowLoadingPanel(true);
-      this.submission.submission.receipt = await this.cryptoService.hashArgon2(receipt, res.salt);
+      if (res.type == 'key') {
+        this.appDataService.updateShowLoadingPanel(true);
+        this.submission.submission.receipt = await this.cryptoService.hashArgon2(receipt, res.salt);
+        this.appDataService.updateShowLoadingPanel(false);
+      } else {
+        this.submission.submission.receipt = receipt;
+      }
+    } catch {
       this.appDataService.updateShowLoadingPanel(false);
-    } else {
-      this.submission.submission.receipt = receipt;
+      this.submissionFailed();
+      return;
     }
 
     this.authenticationService.session.receipt = receipt;
@@ -322,8 +332,19 @@ export class SubmissionComponent implements OnInit {
       next: () => {
         this.router.navigate(["/"]).then();
         this.titleService.setPage("receiptpage");
+      },
+      error: () => {
+        this.submissionFailed();
       }
     });
+  }
+
+  // A failed submission gives the form back to the user with its answers and its
+  // files in place: left as done its button stayed disabled and the only way out
+  // was to reload the page losing everything.
+  private submissionFailed() {
+    this.done = false;
+    this.renderScheduler.schedule();
   }
 
   runValidation() {
