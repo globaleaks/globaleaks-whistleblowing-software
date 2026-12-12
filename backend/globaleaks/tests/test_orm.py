@@ -1,3 +1,4 @@
+import functools
 import os
 import sqlalchemy
 import sqlite3
@@ -11,6 +12,27 @@ from globaleaks.models import Tenant
 from globaleaks.orm import db_write_lock, dispose_engines, get_db_uri, get_engine, get_session, transact
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
+
+
+class TransactMethods:
+    @transact
+    def method(self, session, arg):
+        return self, arg
+
+    @staticmethod
+    @transact
+    def static_method(session, arg):
+        return arg
+
+    @classmethod
+    @transact
+    def class_method(cls, session, arg):
+        return arg
+
+
+@transact
+def transact_function(session, arg):
+    return arg
 
 
 class TestORM(helpers.TestGL):
@@ -67,6 +89,42 @@ class TestORM(helpers.TestGL):
         finally:
             conn.close()
             session.close()
+
+    @inlineCallbacks
+    def test_transact_runs_on_the_instance_it_is_called_on(self):
+        """
+        A transaction runs on the instance it has been called on, also when
+        the transaction of another instance is requested before it starts
+        """
+        class Handler:
+            @transact
+            def transaction(self, session):
+                return self
+
+        first, second = Handler(), Handler()
+
+        transaction = first.transaction
+
+        # The access alone was enough to move the transaction on the other instance
+        second.transaction
+
+        self.assertIs((yield transaction()), first)
+        self.assertIs((yield second.transaction()), second)
+
+    @inlineCallbacks
+    def test_transact_refuses_class_methods(self):
+        self.assertRaises(TypeError, TransactMethods.class_method, 1)
+        self.assertRaises(TypeError, TransactMethods().class_method, 1)
+
+        # A class is an argument as any other
+        self.assertIs((yield TransactMethods.static_method(TransactMethods)), TransactMethods)
+        self.assertIs((yield transact_function(TransactMethods)), TransactMethods)
+
+        instance = TransactMethods()
+        self.assertEqual((yield instance.method(TransactMethods)), (instance, TransactMethods))
+
+        # A callable without a qualified name is not a class method
+        self.assertEqual((yield transact(functools.partial(lambda arg, session: arg, 1))()), 1)
 
     @inlineCallbacks
     def test_authorizer_callback_denied(self):
