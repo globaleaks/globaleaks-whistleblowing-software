@@ -8,11 +8,12 @@ from datetime import datetime
 
 from nacl.encoding import Base64Encoder
 from nacl.exceptions import CryptoError
+from twisted.internet.defer import inlineCallbacks
 
 
 from globaleaks import models
 from globaleaks.handlers.admin.questionnaire import db_get_questionnaire
-from globaleaks.handlers.auth import db_set_receipt_hash
+from globaleaks.handlers.auth import db_set_receipt_hash, legacy_derive_receipt_keys
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.orm import db_get, db_log, transact
 from globaleaks.rekeying import db_pq_tip_key
@@ -718,7 +719,7 @@ def db_is_submitted(session, tid, user_session):
                                                        models.InternalTip.id == user_session.user_id).one_or_none() is not None
 
 
-def db_create_submission(session, tid, request, user_session, client_using_tor, client_using_mobile):
+def db_create_submission(session, tid, request, user_session, client_using_tor, client_using_mobile, receipt_keys=None):
     if db_is_submitted(session, tid, user_session):
         return
 
@@ -794,7 +795,7 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
     itip = models.InternalTip()
 
     # The key derivation of the receipts of the previous kind takes seconds
-    key = db_set_receipt_hash(session, tid, itip, request['receipt'])
+    key = db_set_receipt_hash(session, tid, itip, request['receipt'], receipt_keys)
 
     # The first write of the transaction, when the schema is not yet archived
     questionnaire_hash = db_archive_questionnaire_schema(session, steps)
@@ -898,8 +899,8 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
 
 
 @transact
-def create_submission(session, tid, request, user_session, client_using_tor, client_using_mobile):
-    return db_create_submission(session, tid, request, user_session, client_using_tor, client_using_mobile)
+def create_submission(session, tid, request, user_session, client_using_tor, client_using_mobile, receipt_keys=None):
+    return db_create_submission(session, tid, request, user_session, client_using_tor, client_using_mobile, receipt_keys)
 
 
 class SubmissionInstance(BaseHandler):
@@ -908,14 +909,18 @@ class SubmissionInstance(BaseHandler):
     """
     check_roles = 'whistleblower'
 
+    @inlineCallbacks
     def post(self):
         """
         Perform a submission
         """
         request = self.validate_request(self.request.content.read(), requests.SubmissionDesc)
 
-        return create_submission(self.request.tid,
-                                 request,
-                                 self.session,
-                                 self.request.client_using_tor,
-                                 self.request.client_using_mobile)
+        receipt_keys = yield legacy_derive_receipt_keys(self.request.tid, request['receipt'])
+
+        return (yield create_submission(self.request.tid,
+                                        request,
+                                        self.session,
+                                        self.request.client_using_tor,
+                                        self.request.client_using_mobile,
+                                        receipt_keys))

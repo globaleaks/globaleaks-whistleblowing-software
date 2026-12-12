@@ -9,7 +9,7 @@ from globaleaks import models
 from globaleaks.handlers.admin.node import db_admin_serialize_node
 from globaleaks.handlers.admin.notification import db_get_notification
 from globaleaks.handlers.public import db_get_submission_statuses
-from globaleaks.handlers.auth import db_set_receipt_hash
+from globaleaks.handlers.auth import db_get_receipt_key, legacy_derive_receipt_keys
 from globaleaks.handlers.base import BaseHandler, db_tip_key, open_tip_file, with_tip_key
 from globaleaks.handlers.whistleblower.submission import decrypt_tip, \
     db_set_internaltip_answers, db_archive_questionnaire_schema, \
@@ -20,7 +20,7 @@ from globaleaks.orm import db_get, db_log, db_write_lock, transact
 from globaleaks.rekeying import release_tip_files, use_tip_files
 from globaleaks.rest import errors, requests
 from globaleaks.state import State
-from globaleaks.utils.crypto import GCE
+from globaleaks.utils.crypto import GCE, sha256
 from globaleaks.utils.fs import directory_traversal_check
 from globaleaks.utils.templating import Templating
 from globaleaks.utils.utility import datetime_now, datetime_null
@@ -201,12 +201,26 @@ def store_additional_questionnaire_answers(tid, user_id, answers, language, user
 
 
 @transact
-def change_receipt(session, itip_id, cc, receipt):
+def report_exists(session, itip_id):
+    return session.query(models.InternalTip.id).filter(models.InternalTip.id == itip_id).one_or_none() is not None
+
+
+@transact
+def change_receipt(session, itip_id, cc, receipt, receipt_keys=None):
     """
     Transaction for updating old receipt to a new one
     """
+    tid = session.query(models.InternalTip.tid) \
+                 .filter(models.InternalTip.id == itip_id).scalar()
+    if tid is None:
+        return
+
+    # Before the lock: the derivation of the key of a receipt takes seconds
+    key = db_get_receipt_key(session, tid, receipt, receipt_keys)
+
     db_write_lock(session)
 
+    # The report may have been deleted meanwhile
     itip = session.query(models.InternalTip) \
                   .filter(models.InternalTip.id == itip_id).one_or_none()
     if itip is None:
@@ -217,7 +231,7 @@ def change_receipt(session, itip_id, cc, receipt):
     if cc and not GCE.check_public_key(cc, itip.crypto_pub_key):
         raise errors.ForbiddenOperation
 
-    key = db_set_receipt_hash(session, itip.tid, itip, receipt)
+    itip.receipt_hash = sha256(key).decode()
 
     itip.receipt_change_needed = False
 
@@ -231,6 +245,7 @@ class Operations(BaseHandler):
     """
     check_roles = "whistleblower"
 
+    @inlineCallbacks
     def put(self):
         request = self.validate_request(self.request.content.read(), requests.OpsDesc)
         if request["operation"] != "change_receipt":
@@ -240,7 +255,25 @@ class Operations(BaseHandler):
         if not receipt:
             raise errors.InputValidationError("Missing receipt")
 
-        return change_receipt(self.session.user_id, self.session.cc, receipt)
+        # The derivation of the key of the receipt takes seconds on the thread
+        # shared with the logins of every tenant: it is performed only for a
+        # report, one at a time per session, and refused as a login beyond
+        # the pending ones, that a row of requests would refuse the logins
+        if self.session.properties.get('receipt_change_pending'):
+            raise errors.ForbiddenOperation
+
+        # Marked before waiting for the transaction looking up the report,
+        # that a second change sent meanwhile would find unmarked
+        self.session.properties['receipt_change_pending'] = True
+        try:
+            if not (yield report_exists(self.session.user_id)):
+                raise errors.ForbiddenOperation
+
+            receipt_keys = yield legacy_derive_receipt_keys(self.session.tid, receipt, refusable=True)
+        finally:
+            self.session.properties.pop('receipt_change_pending', None)
+
+        return (yield change_receipt(self.session.user_id, self.session.cc, receipt, receipt_keys))
 
 
 def db_file_is_masked(session, itip_id, file_id):

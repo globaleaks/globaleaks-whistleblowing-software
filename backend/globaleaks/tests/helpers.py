@@ -36,6 +36,7 @@ from . import TEST_DIR
 from globaleaks import db, models, orm, jobs, rekeying, __version__, DATABASE_VERSION
 from globaleaks.db.appdata import load_appdata
 from globaleaks.orm import transact, tw
+from globaleaks.handlers import auth
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.admin.context import create_context, get_context
 from globaleaks.handlers.admin.field import create_field, db_create_field
@@ -701,6 +702,12 @@ class TestGL(unittest.TestCase):
 
         jobs.job.reactor = self.test_reactor
         tempdict.TempDict.reactor = self.test_reactor
+
+        # The workers of trial -j fire the shutdown at the end of every run,
+        # stopping the pool of the derivations, that would then discard the
+        # following ones (see auth.get_legacy_kdf_pool)
+        if auth.legacy_kdf_pool is not None and auth.legacy_kdf_pool.joined:
+            auth.legacy_kdf_pool = None
 
         self.state = State
 

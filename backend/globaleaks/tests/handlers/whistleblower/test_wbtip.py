@@ -1,10 +1,17 @@
-from twisted.internet.defer import inlineCallbacks
+import sqlite3
 
-from globaleaks import models, rekeying
+from sqlalchemy.exc import OperationalError
+from twisted.internet import reactor
+from twisted.internet.defer import DeferredList, inlineCallbacks
+from twisted.internet.task import deferLater
+
+from globaleaks import models, orm, rekeying
 from globaleaks.handlers import auth
 from globaleaks.handlers.whistleblower import wbtip
 from globaleaks.jobs.delivery import Delivery
 from globaleaks.orm import transact
+from globaleaks.rest import errors
+from globaleaks.settings import Settings
 from globaleaks.tests import helpers
 from globaleaks.tests.helpers import VALID_SALT
 from globaleaks.utils import crypto
@@ -259,3 +266,102 @@ class TestOperationChangeReceipt(helpers.TestHandlerWithPopulatedDB):
 class TestOperationChangeReceiptServersideHashing(TestOperationChangeReceipt):
     clientside_hashing = False
     wb_legacy_receipt_seed = True
+
+    @inlineCallbacks
+    def test_report_deleted_during_the_derivation_of_the_key_of_the_receipt(self):
+        def db_write_lock(session):
+            connection = sqlite3.connect(Settings.db_file_path)
+            connection.execute("DELETE FROM internaltip WHERE id = ?", (self.wbtip_desc['id'],))
+            connection.commit()
+            connection.close()
+
+            orm.db_write_lock(session)
+
+        self.patch(wbtip, 'db_write_lock', db_write_lock)
+
+        self.assertIsNone((yield wbtip.change_receipt(self.wbtip_desc['id'], '', '1234123412341234')))
+
+    @inlineCallbacks
+    def test_receipt_key_is_derived_before_the_lock_and_once_for_the_attempts_of_a_transaction(self):
+        """
+        The derivation of the key of a receipt, taking seconds, is performed
+        before taking the write lock and is not repeated by the attempts
+        following the first one of a transaction
+        """
+        calls = []
+        derive_key = GCE.derive_key
+
+        def counted_derive_key(*args):
+            calls.append('derive')
+            return derive_key(*args)
+
+        def db_write_lock(session):
+            calls.append('lock')
+            if calls.count('lock') == 1:
+                raise OperationalError('', [], Exception('database is locked'))
+
+            orm.db_write_lock(session)
+
+        self.patch(GCE, 'derive_key', counted_derive_key)
+        self.patch(wbtip, 'db_write_lock', db_write_lock)
+
+        self._handler = wbtip.Operations
+        body = {'operation': 'change_receipt', 'args': {'receipt': '1234123412341234'}}
+        yield self.request(body, role='whistleblower', user_id=self.wbtip_desc['id']).put()
+
+        self.assertEqual(calls, ['derive', 'lock', 'lock'])
+
+    @inlineCallbacks
+    def test_the_change_of_a_receipt_is_derived_only_for_a_report_and_one_at_a_time(self):
+        """
+        The derivation of the key of a new receipt, on the thread shared with
+        the logins of every tenant, is refused to a session without a report
+        and to a session with one change already pending, and as a login
+        beyond the pending derivations
+        """
+        calls = []
+        self.patch(GCE, 'derive_key', lambda *args: calls.append(args))
+
+        self._handler = wbtip.Operations
+        body = {'operation': 'change_receipt', 'args': {'receipt': '1234123412341234'}}
+
+        # A session of a report still to be submitted
+        handler = self.request(body, role='whistleblower', user_id='5b1c8b0e-7c39-4d4c-a4a3-2b4c0e6a5f01')
+        yield self.assertFailure(handler.put(), errors.ForbiddenOperation)
+
+        # A session with a change pending
+        handler = self.request(body, role='whistleblower', user_id=self.wbtip_desc['id'])
+        handler.session.properties['receipt_change_pending'] = True
+        yield self.assertFailure(handler.put(), errors.ForbiddenOperation)
+
+        # The derivations pending as many as refuse a login
+        self.patch(auth, 'legacy_kdf_pending', auth.LEGACY_KDF_MAX_PENDING)
+        handler = self.request(body, role='whistleblower', user_id=self.wbtip_desc['id'])
+        yield self.assertFailure(handler.put(), errors.ForbiddenOperation)
+        self.assertNotIn('receipt_change_pending', handler.session.properties)
+
+        self.assertEqual(calls, [])
+
+    @inlineCallbacks
+    def test_the_changes_of_a_receipt_sent_together_are_derived_once(self):
+        derivations = []
+
+        def legacy_derive_receipt_keys(tid, receipt, refusable=False):
+            derivations.append(receipt)
+            return deferLater(reactor, 0.1, lambda: {})
+
+        self.patch(wbtip, 'legacy_derive_receipt_keys', legacy_derive_receipt_keys)
+
+        self._handler = wbtip.Operations
+        body = {'operation': 'change_receipt', 'args': {'receipt': '1234123412341234'}}
+
+        # Two requests of the same session
+        first = self.request(body, role='whistleblower', user_id=self.wbtip_desc['id'])
+        second = self.request(body, role='whistleblower', user_id=self.wbtip_desc['id'])
+        second.session.properties = first.session.properties
+
+        results = yield DeferredList([first.put(), second.put()], consumeErrors=True)
+
+        self.assertEqual(len(derivations), 1)
+        self.assertTrue(any(not ok and r.check(errors.ForbiddenOperation) for ok, r in results))
+        self.assertNotIn('receipt_change_pending', first.session.properties)

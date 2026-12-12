@@ -1,4 +1,4 @@
-from twisted.internet.defer import inlineCallbacks
+from twisted.internet.defer import inlineCallbacks, succeed
 
 from globaleaks import models
 from globaleaks.handlers.recipient import insertion
@@ -88,3 +88,37 @@ class TestInsertedReport(helpers.TestGLWithPopulatedDB):
     def test_a_channel_of_another_site_is_not_entered_on(self):
         yield self.assertFailure(self.enter(helpers.uuid4()),
                                  errors.InputValidationError)
+
+
+class TestInsertedReportHandler(helpers.TestHandlerWithPopulatedDB):
+    _handler = insertion.RTipsInsertion
+
+    @inlineCallbacks
+    def test_the_receipt_is_derived_before_the_transaction(self):
+        # On a tenant in the legacy mode the key of the receipt is derived on
+        # the thread of the derivations, as for the reports of the reporting
+        # people, and handed to the transaction entering the report
+        receipt = Base64Encoder.encode(b'k' * 32).decode()
+        derivations = []
+
+        def legacy_derive_receipt_keys(tid, value):
+            derivations.append((tid, value))
+            return succeed({})
+
+        self.patch(insertion, 'legacy_derive_receipt_keys', legacy_derive_receipt_keys)
+
+        received = []
+        create_inserted_report = insertion.create_inserted_report
+
+        def recorded_create_inserted_report(*args):
+            received.append(args[-1])
+            return create_inserted_report(*args)
+
+        self.patch(insertion, 'create_inserted_report', recorded_create_inserted_report)
+
+        handler = self.request({'context_id': self.dummyContext['id'], 'answers': {}, 'receipt': receipt},
+                               role='receiver')
+        yield handler.post()
+
+        self.assertEqual(derivations, [(1, receipt)])
+        self.assertEqual(received, [{}])

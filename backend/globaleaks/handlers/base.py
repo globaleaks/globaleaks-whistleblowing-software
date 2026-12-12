@@ -155,12 +155,17 @@ def connection_check(tid, role, client_ip, client_using_tor):
         raise errors.InvalidAuthentication
 
 
-def db_confirmation_check(session, tid, user_id, secret, password=False):
+def db_confirmation_check(session, tid, user_id, secret, password=False, derived=None):
     """
     Verify the confirmation of an operation: the code of the two factor
     authentication, if enabled and if the password is not required, otherwise
     the password
+
+    :param derived: The key of a password of the previous kind derived before
+                    the transaction (see auth.legacy_calculate_key_and_hash)
     """
+    from globaleaks.handlers.auth import db_get_legacy_key_and_hash
+
     user = db_get_user(session, tid, user_id)
 
     if user.two_factor_secret and not password:
@@ -173,15 +178,29 @@ def db_confirmation_check(session, tid, user_id, secret, password=False):
                 # Not a key derived from a password (e.g. a two factor authentication code)
                 raise errors.InvalidAuthentication
         else:
-            _, hash = GCE.calculate_key_and_hash(secret, user.salt)
+            _, hash = db_get_legacy_key_and_hash(derived, secret, user.salt)
 
         if not GCE.check_equality(hash, user.hash):
             raise errors.InvalidAuthentication
 
 
 @transact
-def confirmation_check(session, tid, user_id, secret, password=False):
-    return db_confirmation_check(session, tid, user_id, secret, password)
+def confirmation_check(session, tid, user_id, secret, password=False, derived=None):
+    return db_confirmation_check(session, tid, user_id, secret, password, derived)
+
+
+@transact
+def get_confirmation_legacy_salt(session, tid, user_id, password=False):
+    """
+    Return the salt of the password of the previous kind a confirmation is
+    to be verified with, None if it is not
+    """
+    user = db_get_user(session, tid, user_id)
+
+    if (user.two_factor_secret and not password) or len(user.hash) == 64:
+        return None
+
+    return user.salt
 
 
 
@@ -593,6 +612,8 @@ class BaseHandler:
 
         secret = decodeString(self.request.headers.get(b'x-confirmation', b''))
 
+        from globaleaks.handlers.auth import legacy_calculate_key_and_hash
+
         # The confirmations of a session are verified one at a time: verified
         # at once, each would be counted only once verified, and a row of them
         # sent together would all be verified beyond the budget
@@ -607,7 +628,12 @@ class BaseHandler:
                 raise errors.InvalidAuthentication
 
             try:
-                yield confirmation_check(self.session.user_tid, user_id, secret, password)
+                # The derivation of a password of the previous kind takes the
+                # thread of the derivations, as the ones of the logins, and not
+                # one of the transactions
+                salt = yield get_confirmation_legacy_salt(self.session.user_tid, user_id, password)
+                derived = yield legacy_calculate_key_and_hash(secret, salt)
+                yield confirmation_check(self.session.user_tid, user_id, secret, password, derived)
             except (errors.InvalidAuthentication, errors.InvalidTwoFactorAuthCode):
                 # Count consecutive failed confirmations and drop the session once
                 # the budget is exhausted: this prevents a session-holding attacker

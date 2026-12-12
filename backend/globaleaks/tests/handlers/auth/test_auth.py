@@ -1,4 +1,8 @@
-from twisted.internet.defer import inlineCallbacks
+import threading
+
+from unittest import mock
+
+from twisted.internet.defer import CancelledError, inlineCallbacks
 
 from globaleaks import db, models
 from globaleaks.handlers import auth
@@ -10,6 +14,8 @@ from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.state import State
 from globaleaks.tests import helpers
+from globaleaks.utils.crypto import GCE
+from globaleaks.utils.utility import deferred_sleep
 
 
 @transact
@@ -477,9 +483,125 @@ class TestAuthenticationWithServersideHashing(helpers.TestHandlerWithPopulatedDB
         response = yield handler.post()
         self.assertTrue('id' in response)
 
+    @inlineCallbacks
+    def test_login_refused_by_its_network_derives_no_key(self):
+        State.tenants[1].cache['ip_filter_admin_enable'] = True
+        State.tenants[1].cache['ip_filter_admin'] = '192.168.2.0/24'
+
+        handler = self.request({
+            'tid': 1,
+            'username': 'admin',
+            'password': helpers.VALID_PASSWORD,
+            'authcode': '',
+        }, client_addr=b'192.168.1.1')
+
+        with mock.patch.object(GCE, 'calculate_key_and_hash') as kdf:
+            yield self.assertFailure(handler.post(), errors.InvalidAuthentication)
+            kdf.assert_not_called()
+
+    @inlineCallbacks
+    def test_login_refused_while_too_many_keys_are_being_derived(self):
+        request = {
+            'tid': 1,
+            'username': 'admin',
+            'password': helpers.VALID_PASSWORD,
+            'authcode': '',
+        }
+
+        # As many logins as the ones allowed are waiting for their key
+        self.patch(auth, 'legacy_kdf_pending', auth.LEGACY_KDF_MAX_PENDING)
+
+        with mock.patch.object(GCE, 'calculate_key_and_hash') as kdf:
+            yield self.assertFailure(self.request(request).post(), errors.ForbiddenOperation)
+            kdf.assert_not_called()
+
+        # One less: the login waits for its turn and the key is derived
+        # out of the threads of the transactions
+        self.patch(auth, 'legacy_kdf_pending', auth.LEGACY_KDF_MAX_PENDING - 1)
+
+        threads = []
+        real = GCE.calculate_key_and_hash
+
+        def calculate_key_and_hash(*args):
+            threads.append(threading.current_thread().name)
+            return real(*args)
+
+        with mock.patch.object(GCE, 'calculate_key_and_hash', calculate_key_and_hash):
+            response = yield self.request(request).post()
+
+        self.assertTrue('id' in response)
+        self.assertEqual(len(threads), 1)
+        self.assertIn('legacy_kdf', threads[0])
+        self.assertEqual(auth.legacy_kdf_pending, auth.LEGACY_KDF_MAX_PENDING - 1)
+        self.patch(auth, 'legacy_kdf_pending', 0)
+
+        # The refusal is not the failure of a login
+        self.assertEqual((yield count_audit_entries('login_failure')), 0)
+
+    @inlineCallbacks
+    def test_logins_given_up_while_waiting_count_until_their_turn_and_derive_no_key(self):
+        """
+        The login of a client that closes its connection is cancelled (see
+        rest.api): counted as over at once, such logins left their
+        derivations queued without any limit
+        """
+        started, gate, derived = threading.Event(), threading.Event(), []
+
+        def calculate_key_and_hash(secret, salt):
+            derived.append(secret)
+            started.set()
+            gate.wait(20)
+            return b'key', 'hash'
+
+        self.patch(GCE, 'calculate_key_and_hash', calculate_key_and_hash)
+        self.patch(auth, 'legacy_kdf_pending', 0)
+
+        try:
+            for i in range(auth.LEGACY_KDF_MAX_PENDING):
+                d = auth.legacy_calculate_key_and_hash('secret%d' % i, 'salt')
+                d.addErrback(lambda failure: failure.trap(CancelledError))
+
+                if i == 0:
+                    # the first derivation is running when its login is given up
+                    self.assertTrue(started.wait(20))
+
+                d.cancel()
+
+            # the logins given up still wait for their turn
+            self.assertEqual(auth.legacy_kdf_pending, auth.LEGACY_KDF_MAX_PENDING)
+            yield self.assertFailure(auth.legacy_calculate_key_and_hash('secret', 'salt'), errors.ForbiddenOperation)
+        finally:
+            gate.set()
+
+        for _ in range(400):
+            if auth.legacy_kdf_pending == 0:
+                break
+
+            yield deferred_sleep(0.05)
+
+        self.assertEqual(auth.legacy_kdf_pending, 0)
+
+        # only the key whose derivation had started has been derived
+        self.assertEqual(derived, ['secret0'])
+
 
 class TestReceiptAuth(helpers.TestHandlerWithPopulatedDB):
     _handler = auth.ReceiptAuthHandler
+
+    @inlineCallbacks
+    def test_legacy_login_refused_while_too_many_keys_are_being_derived(self):
+        yield self.perform_full_submission_actions()
+        yield self.mock_whistleblower_legacy_receipt_mode()
+
+        self.patch(auth, 'legacy_kdf_pending', auth.LEGACY_KDF_MAX_PENDING)
+
+        with mock.patch.object(GCE, 'calculate_key_and_hash') as kdf:
+            handler = self.request({'receipt': 'INVALIDRECEIPT'})
+            yield self.assertFailure(handler.post(), errors.ForbiddenOperation)
+            kdf.assert_not_called()
+
+        # The refusal is not the failure of a login
+        self.assertEqual((yield count_audit_entries('whistleblower_login_failure')), 0)
 
     @inlineCallbacks
     def test_invalid_whistleblower_login(self):

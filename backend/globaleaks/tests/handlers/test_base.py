@@ -1,9 +1,14 @@
+import base64
 import json
+import threading
+
+from twisted.internet.defer import inlineCallbacks
 
 from globaleaks.handlers.base import BaseHandler, content_disposition_attachment, serve_file
 from globaleaks.rest.errors import FileTooBig, InputValidationError, ResourceNotFound
 from globaleaks.sessions import Sessions
 from globaleaks.tests import helpers
+from globaleaks.utils.crypto import GCE
 
 class BaseHandlerMock(BaseHandler):
     check_roles = 'any'
@@ -203,3 +208,30 @@ class TestServeFile(helpers.TestGL):
         with open(__file__, 'rb') as fo:
             serve_file(request, fo)
             self.assertTrue(fo.closed)
+
+
+class TestBaseHandlerWithServersideHashing(helpers.TestHandlerWithPopulatedDB):
+    _handler = BaseHandlerMock
+    clientside_hashing = False
+
+    @inlineCallbacks
+    def test_check_confirmation_derives_a_password_of_the_previous_kind_out_of_the_transactions(self):
+        """
+        The key of a password of the previous kind, taking a second, was
+        derived on a thread of the transactions, that a few confirmations
+        sent together held for every tenant
+        """
+        threads = []
+        real = GCE.calculate_key_and_hash
+
+        def calculate_key_and_hash(*args):
+            threads.append(threading.current_thread().name)
+            return real(*args)
+
+        self.patch(GCE, 'calculate_key_and_hash', calculate_key_and_hash)
+
+        handler = self.request(role='admin', handler_cls=BaseHandlerMock, headers={'x-confirmation': base64.b64encode(helpers.VALID_PASSWORD.encode('utf-16-le')).decode()})
+        yield BaseHandler.real_check_confirmation(handler, True)
+
+        self.assertEqual(len(threads), 1)
+        self.assertIn('legacy_kdf', threads[0])

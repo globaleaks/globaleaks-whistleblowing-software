@@ -1,3 +1,4 @@
+import threading
 from types import SimpleNamespace
 
 from twisted.internet.defer import inlineCallbacks
@@ -955,3 +956,29 @@ class TestSubmission(helpers.TestHandlerWithPopulatedDB):
 class TestSubmissionServersideHashing(TestSubmission):
     clientside_hashing = False
     wb_legacy_receipt_seed = True
+
+    @inlineCallbacks
+    def test_the_key_of_the_receipt_is_derived_on_the_thread_of_the_derivations(self):
+        # On the threads of the transactions a row of submissions would hold them all
+        threads = []
+        derive_key = GCE.derive_key
+
+        def record(password, salt):
+            threads.append(threading.current_thread().name)
+            return derive_key(password, salt)
+
+        self.patch(GCE, 'derive_key', staticmethod(record))
+
+        self.submission_desc = yield self.get_dummy_submission(self.dummyContext['id'])
+        self.submission_desc['receipt'] = '1234123412341234'
+        yield self.request(self.submission_desc, role='whistleblower').post()
+        self.assertTrue(threads)
+        self.assertTrue(all('legacy_kdf' in x for x in threads), threads)
+
+        # Beyond the derivations pending the submission waits for its turn,
+        # not to be lost to the logins of others
+        self.patch(auth, 'legacy_kdf_pending', auth.LEGACY_KDF_MAX_PENDING)
+        self.submission_desc = yield self.get_dummy_submission(self.dummyContext['id'])
+        self.submission_desc['receipt'] = '1234123412341235'
+        yield self.request(self.submission_desc, role='whistleblower').post()
+        self.assertEqual(auth.legacy_kdf_pending, auth.LEGACY_KDF_MAX_PENDING)
