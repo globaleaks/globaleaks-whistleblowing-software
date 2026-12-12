@@ -74,14 +74,6 @@ export class CryptoService {
     return chars.join("");
   }
 
-  str2Uint8Array(str: string): Uint8Array {
-    const result = new Uint8Array(str.length);
-    for (let i = 0; i < str.length; i++) {
-      result[i] = str.charCodeAt(i);
-    }
-    return result;
-  }
-
   arrayToBase64(array: Uint8Array): string {
     let binary = '';
     array.forEach((byte) => {
@@ -96,7 +88,9 @@ export class CryptoService {
     window.crypto.getRandomValues(randomBytes);
 
     // Compute the SHA-256 hash of the seed if provided
-    const data = this.str2Uint8Array(seed) as BufferSource; // Use str2Uint8Array
+    // The seed is encoded as UTF-8 as the server does: one byte per character
+    // truncated the non ASCII ones and resulted in a different salt
+    const data = new TextEncoder().encode(seed) as BufferSource;
     const hashBuffer = await window.crypto.subtle.digest('SHA-256', data);
     const seedHash = new Uint8Array(hashBuffer);
 
