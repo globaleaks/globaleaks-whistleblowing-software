@@ -27,6 +27,49 @@ def set_redaction_privileges(session, user_id, value):
     user.can_redact_information = value
 
 
+class TestUniqueName(helpers.TestGL):
+    def test_unique_name(self):
+        # The names are compared ignoring the case, as some file systems do,
+        # and a name already made unique is made unique again
+        names = {'files/a.pdf', 'files/a (2).pdf'}
+        self.assertEqual(export.unique_name(names, 'files/A.PDF'), 'files/A (3).PDF')
+        self.assertEqual(export.unique_name(names, 'files/a (2).pdf'), 'files/a (2) (2).pdf')
+        self.assertEqual(export.unique_name(names, 'files/a'), 'files/a')
+        self.assertEqual(export.unique_name(names, 'files/a'), 'files/a (2)')
+
+    def test_archive_name(self):
+        # Made unique as the archive writes them: without the NUL and what
+        # follows it, the separators and the dots
+        names = set()
+        self.assertEqual([export.archive_name(names, 'files', x) for x in ['a.pdf', '..\\a.pdf', 'a.pdf\x00.exe', '..', '']],
+                         ['files/a.pdf', 'files/a (2).pdf', 'files/a (3).pdf', 'files/file', 'files/file (2)'])
+
+
+class TestExportOfFilesOfTheSameName(helpers.TestHandlerWithPopulatedDB):
+    _handler = export.ExportHandler
+    # Disable PGP wrapping so the exported ZIP body can be inspected directly.
+    pgp_configuration = 'NONE'
+
+    @inlineCallbacks
+    def setUp(self):
+        yield helpers.TestHandlerWithPopulatedDB.setUp(self)
+        self.patch(self, 'get_dummy_attachment', lambda **kwargs: helpers.get_dummy_attachment(name='a.pdf'))
+        yield self.perform_minimal_submission_actions()
+        yield Delivery().run()
+
+    @inlineCallbacks
+    def test_export(self):
+        # The files of the same name would replace each other at the extraction
+        rtip_desc = (yield self.get_rtips())[0]
+
+        handler = self.request({}, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield handler.get(rtip_desc['id'])
+
+        with zipfile.ZipFile(io.BytesIO(handler.request.getResponseBody())) as zf:
+            self.assertEqual(sorted(n for n in zf.namelist() if n.startswith('files/')),
+                             ['files/a (2).pdf', 'files/a.pdf'])
+
+
 class TestExportHandler(helpers.TestHandlerWithPopulatedDB):
     _handler = export.ExportHandler
     # Disable PGP wrapping so the exported ZIP body can be inspected directly.

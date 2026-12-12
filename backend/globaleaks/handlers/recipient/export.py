@@ -24,7 +24,7 @@ from globaleaks.utils.fs import directory_traversal_check
 from globaleaks.utils.securetempfile import SecureTemporaryFile
 from globaleaks.utils.templating import Templating
 from globaleaks.utils.utility import datetime_now, datetime_null, msdos_encode
-from globaleaks.utils.zipstream import ZipStream, ZipStreamProducer
+from globaleaks.utils.zipstream import ZipInfo, ZipStream, ZipStreamProducer
 
 
 try:
@@ -151,6 +151,37 @@ def create_pdf_report(input_text, data):
     return BytesIO(pdf.output())
 
 
+def unique_name(names, name):
+    """
+    Return the name of a file of the archive, numbered if already taken:
+    the files of the same name would replace each other at the extraction
+
+    :param names: The names taken, compared regardless of the case
+    """
+    root, ext = os.path.splitext(name)
+    count = 1
+    while name.lower() in names:
+        count += 1
+        name = "%s (%d)%s" % (root, count, ext)
+
+    names.add(name.lower())
+
+    return name
+
+
+def archive_name(names, directory, name):
+    """
+    Return the name of a file of the archive in a directory, made unique as
+    the archive writes it (see utils.zipstream.ZipInfo): a name holding a
+    NUL, separators or dots would be written as the one of another file
+    """
+    name = ZipInfo(directory + '/' + name).filename
+    if name == directory:
+        name = directory + '/file'
+
+    return unique_name(names, name)
+
+
 @inlineCallbacks
 def prepare_tip_export(user_session, tip_export):
     tip_export['tip']['rfiles'] = list(filter(lambda x: x['visibility'] != 'personal', tip_export['tip']['rfiles']))
@@ -192,17 +223,19 @@ def prepare_tip_export(user_session, tip_export):
     files = [f for f in tip_export['tip']['wbfiles'] + tip_export['tip']['rfiles']
              if not f.get('masked')]
 
+    names = set()
+
     for file_dict in tip_export['tip'].pop('wbfiles'):
         if file_dict.get('masked'):
             continue
-        file_dict['name'] = 'files/' + file_dict['name']
         if file_dict.get('status', '') == 'encrypted':
             file_dict['name'] += '.pgp'
+        file_dict['name'] = archive_name(names, 'files', file_dict['name'])
 
     for file_dict in tip_export['tip'].pop('rfiles'):
         if file_dict.get('masked'):
             continue
-        file_dict['name'] = 'files_attached_from_recipients/' + file_dict['name']
+        file_dict['name'] = archive_name(names, 'files_attached_from_recipients', file_dict['name'])
 
     tip_export['comments'] = tip_export['tip']['comments']
 
