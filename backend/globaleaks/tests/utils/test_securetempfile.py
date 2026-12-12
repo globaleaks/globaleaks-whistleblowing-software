@@ -43,3 +43,16 @@ class TestSecureTemporaryFiles(unittest.TestCase):
         path_copy = self.ephemeral_file.filepath
         del self.ephemeral_file
         self.assertFalse(os.path.exists(path_copy))
+
+    def test_a_removed_file_is_not_created_again_when_read(self):
+        """
+        Opened for reading, a file removed from the disk was created again
+        empty, and read as a file of no content
+        """
+        with self.ephemeral_file.open('w') as file:
+            file.write(self.test_data)
+
+        os.unlink(self.ephemeral_file.filepath)
+
+        self.assertRaises(FileNotFoundError, self.ephemeral_file.open, 'r')
+        self.assertFalse(os.path.exists(self.ephemeral_file.filepath))

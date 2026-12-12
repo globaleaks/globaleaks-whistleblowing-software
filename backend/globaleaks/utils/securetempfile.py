@@ -47,7 +47,14 @@ class SecureTemporaryFile:
         :return: The file object.
         """
         if not self.fd:
-            self.fd = os.open(self.filepath, os.O_RDWR | os.O_CREAT | os.O_APPEND)
+            # The file is created only by its writing: read after its
+            # removal from the disk it would be created again, empty, and
+            # read as a file of no content
+            flags = os.O_RDWR | os.O_APPEND
+            if mode != 'r':
+                flags |= os.O_CREAT
+
+            self.fd = os.open(self.filepath, flags)
             os.lseek(self.fd, self.position, os.SEEK_SET)
 
         if (not self.enc and not self.dec) or self.mode != mode:
