@@ -1703,7 +1703,15 @@ class ReceiverFileUpload(BaseHandler):
     @inlineCallbacks
     def post(self, itip_id):
         result, crypto_key = yield register_rfile_on_db(self.request.tid, self.session.user_id, itip_id, self.uploaded_file, self.session.cc)
-        yield deferToThread(write_rfile_to_disk, self.uploaded_file, crypto_key)
+
+        try:
+            yield deferToThread(write_rfile_to_disk, self.uploaded_file, crypto_key)
+        except Exception:
+            # A file registered and not written would be offered and never
+            # served; what has been written of it is removed by the cleaning job
+            yield delete_rfile(self.request.tid, self.session.user_id, result['id'])
+            raise
+
         return result
 
 

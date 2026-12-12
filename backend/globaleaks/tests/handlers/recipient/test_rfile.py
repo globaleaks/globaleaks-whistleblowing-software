@@ -116,3 +116,24 @@ class TestWBFileWorkFlow(helpers.TestHandlerWithPopulatedDB):
         # Another recipient on the same report cannot, even knowing its UUID.
         handler = self.request(role='receiver', user_id=self.dummyReceiver_2['id'])
         yield self.assertFailure(handler.get(rfile_id), errors.ResourceNotFound)
+
+    @inlineCallbacks
+    def test_upload_not_written_is_not_registered(self):
+        # A file registered and not written to disk would be offered to the
+        # whistleblower and never served
+        yield self.perform_full_submission_actions()
+
+        def write_rfile_to_disk(uploaded_file, crypto_key):
+            raise OSError("No space left on device")
+
+        self.patch(rtip, 'write_rfile_to_disk', write_rfile_to_disk)
+
+        self._handler = rtip.ReceiverFileUpload
+        rtip_desc = (yield self.get_rtips())[0]
+
+        attachment = self.get_dummy_attachment(content=file_content)
+        handler = self.request(role='receiver', user_id=self.dummyReceiver_1['id'], attachment=attachment)
+        yield self.assertFailure(handler.post(rtip_desc['id']), OSError)
+
+        rtip_desc = (yield self.get_rtips())[0]
+        self.assertEqual(rtip_desc['rfiles'], [])
