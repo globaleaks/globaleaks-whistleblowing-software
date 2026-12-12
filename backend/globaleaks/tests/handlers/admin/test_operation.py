@@ -201,6 +201,20 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         return self._test_operation_handler('enable_encryption')
 
     @defer.inlineCallbacks
+    def test_admin_enable_encryption_on_a_secondary_tenant_requires_the_one_of_the_root_tenant(self):
+        def set_encryption(session, tid, value):
+            ConfigFactory(session, tid).set_val('encryption', value)
+
+        yield tw(set_encryption, 1, False)
+        yield tw(set_encryption, 2, False)
+        yield self.assertFailure(self._test_operation_handler('enable_encryption', tid=2), errors.ForbiddenOperation)
+        self.assertFalse((yield tw(db_get_config_variable, 2, 'encryption')))
+
+        yield tw(set_encryption, 1, True)
+        yield self._test_operation_handler('enable_encryption', tid=2)
+        self.assertTrue((yield tw(db_get_config_variable, 2, 'encryption')))
+
+    @defer.inlineCallbacks
     def disable_the_escrow_of_the_secondary_tenants(self):
         # The escrow of the root tenant is disabled only after theirs
         for tid in (2, 3):

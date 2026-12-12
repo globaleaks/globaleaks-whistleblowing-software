@@ -28,6 +28,11 @@ from globaleaks.utils.utility import datetime_now
 
 @transact
 def enable_encryption(session, tid, user_id):
+    # As served to the administrator (see db_admin_serialize_node): on a
+    # secondary tenant the encryption is possible only with the one of the root tenant
+    if tid != 1 and not ConfigFactory(session, 1).get_val('encryption'):
+        raise errors.ForbiddenOperation
+
     ConfigFactory(session, tid).set_val('encryption', True)
     db_log(session, tid=tid, type='enable_encryption', user_id=user_id)
 

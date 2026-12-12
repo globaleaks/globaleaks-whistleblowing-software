@@ -55,7 +55,7 @@ def db_admin_serialize_node(session, tid, language, config_desc='node'):
     :return: Return the serialized configuration for the specified tenant
     """
     config = ConfigFactory(session, tid)
-    root_config = ConfigFactory(session, tid)
+    root_config = ConfigFactory(session, 1)
 
     ret = config.serialize(config_desc)
 
