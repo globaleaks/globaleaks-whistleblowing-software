@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 from twisted.internet.defer import inlineCallbacks
@@ -8,6 +10,7 @@ from globaleaks.orm import tw
 from globaleaks.rest import errors
 from globaleaks.state import State
 from globaleaks.tests import helpers
+from globaleaks.utils import letsencrypt
 from globaleaks.utils.letsencrypt import ChallTok
 
 
@@ -240,6 +243,108 @@ class TestCSRHandler(helpers.TestHandler):
         self.assertEqual(subject_value(NameOID.COMMON_NAME), 'notreal.ns.com')
         self.assertEqual(subject_value(NameOID.COUNTRY_NAME), 'IT')
         self.assertEqual(subject_value(NameOID.LOCALITY_NAME), 'citta')
+
+
+class TestAcmeCertRequest(helpers.TestGLWithPopulatedDB):
+    """
+    The certificates of all the tenants are requested to the CA by one
+    account, kept on the root tenant, and the exchange with the CA runs
+    outside of the transactions.
+    """
+    issued = (helpers.HTTPS_DATA['cert'], helpers.HTTPS_DATA['chain'])
+
+    @inlineCallbacks
+    def setUp(self):
+        yield super().setUp()
+
+        self.tid = sorted(State.tenants)[1]
+
+        yield tw(config.db_set_config_variable, self.tid, 'hostname', 'www.globaleaks.org')
+        yield tw(config.db_set_config_variable, self.tid, 'https_key', helpers.HTTPS_DATA['key'])
+
+    @inlineCallbacks
+    def request(self, tid, **outcome):
+        with patch.object(letsencrypt, 'request_new_certificate', **(outcome or {'return_value': self.issued})) as request:
+            tls_config = yield https.acme_cert_request(tid)
+
+        return request, tls_config
+
+    @inlineCallbacks
+    def test_the_account_is_one_for_all_the_tenants_and_kept_on_the_root_one(self):
+        self.assertEqual((yield tw(config.db_get_config_variable, 1, 'acme_accnt_key')), '')
+
+        first, _ = yield self.request(self.tid)
+
+        account_key = yield tw(config.db_get_config_variable, 1, 'acme_accnt_key')
+        self.assertIn('PRIVATE KEY', account_key)
+        self.assertEqual((yield tw(config.db_get_config_variable, self.tid, 'acme_accnt_key')), '')
+
+        yield tw(config.db_set_config_variable, 1, 'hostname', 'root.globaleaks.org')
+        yield tw(config.db_set_config_variable, 1, 'https_key', helpers.HTTPS_DATA['key'])
+
+        second, _ = yield self.request(self.tid)
+        third, _ = yield self.request(1)
+
+        self.assertEqual((yield tw(config.db_get_config_variable, 1, 'acme_accnt_key')), account_key)
+
+        numbers = [r.call_args[0][1].private_numbers() for r in (first, second, third)]
+        self.assertEqual(numbers[0], numbers[1])
+        self.assertEqual(numbers[0], numbers[2])
+
+    @inlineCallbacks
+    def test_the_certificate_issued_is_stored_and_made_the_one_to_serve(self):
+        request, tls_config = yield self.request(self.tid)
+
+        self.assertEqual(request.call_args[0][0], 'www.globaleaks.org')
+        self.assertEqual(request.call_args[0][2], helpers.HTTPS_DATA['key'])
+
+        self.assertEqual((yield tw(config.db_get_config_variable, self.tid, 'https_cert')), self.issued[0])
+        self.assertEqual((yield tw(config.db_get_config_variable, self.tid, 'https_chain')), self.issued[1])
+        self.assertTrue((yield tw(config.db_get_config_variable, self.tid, 'acme')))
+        self.assertEqual(State.tenants[self.tid].cache.https_cert, self.issued[0])
+        self.assertEqual(tls_config, (yield tw(https.db_load_tls_config, self.tid)))
+
+    @inlineCallbacks
+    def test_the_exchange_with_the_ca_does_not_hold_the_database(self):
+        written = []
+
+        def exchange(*args):
+            from twisted.internet import reactor
+            from twisted.internet.threads import blockingCallFromThread
+            from twisted.python.threadable import isInIOThread
+
+            # in the tests the transactions run in the thread of the reactor:
+            # an exchange run there would be run within one
+            if isInIOThread():
+                written.append(False)
+            else:
+                # a write from another thread would wait for the lock, were it
+                # held: given up after a while, not to wait for good
+                try:
+                    blockingCallFromThread(reactor, lambda: tw(config.db_set_config_variable, 1, 'name', 'written meanwhile').addTimeout(5, reactor))
+                    written.append(True)
+                except Exception:
+                    written.append(False)
+
+            return self.issued
+
+        yield self.request(self.tid, side_effect=exchange)
+
+        self.assertEqual(written, [True])
+        self.assertEqual((yield tw(config.db_get_config_variable, 1, 'name')), 'written meanwhile')
+
+    @inlineCallbacks
+    def test_a_certificate_issued_for_a_key_replaced_meanwhile_is_discarded(self):
+        def exchange(*args):
+            from twisted.internet import reactor
+            from twisted.internet.threads import blockingCallFromThread
+            blockingCallFromThread(reactor, tw, config.db_set_config_variable, self.tid, 'https_key', 'another key')
+            return self.issued
+
+        yield self.assertFailure(self.request(self.tid, side_effect=exchange), Exception)
+
+        self.assertEqual((yield tw(config.db_get_config_variable, self.tid, 'https_cert')), '')
+        self.assertFalse((yield tw(config.db_get_config_variable, self.tid, 'acme')))
 
 
 class TestAcmeChallengeHandler(helpers.TestHandler):
