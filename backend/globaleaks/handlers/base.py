@@ -120,6 +120,7 @@ def serve_file(request, fo):
         fo.close()
 
     if request.finished:
+        fo.close()
         return
 
     d = filesender.beginFileTransfer(fo, request)
