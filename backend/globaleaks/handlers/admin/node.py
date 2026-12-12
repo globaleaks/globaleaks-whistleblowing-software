@@ -94,6 +94,12 @@ def db_update_node(session, tid, user_session, request, language):
     """
     config = ConfigFactory(session, tid)
 
+    # The mode of a secondary tenant is changed only through the management
+    # of the tenants and the settings of the signup are the ones of the root
+    # tenant: the administrator of a secondary tenant must not change any of them
+    if tid != 1:
+        request = {k: v for k, v in request.items() if k not in ('mode', 'enable_signup', 'rootdomain')}
+
     config.update('node', request)
 
     if 'languages_enabled' in request and 'default_language' in request:
