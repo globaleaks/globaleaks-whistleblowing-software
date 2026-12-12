@@ -1369,6 +1369,90 @@ class TestWhistleblowerFileDownload(helpers.TestHandlerWithPopulatedDB):
                 yield handler.get(wbfile_id)
                 self.assertNotEqual(handler.request.getResponseBody(), '')
 
+    @transact
+    def bind_files_to_identity(self, session, itip_id):
+        # Make the files of a report the ones of a field of the identity of
+        # the whistleblower, as archived in the schema of its questionnaire
+        field_id = str(uuid4())
+
+        for ifile in session.query(models.InternalFile) \
+                            .filter(models.InternalFile.internaltip_id == itip_id):
+            ifile.reference_id = field_id
+
+        # An archived schema is not updated: the answers are given a new one
+        aqs = models.ArchivedSchema()
+        aqs.hash = crypto.sha256(field_id.encode()).decode()
+        aqs.schema = [{
+            'id': str(uuid4()),
+            'children': [{
+                'id': str(uuid4()),
+                'template_id': 'whistleblower_identity',
+                'type': 'fieldgroup',
+                'children': [{'id': field_id, 'type': 'fileupload'}]
+            }]
+        }]
+        session.add(aqs)
+
+        session.query(models.InternalTipAnswers) \
+               .filter(models.InternalTipAnswers.internaltip_id == itip_id) \
+               .update({'questionnaire_hash': aqs.hash})
+
+    @transact
+    def add_identityaccessrequest(self, session, itip_id, user_id, reply):
+        iar = models.IdentityAccessRequest()
+        iar.internaltip_id = itip_id
+        iar.request_user_id = user_id
+        iar.request_motivation = ''
+        iar.reply = reply
+        session.add(iar)
+
+    @inlineCallbacks
+    def test_identity_files_are_served_only_if_access_is_authorized(self):
+        # The files of the identity of the whistleblower are not listed while
+        # the access to the identity is not authorized (see serialize_rtip):
+        # the download applies the same rule, not relying on their ids being
+        # unknown to the recipient.
+        yield self.perform_minimal_submission_actions()
+        yield Delivery().run()
+
+        rtip_desc = (yield self.get_rtips())[0]
+        wbfile_ids = yield self.get_wbfiles(rtip_desc['rtip_id'])
+        self.assertTrue(wbfile_ids)
+
+        yield self.bind_files_to_identity(rtip_desc['id'])
+
+        rtip_desc = (yield self.get_rtips())[0]
+        self.assertEqual(rtip_desc['wbfiles'], [])
+
+        # Nor they are masked or removed, by a redaction
+        ifile_ids = yield self.get_ifiles_by_wbtip_id(rtip_desc['id'])
+        handler = self.request({'internaltip_id': rtip_desc['id'], 'reference_id': ifile_ids[0],
+                                'temporary_redaction': [{'start': '-inf', 'end': 'inf'}]},
+                               role='receiver', user_id=rtip_desc['receiver_id'],
+                               handler_cls=rtip.RTipRedactionCollection)
+        yield self.assertFailure(handler.post(), errors.ResourceNotFound)
+
+        for reply in ['pending', 'denied']:
+            handler = self.request(role='receiver', user_id=rtip_desc['receiver_id'])
+            yield self.assertFailure(handler.get(wbfile_ids[0]), errors.ResourceNotFound)
+            yield self.add_identityaccessrequest(rtip_desc['id'], rtip_desc['receiver_id'], reply)
+
+        handler = self.request(role='receiver', user_id=rtip_desc['receiver_id'])
+        yield self.assertFailure(handler.get(wbfile_ids[0]), errors.ResourceNotFound)
+
+        yield self.add_identityaccessrequest(rtip_desc['id'], rtip_desc['receiver_id'], 'authorized')
+
+        # An authorization is definitive, also if followed by other requests
+        yield self.add_identityaccessrequest(rtip_desc['id'], rtip_desc['receiver_id'], 'denied')
+
+        rtip_desc = (yield self.get_rtips())[0]
+        self.assertEqual(rtip_desc['iar']['reply'], 'authorized')
+        self.assertEqual(len(rtip_desc['wbfiles']), len(wbfile_ids))
+
+        handler = self.request(role='receiver', user_id=rtip_desc['receiver_id'])
+        yield handler.get(wbfile_ids[0])
+        self.assertNotEqual(handler.request.getResponseBody(), '')
+
     @inlineCallbacks
     def test_pgp_download_serialized_per_user(self):
         # The recipient has a PGP key (pgp_configuration='ALL'), so the download

@@ -1456,6 +1456,14 @@ def create_redaction(session, tid, user_id, data):
                                      models.Comment.author_id != user_id))).first()):
         raise errors.InputValidationError
 
+    # A file of the identity of the whistleblower is not reachable while the
+    # access to the identity is not authorized, as at its download
+    identity_file = session.query(models.InternalFile.reference_id) \
+                           .filter(models.InternalFile.id == reference_id,
+                                   models.InternalFile.internaltip_id == itip.id).scalar()
+    if identity_file and identity_file[:36] in serializers.db_get_denied_identity_files(session, itip.id):
+        raise errors.ResourceNotFound
+
     # The ranges are of the kind of the content, as checked at every change
     # (see _update_redaction): stored of another kind, or mixed, the
     # redaction could never be changed nor removed
@@ -1768,6 +1776,11 @@ class WhistleblowerFileDownload(BaseHandler):
                 not user.can_mask_information and \
                 not user.can_redact_information:
             raise errors.ForbiddenOperation
+
+        # The files of the identity of the whistleblower are not served while
+        # the access to the identity is not authorized (see serialize_rtip)
+        if (ifile.reference_id or '')[:36] in serializers.db_get_denied_identity_files(session, ifile.internaltip_id):
+            raise errors.ResourceNotFound
 
         if wbfile.access_date == datetime_null():
             wbfile.access_date = datetime_now()
