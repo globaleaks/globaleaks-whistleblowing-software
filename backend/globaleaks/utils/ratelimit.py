@@ -35,23 +35,44 @@ class RateLimit(LRUCache):
     seed = uuid4().encode()
     enabled = True
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+        # The counters of the system, of the tenants and of the users, as
+        # many as the tenants and their users, are kept apart and never
+        # evicted: the ones per session and per IP address are as many as
+        # the clients want, and filling the cache with them would give back
+        # a full budget to an exhausted counter (e.g. of the password resets
+        # sent to a user).
+        self.shared = {}
+
+    @staticmethod
+    def is_shared(key: bytes) -> bool:
+        return key.endswith(b'_per_system') or b'_per_tenant:' in key or b'_per_user:' in key
+
+    def clear(self):
+        super().clear()
+        self.shared.clear()
+
     def check(self, key: bytes, limit: int, refill_interval: int) -> int:
         if not self.enabled:
             return 0
 
+        store = self.shared if self.is_shared(key) else self
+
         hashed_key = sha256(self.seed + key)[:16]  # 16 bytes hash key
 
-        if hashed_key not in self:
+        if hashed_key not in store:
             now = time.monotonic()
             packed = TOKENSTATE_STRUCT.pack(float(limit), now, 0)
-            self[hashed_key] = packed
+            store[hashed_key] = packed
 
-        packed = self[hashed_key]
+        packed = store[hashed_key]
         tokens, last_checked, rate_limit_count = TOKENSTATE_STRUCT.unpack(packed)
 
         bucket = TokenBucket(limit, refill_interval)
         new_packed = bucket.update(tokens, last_checked, rate_limit_count)
-        self[hashed_key] = new_packed
+        store[hashed_key] = new_packed
 
         _, _, new_rate_limit_count = TOKENSTATE_STRUCT.unpack(new_packed)
         return new_rate_limit_count
