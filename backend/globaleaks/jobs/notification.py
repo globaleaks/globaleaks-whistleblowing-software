@@ -1,5 +1,6 @@
 # Implement the notification of new submissions
 import itertools
+import time
 
 from datetime import datetime, timedelta
 from sqlalchemy import not_
@@ -253,14 +254,36 @@ class MailGenerator:
 
 
 
+# The pause given to a mail refused by a SMTP server that works and to a
+# SMTP server that has failed MAX_CONSECUTIVE_FAILURES mails in a row
+MAIL_RETRY_DELAY = 3600
+SERVER_RETRY_DELAY = 600
+MAX_CONSECUTIVE_FAILURES = 2
+
+
 @transact
-def get_mails_from_the_pool(session):
+def get_mails_from_the_pool(session, excluded_tids=(), excluded_ids=()):
     """
     Fetch up to 100 email from the pool of email to be sent
+
+    :param excluded_tids: The tenants whose mails are not to be fetched
+    :param excluded_ids: The mails not to be fetched
     """
     ret = []
 
-    for mail in session.query(models.Mail).order_by(models.Mail.creation_date).limit(100):
+    # The mails of the tenants that are disabled are never sent: left in the
+    # query they would fill, run after run, the hundred mails fetched.
+    query = session.query(models.Mail) \
+                   .filter(models.Mail.tid == models.Tenant.id,
+                           models.Tenant.active.is_(True))
+
+    if excluded_tids:
+        query = query.filter(not_(models.Mail.tid.in_(excluded_tids)))
+
+    if excluded_ids:
+        query = query.filter(not_(models.Mail.id.in_(excluded_ids)))
+
+    for mail in query.order_by(models.Mail.creation_date).limit(100):
         ret.append({
             'id': mail.id,
             'address': mail.address,
@@ -276,16 +299,102 @@ class Notification(LoopingJob):
     interval = 10
     monitor_interval = 3 * 60
 
+    def __init__(self):
+        LoopingJob.__init__(self)
+
+        # The mails and the SMTP servers (the tenants configuring them) that
+        # have failed, with the time before which they are not tried again:
+        # the pool is sent in order of creation, a hundred mails at a time,
+        # and the mails that cannot be sent would otherwise be tried at every
+        # run before, and instead of, all the others, of every tenant.
+        self.paused_mails = {}
+        self.paused_servers = {}
+
+        # The failures in a row of each SMTP server, kept across the runs:
+        # counted run by run, a server failing a mail a run would never be
+        # paused, and that mail would be tried at every run.
+        self.failures = {}
+
+        # The mails failed by each SMTP server in its failures in a row
+        self.failed_mails = {}
+
+        # The mails that made each SMTP server be paused: the server sending
+        # other mails after its pause, they fail alone
+        self.pausing_mails = {}
+
     def generate_emails(self):
         return MailGenerator(self.state).generate()
 
+    def get_server(self, tid):
+        """
+        Return the tenant whose SMTP server sends the mails of a tenant (see State.sendmail)
+        """
+        tenant = self.state.tenants.get(tid)
+        return tid if tenant is None or tenant.cache.mode == 'default' else 1
+
+    def server_works(self, server):
+        """
+        Forget the failures of a server that has sent a mail: the mails it has
+        failed just before fail alone (e.g. too large for it) and are left
+        alone for a while, as tried first at every run they would be tried
+        for ever, the server never failing enough of them in a row to be paused
+        """
+        self.failures[server] = 0
+        for mail_id in self.failed_mails.pop(server, []):
+            self.paused_mails[mail_id] = time.monotonic() + SERVER_RETRY_DELAY
+
+        # The mails that made it be paused, tried first just after the pause
+        # they would make it be paused again, the others left unsent
+        for mail_id in self.pausing_mails.pop(server, []):
+            self.paused_mails[mail_id] = time.monotonic() + MAIL_RETRY_DELAY
+
     @defer.inlineCallbacks
     def spool_emails(self):
-        mails = yield get_mails_from_the_pool()
+        now = time.monotonic()
+
+        for paused in (self.paused_mails, self.paused_servers):
+            for key in [k for k, v in paused.items() if v <= now]:
+                del paused[key]
+
+        excluded_tids = [tid for tid in list(self.state.tenants) if self.get_server(tid) in self.paused_servers]
+
+        mails = yield get_mails_from_the_pool(excluded_tids, list(self.paused_mails))
+
+        failures = self.failures
+
         for mail in mails:
+            server = self.get_server(mail['tid'])
+            if server in self.paused_servers or mail['tid'] not in self.state.tenants:
+                continue
+
             sent = yield self.state.sendmail(mail['tid'], mail['address'], mail['subject'], mail['body'])
             if sent:
+                self.server_works(server)
                 yield tw(db_del, models.Mail, models.Mail.id == mail['id'])
+            elif sent is None:
+                # The mail is refused by a server that works (e.g. for its
+                # recipient, see utils.mail.sendmail): counted as a failure
+                # of the server, two such mails in a row would leave unsent
+                # the mails of every tenant using the server
+                self.server_works(server)
+                self.paused_mails[mail['id']] = time.monotonic() + MAIL_RETRY_DELAY
+            else:
+                # The server has failed: the mail is not paused of an hour,
+                # as the mails refused, that would delay it of an hour for an
+                # outage of a minute. The mails that made the server be paused
+                # are tried again just after the end of its pause: tried first
+                # they would make it be paused again also if they alone fail
+                # (e.g. a mailbox full), and the other mails would never be sent
+                failures[server] = failures.get(server, 0) + 1
+                self.failed_mails.setdefault(server, []).append(mail['id'])
+                if failures[server] >= MAX_CONSECUTIVE_FAILURES:
+                    failures[server] = 0
+                    self.paused_servers[server] = time.monotonic() + SERVER_RETRY_DELAY
+                    # those of a pause not yet resolved are kept
+                    pausing = self.failed_mails.pop(server)
+                    self.pausing_mails.setdefault(server, []).extend(pausing)
+                    for mail_id in pausing:
+                        self.paused_mails[mail_id] = time.monotonic() + 2 * SERVER_RETRY_DELAY
 
             yield deferred_sleep(1)
 
