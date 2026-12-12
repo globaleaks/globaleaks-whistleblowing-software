@@ -306,8 +306,9 @@ class TestNotification(helpers.TestGLWithPopulatedDB):
         yield self.test_model_count(models.Comment, 4)
         yield self.test_model_count(models.Mail, 0)
 
+        self.patch(Notification, 'sleep', lambda *_: succeed(None))
+
         notification = Notification()
-        notification.skip_sleep = True
 
         yield notification.generate_emails()
 
@@ -367,7 +368,7 @@ class TestNotification(helpers.TestGLWithPopulatedDB):
 
 class TestNotificationSpool(helpers.TestGLWithPopulatedDB):
     def setUp(self):
-        self.patch(notification_job, 'deferred_sleep', lambda _: succeed(None))
+        self.patch(Notification, 'sleep', lambda *_: succeed(None))
         self.patch(notification_job, 'time', SimpleNamespace(monotonic=lambda: self.now))
         self.now = 0
         return helpers.TestGLWithPopulatedDB.setUp(self)

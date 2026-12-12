@@ -148,7 +148,8 @@ def write_file(key, sf, dest_path):
 
 class Delivery(LoopingJob):
     interval = 5
-    monitor_interval = 180
+    # The encryption of the files uploaded lasts minutes for the largest ones
+    monitor_interval = 3600
 
     def __init__(self):
         LoopingJob.__init__(self)

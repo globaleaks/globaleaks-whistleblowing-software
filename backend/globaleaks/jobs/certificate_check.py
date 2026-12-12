@@ -1,5 +1,4 @@
 import random
-import time
 
 from datetime import timedelta
 
@@ -17,7 +16,7 @@ from globaleaks.orm import transact
 from globaleaks.settings import Settings
 from globaleaks.utils import letsencrypt
 from globaleaks.utils.log import log
-from globaleaks.utils.utility import datetime_now, deferred_sleep
+from globaleaks.utils.utility import datetime_now
 
 
 class CertificateCheck(DailyJob):
@@ -106,10 +105,7 @@ class CertificateCheck(DailyJob):
     def operation(self):
         # Randomize the execution of certificates checks and renewals
         # https://letsencrypt.org/docs/faq/#why-should-my-let-s-encrypt-acme-client-run-at-a-random-time
-        yield deferred_sleep(random.randint(1, 3) * 3600 + random.randint(900, 2700))  # noqa: S311 - non-crypto renewal-time randomization per Let's Encrypt guidance
-
-        # Update start time in relation to delayed daily random start
-        self.start_time = int(time.time() * 1000)
+        yield self.sleep(random.randint(1, 3) * 3600 + random.randint(900, 2700))  # noqa: S311 - non-crypto renewal-time randomization per Let's Encrypt guidance
 
         for tid in list(self.state.tenants.keys()):
             if tid not in self.state.tenants or not self.state.tenants[tid].cache['https_enabled']:
@@ -123,4 +119,4 @@ class CertificateCheck(DailyJob):
             except Exception as e:
                 log.err('Unable to check the HTTPS certificate (%s)', e, tid=tid)
 
-            yield deferred_sleep(15)
+            yield self.sleep(15)

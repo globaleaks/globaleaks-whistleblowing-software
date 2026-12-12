@@ -11,6 +11,12 @@ from globaleaks.utils.utility import datetime_now
 TRACK_LAST_N_EXECUTIONS = 10
 
 
+class JobStopped(Exception):
+    """
+    Raised inside the run of a job by the pause that stop() has interrupted
+    """
+
+
 class Job(task.LoopingCall):
     state = State
     interval = 1
@@ -19,6 +25,8 @@ class Job(task.LoopingCall):
     mean_time = -1
     start_time = -1
     active = None
+    sleeping = None
+    stopped = False
     last_executions = []
 
     def __init__(self):
@@ -33,11 +41,20 @@ class Job(task.LoopingCall):
         self.clock.callLater(delay, self.start, self.interval)
 
     def start(self, interval):
+        self.stopped = False
         task.LoopingCall.start(self, interval)
 
     def stop(self):
         if self.running:
             task.LoopingCall.stop(self)
+
+        # A run pausing, even for hours, would otherwise keep waiting who
+        # stops the job, as the shutdown of the service: the pause is
+        # interrupted and the run ends at once, as it ends at its next
+        # pause when it is stopped while working.
+        self.stopped = True
+        if self.sleeping is not None:
+            self.sleeping.cancel()
 
         return self.active if self.active is not None else defer.succeed(None)
 
@@ -48,6 +65,8 @@ class Job(task.LoopingCall):
 
             try:
                 yield self.operation()
+            except JobStopped:
+                pass
             except Exception as e:
                 if not self.state.shutdown:
                     self.on_error(e)
@@ -89,6 +108,31 @@ class Job(task.LoopingCall):
 
     def operation(self):
         return
+
+    @defer.inlineCallbacks
+    def sleep(self, timeout):
+        """
+        Pause the run in course.
+
+        The pause is not counted in the time of execution of the run, that
+        the monitor would otherwise report as a job that does not end, and
+        it is interrupted by stop(), that ends the run.
+        """
+        if self.stopped:
+            raise JobStopped()
+
+        begin_time = time.time()
+
+        self.sleeping = defer.Deferred(lambda _: delayed_call.cancel())
+        delayed_call = self.clock.callLater(timeout, self.sleeping.callback, None)
+
+        try:
+            yield self.sleeping
+        except defer.CancelledError:
+            raise JobStopped()
+        finally:
+            self.sleeping = None
+            self.start_time += int((time.time() - begin_time) * 1000)
 
     def get_delay(self):
         return 0
@@ -156,10 +200,11 @@ class JobsMonitor(LoopingJob):
 
         error_msg = ""
         for job in self.jobs_list:
-            if job.active is None:
+            if job.active is None or job.sleeping is not None:
                 continue
 
-            execution_time = current_time - job.start_time
+            # The times of the jobs are tracked in milliseconds
+            execution_time = current_time - job.start_time / 1000
 
             time_from_last_failed_check = current_time - job.last_monitor_check_failed
 
