@@ -1,5 +1,9 @@
+import os
+
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
+
 from twisted.internet.defer import inlineCallbacks, succeed
 
 from globaleaks import models
@@ -10,6 +14,7 @@ from globaleaks.jobs.delivery import Delivery
 from globaleaks.jobs.notification import Notification
 from globaleaks.models.config import db_set_config_variable
 from globaleaks.orm import transact, tw
+from globaleaks.settings import Settings
 from globaleaks.tests import helpers
 from globaleaks.utils.utility import datetime_never, datetime_now, datetime_null
 
@@ -35,6 +40,238 @@ def enable_reminders(session):
 def disable_reminders(session):
     for itip in session.query(models.InternalTip):
         itip.reminder_date = datetime_never()
+
+
+class TestDelivery(helpers.TestGLWithPopulatedDB):
+    @transact
+    def count_files_to_deliver(self, session):
+        return session.query(models.InternalFile).filter(models.InternalFile.new.is_(True)).count()
+
+    @inlineCallbacks
+    def test_a_file_whose_writing_fails_is_delivered_at_the_following_run(self):
+        """
+        A file is marked as delivered only once written: marked before, a
+        failed writing lost the file for good, leaving on the disk what was
+        written of it
+        """
+        from globaleaks.jobs import delivery
+
+        # The uploads left by the tests that precede are not of this test
+        others = len(self.state.TempUploadFiles)
+
+        yield self.perform_full_submission_actions()
+
+        def failing_write(key, sf, dest_path):
+            with sf.open('r') as f, open(dest_path, 'wb') as partial:
+                partial.write(f.read(1))
+
+            raise OSError('No space left on device')
+
+        with patch.object(delivery, 'write_encrypted_file', failing_write):
+            yield Delivery().run()
+
+        self.assertEqual(os.listdir(Settings.attachments_path), [])
+        self.assertEqual((yield self.count_files_to_deliver()), 4)
+        yield self.test_model_count(models.WhistleblowerFile, 0)
+        self.assertEqual(len(self.state.TempUploadFiles), others + 4)
+
+        yield Delivery().run()
+
+        self.assertEqual(len(os.listdir(Settings.attachments_path)), 4)
+        self.assertEqual((yield self.count_files_to_deliver()), 0)
+        yield self.test_model_count(models.WhistleblowerFile, 8)
+        self.assertEqual(len(self.state.TempUploadFiles), others)
+
+    def use_clock(self):
+        """
+        Let the time of the retries of the delivery be the one moved by the test
+        """
+        from globaleaks.jobs import delivery
+
+        self.now = 0
+        self.patch(delivery, 'time', SimpleNamespace(monotonic=lambda: self.now))
+
+    @inlineCallbacks
+    def test_a_file_whose_writing_keeps_failing_is_written_less_and_less_often_and_given_up(self):
+        """
+        A file that cannot be written was written again, whole, at every
+        run and without an end, keeping its upload from expiring
+        """
+        from globaleaks.jobs import delivery
+
+        self.use_clock()
+        others = len(self.state.TempUploadFiles)
+
+        yield self.perform_full_submission_actions()
+
+        attempts = []
+
+        def failing_write(key, sf, dest_path):
+            attempts.append(dest_path)
+            raise OSError('Read-only file system')
+
+        self.patch(delivery, 'write_encrypted_file', failing_write)
+
+        job = Delivery()
+
+        for i in range(1, delivery.MAX_ATTEMPTS):
+            yield job.run()
+            self.assertEqual(len(attempts), 4 * i)
+            self.assertEqual(len(self.state.TempUploadFiles), others + 4)
+
+            # the following attempt waits, each time the double
+            self.now += min(delivery.MAX_RETRY_DELAY, delivery.RETRY_DELAY * 2 ** (i - 1)) - 1
+            yield job.run()
+            self.assertEqual(len(attempts), 4 * i)
+            self.now += 1
+
+        # the last attempt: the files are given up
+        yield job.run()
+        self.assertEqual(len(attempts), 4 * delivery.MAX_ATTEMPTS)
+        self.assertEqual(os.listdir(Settings.attachments_path), [])
+        self.assertEqual((yield self.count_files_to_deliver()), 0)
+        self.assertEqual(len(self.state.TempUploadFiles), others)
+
+        self.now += delivery.MAX_RETRY_DELAY
+        yield job.run()
+        self.assertEqual(len(attempts), 4 * delivery.MAX_ATTEMPTS)
+
+    @inlineCallbacks
+    def test_a_file_written_but_not_marked_as_delivered_is_written_less_and_less_often_and_given_up(self):
+        """
+        A file written whose marking as delivered failed (e.g. a database
+        that cannot be written) was written again, whole, at every run and
+        without an end, keeping its upload from expiring
+        """
+        from globaleaks.jobs import delivery
+
+        self.use_clock()
+        others = len(self.state.TempUploadFiles)
+
+        yield self.perform_full_submission_actions()
+
+        attempts = []
+        write_encrypted_file = delivery.write_encrypted_file
+
+        def counting_write(key, sf, dest_path):
+            attempts.append(dest_path)
+            return write_encrypted_file(key, sf, dest_path)
+
+        def failing_delivery(ifile_id):
+            raise Exception('database is locked')
+
+        self.patch(delivery, 'write_encrypted_file', counting_write)
+        failing = patch.object(delivery, 'file_delivery', failing_delivery)
+        failing.start()
+        self.addCleanup(failing.stop)
+
+        job = Delivery()
+
+        yield job.run()
+        self.assertEqual(len(attempts), 4)
+
+        # the following attempt waits
+        self.now += delivery.RETRY_DELAY - 1
+        yield job.run()
+        self.assertEqual(len(attempts), 4)
+
+        for _ in range(delivery.MAX_ATTEMPTS - 1):
+            self.now += delivery.MAX_RETRY_DELAY
+            yield job.run()
+
+        # the files are given up: their uploads are no longer kept from
+        # expiring and they are no longer written, only marked once possible
+        self.assertEqual(len(attempts), 4 * delivery.MAX_ATTEMPTS)
+        self.assertEqual(len(self.state.TempUploadFiles), others)
+        self.assertEqual((yield self.count_files_to_deliver()), 4)
+
+        failing.stop()
+
+        self.now += delivery.MAX_RETRY_DELAY
+        yield job.run()
+        self.assertEqual(len(attempts), 4 * delivery.MAX_ATTEMPTS)
+        self.assertEqual(len(os.listdir(Settings.attachments_path)), 4)
+        self.assertEqual((yield self.count_files_to_deliver()), 0)
+        yield self.test_model_count(models.WhistleblowerFile, 8)
+        self.assertEqual(job.failures, {})
+
+    @transact
+    def delete_the_reports(self, session):
+        from globaleaks.handlers.recipient.rtip import db_delete_itip
+
+        for itip_id, in session.query(models.InternalTip.id):
+            db_delete_itip(session, itip_id)
+
+    @inlineCallbacks
+    def test_the_failures_of_the_files_no_longer_to_be_delivered_are_forgotten(self):
+        """
+        The failures of a file that is deleted while waiting for its
+        following attempt (e.g. with its report) were kept for good
+        """
+        from globaleaks.jobs import delivery
+
+        yield self.perform_full_submission_actions()
+
+        def failing_write(key, sf, dest_path):
+            raise OSError('Read-only file system')
+
+        self.patch(delivery, 'write_encrypted_file', failing_write)
+
+        job = Delivery()
+
+        yield job.run()
+        self.assertEqual(len(job.failures), 4)
+
+        yield self.delete_the_reports()
+
+        yield job.run()
+        self.assertEqual(job.failures, {})
+
+    @inlineCallbacks
+    def test_a_file_whose_upload_is_removed_from_the_disk_is_not_delivered_empty(self):
+        """
+        An upload removed from the disk (see Cleaning) was created again
+        empty by its reading, and delivered as a file of no content
+        """
+        yield self.perform_full_submission_actions()
+
+        for sf in self.state.TempUploadFiles.values():
+            if os.path.exists(sf.filepath):
+                os.unlink(sf.filepath)
+
+        yield Delivery().run()
+
+        self.assertEqual(os.listdir(Settings.attachments_path), [])
+        self.assertEqual(os.listdir(Settings.tmp_path), [])
+        self.assertEqual((yield self.count_files_to_deliver()), 0)
+
+    def test_a_file_is_written_from_its_beginning_under_its_name_only_once_complete(self):
+        from globaleaks.jobs import delivery
+        from globaleaks.utils.securetempfile import SecureTemporaryFile
+
+        sf = SecureTemporaryFile(Settings.tmp_path)
+        with sf.open('w') as f:
+            f.write(b'content')
+
+        # a previous writing has stopped after reading part of the file
+        with sf.open('r') as f:
+            f.read(3)
+
+        dest_path = os.path.join(Settings.attachments_path, 'file')
+
+        # On the disk with its name before the file is marked as delivered:
+        # the file before it is renamed, the directory after
+        synced = []
+        fsync = delivery.fsync
+        self.patch(delivery, 'fsync', lambda path: synced.append((path, os.listdir(Settings.attachments_path))) or fsync(path))
+
+        delivery.write_file(None, sf, dest_path)
+
+        self.assertEqual(synced, [(dest_path + '.tmp', ['file.tmp']), (Settings.attachments_path, ['file'])])
+
+        self.assertEqual(os.listdir(Settings.attachments_path), ['file'])
+        with open(dest_path, 'rb') as f:
+            self.assertEqual(f.read(), b'content')
 
 
 class TestNotification(helpers.TestGLWithPopulatedDB):

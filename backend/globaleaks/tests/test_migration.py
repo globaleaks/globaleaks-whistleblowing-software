@@ -16,7 +16,7 @@ from twisted.trial import unittest
 
 from globaleaks import DATABASE_VERSION, FIRST_DATABASE_VERSION_SUPPORTED
 from globaleaks.db import get_db_file, update_db
-from globaleaks.jobs.delivery import file_delivery
+from globaleaks.jobs.delivery import get_files_to_deliver
 from globaleaks.models import Base
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
@@ -88,7 +88,7 @@ class TestIndexes(helpers.TestGL):
 
         event.listen(Engine, 'before_cursor_execute', record)
         self.addCleanup(event.remove, Engine, 'before_cursor_execute', record)
-        yield file_delivery()
+        yield get_files_to_deliver()
 
         statement, parameters = [x for x in statements if 'FROM internalfile' in x[0]][0]
 
