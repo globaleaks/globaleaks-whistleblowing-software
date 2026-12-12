@@ -1220,6 +1220,21 @@ def _create_identityaccessrequest(session, tid, user_id, itip_id, request, tip_k
                       models.IdentityAccessRequest.reply == 'authorized').count():
         raise errors.ForbiddenOperation
 
+    # A pending request keeps another one from being issued, that a recipient
+    # could otherwise repeat at will mailing every custodian each time, only
+    # as long as one of the custodians it was addressed to is still there to
+    # reply to it: the report would otherwise be left without a way to ask
+    # for the identity.
+    if session.query(models.IdentityAccessRequest) \
+              .filter(models.IdentityAccessRequest.internaltip_id == itip.id,
+                      models.IdentityAccessRequest.reply == 'pending',
+                      models.IdentityAccessRequestCustodian.identityaccessrequest_id == models.IdentityAccessRequest.id,
+                      models.User.id == models.IdentityAccessRequestCustodian.custodian_id,
+                      models.User.tid == tid,
+                      models.User.role == 'custodian',
+                      models.User.enabled.is_(True)).count():
+        raise errors.ForbiddenOperation
+
     crypto_tip_prv_key = db_tip_key(tip_keys, rtip.crypto_tip_prv_key)
 
     iar = models.IdentityAccessRequest()

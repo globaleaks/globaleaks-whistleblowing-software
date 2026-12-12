@@ -254,9 +254,12 @@ def serialize_rtip(session, itip, rtip, language):
     ret['label'] = itip.label
     ret['enable_notifications'] = rtip.enable_notifications
 
+    # An authorization is definitive: an authorized request prevails over
+    # the ones replied to or issued afterwards
     iar = session.query(models.IdentityAccessRequest) \
                  .filter(models.IdentityAccessRequest.internaltip_id == itip.id) \
-                 .order_by(models.IdentityAccessRequest.request_date.desc()).first()
+                 .order_by((models.IdentityAccessRequest.reply == 'authorized').desc(),
+                           models.IdentityAccessRequest.request_date.desc()).first()
 
     if iar:
         ret['iar'] = serialize_identityaccessrequest(session, iar)
