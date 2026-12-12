@@ -4,8 +4,7 @@ from twisted.internet.defer import inlineCallbacks
 from globaleaks import models
 from globaleaks.handlers.admin.operation import db_check_escrow_key_kept, set_tmp_key, derive_tmp_key
 from globaleaks.handlers.base import BaseHandler
-from globaleaks.handlers.user import parse_pgp_options, \
-                                     user_serialize_user
+from globaleaks.handlers.user import user_serialize_user
 from globaleaks.handlers.user.operation import decode_password_key
 from globaleaks.handlers.user.reset_password import db_generate_password_reset_token
 from globaleaks.models import fill_localized_keys
@@ -55,9 +54,6 @@ def db_create_user(session, tid, user_session, request, language):
     user.salt = GCE.generate_salt(salt + ":" + user.username)
 
     user.language = request['language']
-
-    # The various options related in manage PGP keys are used here.
-    parse_pgp_options(user, request)
 
     password = request.get('password', '')
     if not password:
@@ -191,9 +187,6 @@ def db_admin_update_user(session, tid, user_session, user_id, request, language)
     # Prevent administrators to reset password change needed status
     if user.password_change_needed:
         request['password_change_needed'] = True
-
-    # The various options related in manage PGP keys are used here.
-    parse_pgp_options(user, request)
 
     user.update(request)
 

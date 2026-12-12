@@ -15,7 +15,6 @@ export class Node {
   acme: boolean;
   allow_indexing: boolean;
   adminonly: boolean;
-  pgp: boolean;
   custom_support_url: string;
   disable_admin_notification: boolean;
   disable_receiver_notification: boolean;

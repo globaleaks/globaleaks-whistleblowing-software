@@ -1890,7 +1890,7 @@ class WhistleblowerFileDownload(BaseHandler):
 
         db_log(session, tid=tid, type='access_file', user_id=user_id, object_id=wbfile.id, data={'internaltip_id': ifile.internaltip_id})
 
-        return ifile.name, ifile.id, wbfile.id, rtip.crypto_tip_prv_key, rtip.deprecated_crypto_files_prv_key, user.pgp_key_public
+        return ifile.name, ifile.id, wbfile.id, rtip.crypto_tip_prv_key, rtip.deprecated_crypto_files_prv_key
 
     @inlineCallbacks
     def get(self, wbfile_id):
@@ -1902,9 +1902,9 @@ class WhistleblowerFileDownload(BaseHandler):
         use_tip_files(itip_id, self)
 
         try:
-            name, ifile_id, wbfile_id, tip_prv_key, tip_prv_key2, pgp_key = yield self.download_wbfile(self.request.tid,
-                                                                                                       self.session.user_id,
-                                                                                                       wbfile_id)
+            name, ifile_id, wbfile_id, tip_prv_key, tip_prv_key2 = yield self.download_wbfile(self.request.tid,
+                                                                                              self.session.user_id,
+                                                                                              wbfile_id)
 
             filelocation = os.path.join(self.state.settings.attachments_path, wbfile_id)
             if not os.path.exists(filelocation):
@@ -1919,12 +1919,7 @@ class WhistleblowerFileDownload(BaseHandler):
         finally:
             release_tip_files(self)
 
-        if pgp_key:
-            # PGP wrapping encrypts the whole file; serialize it per user so a
-            # recipient cannot run several of these CPU-heavy downloads at once.
-            yield self.serialize_download(self.write_file_as_download, name, filelocation, pgp_key)
-        else:
-            yield self.write_file_as_download(name, filelocation, pgp_key)
+        yield self.write_file_as_download(name, filelocation)
 
 
 def write_rfile_to_disk(uploaded_file, crypto_key):
@@ -2019,7 +2014,7 @@ class ReceiverFileDownload(BaseHandler):
 
         db_log(session, tid=tid, type='access_file', user_id=user_id, object_id=rfile.id, data={'internaltip_id': rfile.internaltip_id})
 
-        return rfile.name, rfile.id, rtip.crypto_tip_prv_key, user.pgp_key_public
+        return rfile.name, rfile.id, rtip.crypto_tip_prv_key
 
     @inlineCallbacks
     def get(self, rfile_id):
@@ -2029,8 +2024,8 @@ class ReceiverFileDownload(BaseHandler):
         use_tip_files(itip_id, self)
 
         try:
-            name, filename, tip_prv_key, pgp_key = yield self.download_rfile(self.request.tid, self.session.user_id,
-                                                                             rfile_id)
+            name, filename, tip_prv_key = yield self.download_rfile(self.request.tid, self.session.user_id,
+                                                                    rfile_id)
 
             filelocation = os.path.join(self.state.settings.attachments_path, filename)
             directory_traversal_check(self.state.settings.attachments_path, filelocation)
@@ -2041,12 +2036,7 @@ class ReceiverFileDownload(BaseHandler):
         finally:
             release_tip_files(self)
 
-        if pgp_key:
-            # PGP wrapping encrypts the whole file; serialize it per user so a
-            # recipient cannot run several of these CPU-heavy downloads at once.
-            yield self.serialize_download(self.write_file_as_download, name, filelocation, pgp_key)
-        else:
-            yield self.write_file_as_download(name, filelocation, pgp_key)
+        yield self.write_file_as_download(name, filelocation)
 
 
 class IdentityAccessRequestsCollection(BaseHandler):

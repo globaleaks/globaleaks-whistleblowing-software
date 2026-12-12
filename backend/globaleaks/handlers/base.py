@@ -7,12 +7,10 @@ import unicodedata
 from datetime import datetime
 from urllib.parse import quote
 
-from tempfile import NamedTemporaryFile
 
 from nacl.encoding import Base64Encoder
 from twisted.internet import abstract
 from twisted.internet.defer import DeferredLock, inlineCallbacks
-from twisted.internet.threads import deferToThread
 from twisted.protocols.basic import FileSender
 from twisted.python.failure import Failure
 
@@ -28,7 +26,6 @@ from globaleaks.utils import dpop
 from globaleaks.utils.crypto import GCE, sha256
 from globaleaks.utils.ip import check_ip
 from globaleaks.utils.log import log
-from globaleaks.utils.pgp import PGPContext
 from globaleaks.utils.securetempfile import SecureTemporaryFile
 from globaleaks.utils.utility import datetime_now
 
@@ -694,25 +691,10 @@ class BaseHandler:
 
         return serve_file(self.request, fp)
 
-    def write_file_as_download(self, filename, fp, pgp_key=''):
+    def write_file_as_download(self, filename, fp):
         if isinstance(fp, str):
             fp = self.open_file(fp)
 
-        if pgp_key:
-            filename += '.pgp'
-            _fp = fp
-            out = NamedTemporaryFile()  # noqa: SIM115 - handle is returned to serve_file for streaming
-            # PGP encryption of a whole file is CPU-heavy; run it off the
-            # reactor thread so large downloads/exports cannot stall the
-            # single-threaded event loop. The response is served once the
-            # encryption completes.
-            d = deferToThread(PGPContext(pgp_key).encrypt_file, _fp, out.name)
-            d.addCallback(lambda _: self._serve_download(filename, out))
-            return d
-
-        return self._serve_download(filename, fp)
-
-    def _serve_download(self, filename, fp):
         self.request.setHeader(b'Content-Type', 'application/octet-stream')
         self.request.setHeader(b'Content-Disposition',
                                content_disposition_attachment(filename))
@@ -720,11 +702,10 @@ class BaseHandler:
         return serve_file(self.request, fp)
 
     def serialize_download(self, fn, *args):
-        # Serialize CPU-heavy downloads per user (report exports and PGP-wrapped
-        # attachment downloads): a user runs at most one at a time and the rest
-        # queue rather than being rejected, so a single user cannot multiply the
-        # decrypt/compress/encrypt cost. The lock is dropped once idle so
-        # download_locks stays bounded.
+        # Serialize the exports of the reports per user: a user runs at most one
+        # at a time and the rest queue rather than being rejected, so a single
+        # user cannot multiply the decrypt/compress cost. The lock is dropped
+        # once idle so download_locks stays bounded.
         key = self.session.user_id
         lock = self.state.download_locks.get(key)
         if lock is None:

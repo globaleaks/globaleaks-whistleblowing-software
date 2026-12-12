@@ -30,7 +30,6 @@ class TestSessionRevocationOnUpdate(helpers.TestInstanceHandler):
 
     def get_dummy_request(self):
         data = helpers.TestInstanceHandler.get_dummy_request(self)
-        data['pgp_key_remove'] = False
         return data
 
     @inlineCallbacks
@@ -93,7 +92,6 @@ class TestAdminCollection(helpers.TestCollectionHandler):
 
     def get_dummy_request(self):
         data = helpers.TestCollectionHandler.get_dummy_request(self)
-        data['pgp_key_remove'] = False
         return data
 
 
@@ -156,7 +154,6 @@ class TestAdminInstance(helpers.TestInstanceHandler):
 
     def get_dummy_request(self):
         data = helpers.TestInstanceHandler.get_dummy_request(self)
-        data['pgp_key_remove'] = False
         return data
 
     @inlineCallbacks

@@ -16,10 +16,6 @@ export class preferenceResolverModel {
   language: string;
   password_change_needed: boolean;
   password_change_date: string;
-  pgp_key_fingerprint: string;
-  pgp_key_public: string;
-  pgp_key_expiration: string;
-  pgp_key_remove: boolean;
   picture: boolean;
   tid: number;
   notification: boolean;

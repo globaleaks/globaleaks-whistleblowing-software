@@ -977,7 +977,7 @@ class _User(Model):
     two_factor_secret = Column(UnicodeText(32), default='', nullable=False)
     reminder_date = Column(DateTime, default=datetime_null, nullable=False)
 
-    # BEGIN of PGP key fields
+    # BEGIN of PGP key fields: no longer used, kept until their removal from the database
     pgp_key_fingerprint = Column(UnicodeText, default='', nullable=False)
     pgp_key_public = Column(UnicodeText, default='', nullable=False)
     pgp_key_expiration = Column(DateTime, default=datetime_null, nullable=False)

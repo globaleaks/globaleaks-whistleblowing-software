@@ -157,13 +157,7 @@ setattr(GCE, 'generate_keypair', mock_GCE_generate_keypair)
 # END MOCKS NECESSARY FOR DETERMINISTIC ENCRYPTION
 ################################################################################
 
-PGPKEYS = {}
-
 DATA_DIR = os.path.join(TEST_DIR, 'data')
-kp = os.path.join(DATA_DIR, 'gpg')
-for filename in os.listdir(kp):
-    with open(os.path.join(kp, filename)) as pgp_file:
-        PGPKEYS[filename] = pgp_file.read()
 
 
 log.print = mock_nullfunction
@@ -396,10 +390,6 @@ class MockDict:
             'language': 'en',
             'password_change_needed': False,
             'password_change_date': '1970-01-01 00:00:00.000000',
-            'pgp_key_fingerprint': '',
-            'pgp_key_public': '',
-            'pgp_key_expiration': '1970-01-01 00:00:00.000000',
-            'pgp_key_remove': False,
             'notification': True,
             'forcefully_selected': True,
             'send_activation_link': False,
@@ -504,7 +494,6 @@ class MockDict:
             'basic_auth_username': '',
             'basic_auth_password': '',
             'custom_support_url': '',
-            'pgp': False,
             'user_privacy_policy_text': '',
             'user_privacy_policy_url': ''
         }
@@ -693,7 +682,6 @@ def forge_request(uri=b'https://globaleaks.org/', tid=1,
 
 class TestGL(unittest.TestCase):
     initialize_test_database_using_archived_db = True
-    pgp_configuration = 'ALL'
     clientside_hashing = True
 
     @inlineCallbacks
@@ -756,16 +744,6 @@ class TestGL(unittest.TestCase):
         self.dummyCustodian = self.get_dummy_user('custodian', 'custodian')
         self.dummyReceiver_1 = self.get_dummy_receiver('receiver1')
         self.dummyReceiver_2 = self.get_dummy_receiver('receiver2')
-
-        if self.pgp_configuration == 'ALL':
-            self.dummyReceiver_1['pgp_key_public'] = PGPKEYS['VALID_PGP_KEY1_PUB']
-            self.dummyReceiver_2['pgp_key_public'] = PGPKEYS['VALID_PGP_KEY2_PUB']
-        elif self.pgp_configuration == 'ONE_VALID_ONE_EXPIRED':
-            self.dummyReceiver_1['pgp_key_public'] = PGPKEYS['VALID_PGP_KEY1_PUB']
-            self.dummyReceiver_2['pgp_key_public'] = PGPKEYS['EXPIRED_PGP_KEY_PUB']
-        elif self.pgp_configuration == 'NONE':
-            self.dummyReceiver_1['pgp_key_public'] = ''
-            self.dummyReceiver_2['pgp_key_public'] = ''
 
         self.dummyNode = dummyStuff.dummyNode
 

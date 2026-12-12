@@ -8,10 +8,6 @@ export class NewUser {
   description = "";
   public_name = "";
   mail_address = "";
-  pgp_key_fingerprint = "";
-  pgp_key_remove = false;
-  pgp_key_public = "";
-  pgp_key_expiration = "";
   language = "en";
   notification = true;
   forcefully_selected = false;

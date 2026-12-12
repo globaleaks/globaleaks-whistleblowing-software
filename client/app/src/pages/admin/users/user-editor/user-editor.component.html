@@ -130,44 +130,6 @@
         </div>
       </div>
     </div>
-    @if (nodeData.pgp) {
-      <div class="row">
-        <div class="col-md-12">
-          @if (user().pgp_key_fingerprint) {
-            <div class="form-group">
-              <div class="form-group">
-                <label>{{ 'Details of the PGP key:' | translate }}</label>
-                <p>
-                  <span>{{ 'Fingerprint' | translate }}</span>: <span>{{ user().pgp_key_fingerprint }}</span>
-                </p>
-                <p>
-                  <span>{{ 'Expiration date' | translate }}</span>: {{ user().pgp_key_expiration |
-                  date:"dd/MM/yyyy" }}
-                </p>
-              </div>
-              <div class="form-group">
-                <input id="user-pgp-key-remove" class="form-check-input" [(ngModel)]="user().pgp_key_remove" type="checkbox" />
-                <label for="user-pgp-key-remove">{{ 'Remove' | translate }}</label>
-              </div>
-            </div>
-          }
-          @if (user().pgp_key_fingerprint === '') {
-            <div class="form-group">
-              <div class="position-relative">
-                <label>{{ 'Set up encryption by providing a PGP public key' | translate }}</label>
-                <div>
-                  <input #uploader id="customFile" type="file" [style.display]="'none'" (change)="loadPublicKeyFile(uploader.files,user())" />
-                  <button type="button" class="btn btn-sm btn-outline-secondary" (click)="uploader.click()">
-                    <i class="fa-solid fa-upload" aria-hidden="true"></i>
-                    <span>{{ 'Upload' | translate }}</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-          }
-        </div>
-      </div>
-    }
     @if (user().role === 'admin') {
       <div class="row">
         <div class="col-md-12">

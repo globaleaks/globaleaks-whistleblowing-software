@@ -22,8 +22,6 @@ export class notificationResolverModel {
   admin_anomaly_disk_low: string;
   admin_anomaly_mail_template: string;
   admin_anomaly_mail_title: string;
-  admin_pgp_alert_mail_template: string;
-  admin_pgp_alert_mail_title: string;
   admin_signup_alert_mail_template: string;
   admin_signup_alert_mail_title: string;
   admin_test_mail_template: string;
@@ -45,8 +43,6 @@ export class notificationResolverModel {
   identity_provided_mail_title: string;
   password_reset_validation_mail_template: string;
   password_reset_validation_mail_title: string;
-  pgp_alert_mail_template: string;
-  pgp_alert_mail_title: string;
   signup_mail_template: string;
   signup_mail_title: string;
   software_update_available_mail_template: string;

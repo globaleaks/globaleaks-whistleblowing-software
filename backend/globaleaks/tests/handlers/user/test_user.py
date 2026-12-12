@@ -20,7 +20,6 @@ from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.tests import helpers
 from globaleaks.utils.crypto import generateRandomPassword, GCE, sha256
-from globaleaks.utils.utility import datetime_null
 
 
 class TestUserInstance(helpers.TestHandlerWithPopulatedDB):
@@ -31,44 +30,6 @@ class TestUserInstance(helpers.TestHandlerWithPopulatedDB):
         handler = self.request(user_id=self.dummyReceiver_1['id'], role='receiver')
 
         yield handler.get()
-
-    @inlineCallbacks
-    def test_handler_update_key(self):
-        handler = self.request(user_id=self.dummyReceiver_1['id'], role='receiver')
-
-        response = yield handler.get()
-
-        # perform and test key update
-        response['pgp_key_public'] = helpers.PGPKEYS['VALID_PGP_KEY2_PUB']
-        response['pgp_key_remove'] = False
-        handler = self.request(response, user_id=self.dummyReceiver_1['id'], role='receiver')
-        response = yield handler.put()
-
-        self.assertEqual(response['pgp_key_fingerprint'],
-                         'CECDC5D2B721900E65639268846C82DB1F9B45E2')
-
-        self.assertEqual(response['pgp_key_public'],
-                         helpers.PGPKEYS['VALID_PGP_KEY2_PUB'])
-
-        # perform and test key removal
-        response['pgp_key_remove'] = True
-        handler = self.request(response, user_id=self.dummyReceiver_1['id'], role='receiver')
-        response = yield handler.put()
-
-        self.assertEqual(response['pgp_key_fingerprint'], '')
-        self.assertEqual(response['pgp_key_public'], '')
-        self.assertEqual(response['pgp_key_expiration'], datetime_null())
-
-    @inlineCallbacks
-    def test_load_malformed_key(self):
-        handler = self.request(user_id=self.dummyReceiver_1['id'], role='receiver')
-
-        response = yield handler.get()
-
-        response['pgp_key_public'] = helpers.PGPKEYS['VALID_PGP_KEY1_PUB'].replace('A', 'B')
-        response['pgp_key_remove'] = False
-        handler = self.request(response, user_id=self.dummyReceiver_1['id'], role='receiver')
-        yield self.assertFailure(handler.put(), errors.InputValidationError)
 
     @inlineCallbacks
     def test_change_name(self):

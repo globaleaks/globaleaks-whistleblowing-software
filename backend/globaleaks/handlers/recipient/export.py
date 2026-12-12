@@ -21,7 +21,6 @@ from globaleaks.rest import errors
 from globaleaks.settings import Settings
 from globaleaks.utils.crypto import GCE
 from globaleaks.utils.fs import directory_traversal_check
-from globaleaks.utils.securetempfile import SecureTemporaryFile
 from globaleaks.utils.templating import Templating
 from globaleaks.utils.utility import datetime_now, datetime_null, msdos_encode
 from globaleaks.utils.zipstream import ZipInfo, ZipStream, ZipStreamProducer
@@ -124,7 +123,7 @@ def get_tip_export(session, tid, user_id, itip_id, language):
 
     db_log(session, tid=tid, type='export_report', user_id=user_id, object_id=itip.id)
 
-    return user.pgp_key_public, serialize_rtip_export(session, user, itip, rtip, context, language)
+    return serialize_rtip_export(session, user, itip, rtip, context, language)
 
 
 def create_pdf_report(input_text, data):
@@ -228,8 +227,6 @@ def prepare_tip_export(user_session, tip_export):
     for file_dict in tip_export['tip'].pop('wbfiles'):
         if file_dict.get('masked'):
             continue
-        if file_dict.get('status', '') == 'encrypted':
-            file_dict['name'] += '.pgp'
         file_dict['name'] = archive_name(names, 'files', file_dict['name'])
 
     for file_dict in tip_export['tip'].pop('rfiles'):
@@ -258,9 +255,8 @@ class ExportHandler(BaseHandler):
     handler_exec_time_threshold = 3600
 
     def get(self, itip_id):
-        # Serialize exports per user (shared with PGP-wrapped attachment
-        # downloads): at most one heavy download per user runs at a time, the
-        # rest queue rather than being rejected.
+        # Serialize exports per user: at most one runs at a time, the rest
+        # queue rather than being rejected.
         return self.serialize_download(self._export, itip_id)
 
     @inlineCallbacks
@@ -269,47 +265,28 @@ class ExportHandler(BaseHandler):
         # complete: the files are read with the key of the report read here
         use_tip_files(itip_id, self)
         try:
-            pgp_key, tip_export = yield get_tip_export(self.request.tid,
-                                                       self.session.user_id,
-                                                       itip_id,
-                                                       self.request.language)
+            tip_export = yield get_tip_export(self.request.tid,
+                                              self.session.user_id,
+                                              itip_id,
+                                              self.request.language)
 
-            yield self._write_export(pgp_key, tip_export)
+            yield self._write_export(tip_export)
         finally:
             release_tip_files(self)
 
     @inlineCallbacks
-    def _write_export(self, pgp_key, tip_export):
+    def _write_export(self, tip_export):
         filename = "report-" + str(tip_export["tip"]["progressive"]) + ".zip"
 
         files = yield prepare_tip_export(self.session, tip_export)
 
         zipstream = ZipStream(files)
 
-        if pgp_key:
-            # PGP wrapping needs the complete archive before it can be
-            # encrypted, so the archive is assembled to a temporary file first.
-            # Both the build (decrypt + compress + re-encrypt to disk) and the
-            # subsequent PGP encryption are CPU/disk-heavy, so they run off the
-            # reactor thread; a large export cannot stall the single-threaded
-            # event loop.
-            stf = SecureTemporaryFile(self.state.settings.tmp_path)
-
-            def build_archive():
-                with stf.open('w') as f:
-                    for x in zipstream:
-                        f.write(x)
-
-            yield deferToThread(build_archive)
-
-            with stf.open('r') as f:
-                yield self.write_file_as_download(filename, f, pgp_key)
-        else:
-            # Without PGP the archive is streamed straight to the client through
-            # a back-pressure-aware producer that yields to the reactor between
-            # chunks, so neither memory nor a single contiguous block of reactor
-            # time grows with the archive size.
-            self.request.setHeader(b'Content-Type', b'application/octet-stream')
-            self.request.setHeader(b'Content-Disposition',
-                                   content_disposition_attachment(filename))
-            yield ZipStreamProducer(self, zipstream).start()
+        # The archive is streamed straight to the client through a
+        # back-pressure-aware producer that yields to the reactor between
+        # chunks, so neither memory nor a single contiguous block of reactor
+        # time grows with the archive size.
+        self.request.setHeader(b'Content-Type', b'application/octet-stream')
+        self.request.setHeader(b'Content-Disposition',
+                               content_disposition_attachment(filename))
+        yield ZipStreamProducer(self, zipstream).start()

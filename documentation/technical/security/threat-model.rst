@@ -107,7 +107,6 @@ The following information types are involved in GlobaLeaks:
    "Submission attachments", "Files associated with a submission."
    "Platform configuration", "Data for configuring and customizing the platform."
    "Software files", "All files required for the software to function, including default configurations."
-   "Email notifications", "Data sent to notify recipients of new reports via email."
 
 Below is a matrix showing the different security measures applied to data.
 
@@ -116,7 +115,6 @@ Below is a matrix showing the different security measures applied to data.
 
    "Questionnaire answers", "Encrypted in the database with per-user/per-submission keys", "Keyword filters", "Antispam, Anti-XSS"
    "Submission attachments", "Encrypted on the filesystem with per-user/per-submission keys", "Extension blocking, Antivirus", "N/A"
-   "Email notifications", "Encrypted with PGP when recipient keys are available", "Antispam to prevent flooding", "N/A"
 
 Threats to anonymity and confidentiality
 ========================================

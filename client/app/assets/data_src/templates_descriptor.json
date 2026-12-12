@@ -107,34 +107,6 @@
     "{FreeMemory}",
     "{TotalMemory}"
   ],
-  "admin_pgp_alert_mail_template":[
-    "{NodeName}",
-    "{TorSite}",
-    "{HTTPSSite}",
-    "{TorUrl}",
-    "{HTTPSUrl}",
-    "{Site}",
-    "{Url}",
-    "{DocumentationUrl}",
-    "{LoginUrl}",
-    "{RecipientName}",
-    "{Username}",
-    "{PGPKeyInfoList}"
-  ],
-  "admin_pgp_alert_mail_title":[
-    "{NodeName}",
-    "{TorSite}",
-    "{HTTPSSite}",
-    "{TorUrl}",
-    "{HTTPSUrl}",
-    "{Site}",
-    "{Url}",
-    "{DocumentationUrl}",
-    "{LoginUrl}",
-    "{RecipientName}",
-    "{Username}",
-    "{PGPKeyInfoList}"
-  ],
   "admin_signup_alert_mail_template":[
     "{NodeName}",
     "{TorSite}",
@@ -413,34 +385,6 @@
     "{LoginUrl}",
     "{RecipientName}",
     "{Username}"
-  ],
-  "pgp_alert_mail_template":[
-    "{NodeName}",
-    "{TorSite}",
-    "{HTTPSSite}",
-    "{TorUrl}",
-    "{HTTPSUrl}",
-    "{Site}",
-    "{Url}",
-    "{DocumentationUrl}",
-    "{LoginUrl}",
-    "{RecipientName}",
-    "{Username}",
-    "{PGPKeyInfo}"
-  ],
-  "pgp_alert_mail_title":[
-    "{NodeName}",
-    "{TorSite}",
-    "{HTTPSSite}",
-    "{TorUrl}",
-    "{HTTPSUrl}",
-    "{Site}",
-    "{Url}",
-    "{DocumentationUrl}",
-    "{LoginUrl}",
-    "{RecipientName}",
-    "{Username}",
-    "{PGPKeyInfo}"
   ],
   "signup_mail_template":[
     "{NodeName}",

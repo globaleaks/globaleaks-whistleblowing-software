@@ -32,5 +32,6 @@ class SupportHandler(BaseHandler):
                                        self.request.hostname,
                                        request['text'])
 
-        self.state.schedule_support_email(self.request.tid, email)
         log.debug("Received support request and forwarded to administrators")
+
+        self.state.schedule_support_email(self.request.tid, email)
