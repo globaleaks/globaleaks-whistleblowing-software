@@ -199,12 +199,19 @@ class ZipStream:
 
         yield header
 
-        while True:
-             buf = fo.read(8 * 1024)
-             if not buf:
-               break
+        try:
+            while True:
+                buf = fo.read(8 * 1024)
+                if not buf:
+                    break
 
-             yield self.zipinfo_update(zipinfo, cmpr, buf)
+                yield self.zipinfo_update(zipinfo, cmpr, buf)
+        except Exception:
+            # A file read in part is not listed in the central directory:
+            # what has been written of it is ignored by the readers of the
+            # archive, in place of an entry corrupted or passing for complete
+            self.filelist.remove(zipinfo)
+            raise
 
         yield self.zipinfo_close(zipinfo, cmpr)
 
