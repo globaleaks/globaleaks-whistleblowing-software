@@ -27,7 +27,11 @@ from globaleaks.utils.sock import listen_tcp_on_sock, listen_tls_on_sock
 def fail_startup(excep):
     log.err("ERROR: Cannot start GlobaLeaks. Please manually examine the exception.")
     log.err("EXCEPTION: %s", excep)
-    log.debug('TRACE: %s', traceback.format_exc(excep))
+    log.debug('TRACE: %s', ''.join(traceback.format_exception(type(excep), excep, excep.__traceback__)))
+
+    # Reported as a failure and not started again by systemd (RestartPreventExitStatus)
+    State.exit_code = 78
+
     if reactor.running:
         reactor.stop()
 
@@ -81,6 +85,10 @@ class Service(service.Service):
             ret = update_db()
 
             if ret == -1 or self.state.settings.migrate_only:
+                if ret == -1:
+                    # A failed migration
+                    State.exit_code = 78
+
                 if reactor.running:
                     reactor.stop()
                 return

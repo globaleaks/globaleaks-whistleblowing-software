@@ -120,6 +120,9 @@ class StateClass(ObjectDict, metaclass=Singleton):
 
         self.shutdown = False
 
+        # The exit code of the process, set by a failed startup
+        self.exit_code = 0
+
     def init_environment(self):
         os.umask(0o77)
         self.settings.eval_paths()
@@ -266,7 +269,7 @@ class StateClass(ObjectDict, metaclass=Singleton):
             tw(db_schedule_email, tid, mail_address, subject, text)
 
     def schedule_exception_email(self, tid, exception_text, *args):
-        if not hasattr(self.tenants[tid].cache, 'notification'):
+        if tid not in self.tenants or not hasattr(self.tenants[tid].cache, 'notification'):
             log.err("Error: Cannot send mail exception before complete initialization.")
             return
 
