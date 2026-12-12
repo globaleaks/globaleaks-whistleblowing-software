@@ -51,6 +51,11 @@ export class HttpsComponent implements OnInit {
       );
   }
 
+  // The hostname is the one of the certificate in use: not changed while the HTTPS is enabled
+  httpsEnabled(): boolean {
+    return !!this.tlsConfig && this.tlsConfig.enabled;
+  }
+
   parseTLSConfig(tlsConfig: TlsConfig): void {
     this.tlsConfig = tlsConfig;
 

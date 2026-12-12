@@ -76,6 +76,27 @@ class TestFileHandler(helpers.TestHandler):
         yield self.get_and_check(n, False)
 
     @inlineCallbacks
+    def test_files_in_use_are_neither_removed_nor_replaced(self):
+        # With the HTTPS enabled its files are not changed: a key replaced, or
+        # a certificate or a chain, would leave it enabled on a configuration
+        # that does not load at the next restart
+        yield tw(https.db_load_https_key, 1, helpers.HTTPS_DATA['key'])
+        yield tw(https.db_load_https_cert, 1, helpers.HTTPS_DATA['cert'])
+        yield tw(https.db_load_https_chain, 1, helpers.HTTPS_DATA['chain'])
+        yield self.request(role='admin', handler_cls=https.ConfigHandler).post()
+
+        for name in ('key', 'cert', 'chain'):
+            handler = self.request({'name': name, 'content': helpers.HTTPS_DATA[name]}, role='admin')
+            yield self.assertFailure(handler.post(name), errors.ForbiddenOperation)
+            yield self.assertFailure(handler.delete(name), errors.ForbiddenOperation)
+
+        yield self.assertFailure(self.request({'name': 'key'}, role='admin').put('key'), errors.ForbiddenOperation)
+        yield self.assertFailure(self.request(role='admin', handler_cls=https.AcmeHandler).post(), errors.ForbiddenOperation)
+
+        config = yield tw(https.db_load_tls_config, 1)
+        self.assertEqual(config['ssl_key'], helpers.HTTPS_DATA['key'])
+
+    @inlineCallbacks
     def test_cert_file(self):
         n = 'cert'
 
