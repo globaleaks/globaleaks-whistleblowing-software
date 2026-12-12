@@ -42,6 +42,32 @@ class TestZipStream(helpers.TestGL):
                 else:
                     self.assertTrue(ff.file_size == os.stat(_THIS_FILE).st_size)
 
+    def test_file_read_in_part_is_not_listed(self):
+        # A file failing while being read has been written in part: it is
+        # not listed, in place of an entry corrupted or passing for complete,
+        # and the files following it are readable.
+        class FailingFile(BytesIO):
+            def read(self, size=-1):
+                if self.tell():
+                    raise OSError("Input/output error")
+
+                return BytesIO.read(self, size)
+
+        payload = os.urandom(64 * 1024)
+        files = [
+            {'name': 'a.bin', 'fo': BytesIO(payload)},
+            {'name': 'b.bin', 'fo': FailingFile(payload)},
+            {'name': 'c.bin', 'fo': BytesIO(payload)},
+        ]
+
+        output = BytesIO(b''.join(ZipStream(files)))
+
+        with ZipFile(output, 'r') as f:
+            self.assertIsNone(f.testzip())
+            self.assertEqual(f.namelist(), ['a.bin', 'c.bin'])
+            for name in f.namelist():
+                self.assertEqual(f.read(name), payload)
+
     def test_zipstreamproducer_streams_complete_archive(self):
         # Content larger than a single producer chunk forces multiple
         # resumeProducing() iterations. A non-persistent iterator would create
