@@ -9,7 +9,7 @@ from nacl.encoding import Base64Encoder
 from twisted.trial import unittest
 
 from globaleaks import models
-from globaleaks.handlers import base
+from globaleaks.handlers import base, custodian
 from globaleaks.handlers.recipient import rtip
 from globaleaks.handlers.whistleblower import wbtip
 from globaleaks.jobs.delivery import Delivery
@@ -1423,3 +1423,76 @@ class TestIdentityAccessRequestsCollection(helpers.TestHandlerWithPopulatedDB):
         for rtip_desc in rtip_descs:
             handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
             yield handler.post(rtip_desc['id'])
+
+    @inlineCallbacks
+    def test_request_is_refused_while_a_pending_one_can_still_be_replied(self):
+        # A recipient could otherwise issue requests over and over on the
+        # same report, each of them mailed to every custodian.
+        body = {
+            'request_motivation': ''
+        }
+
+        rtip_desc = (yield self.get_rtips())[0]
+
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        iar = yield handler.post(rtip_desc['id'])
+        self.assertEqual(iar['reply'], 'pending')
+
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield self.assertFailure(handler.post(rtip_desc['id']), errors.ForbiddenOperation)
+
+        handler = self.request(body, role='receiver', user_id=self.dummyReceiver_2['id'])
+        yield self.assertFailure(handler.post(rtip_desc['id']), errors.ForbiddenOperation)
+
+        # The custodian the request was addressed to is not there anymore to
+        # reply: the report is not left without a way to ask for the identity
+        yield self.set_user_enabled(self.dummyCustodian['id'], False)
+
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield handler.post(rtip_desc['id'])
+
+    @inlineCallbacks
+    def test_authorized_request_prevails_over_the_following_ones(self):
+        # A request issued while another one is pending is accepted when the
+        # custodians of the first one are not there anymore to reply but,
+        # denied, does not hide the identity that the first one has disclosed.
+        body = {
+            'request_motivation': ''
+        }
+
+        custodian2 = yield helpers.create_user(1, None, self.get_dummy_user('custodian', 'custodian2'), 'en')
+        yield self.mock_users_keys()
+        yield self.set_user_enabled(custodian2['id'], False)
+
+        rtip_desc = (yield self.get_rtips())[0]
+
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        iar1 = yield handler.post(rtip_desc['id'])
+        self.assertEqual(iar1['reply'], 'pending')
+
+        # The custodian of the first request leaves and another one arrives
+        yield self.set_user_enabled(self.dummyCustodian['id'], False)
+        yield self.set_user_enabled(custodian2['id'], True)
+
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        iar2 = yield handler.post(rtip_desc['id'])
+        self.assertEqual(iar2['reply'], 'pending')
+
+        # The custodian of the first request comes back and authorizes it
+        yield self.set_user_enabled(self.dummyCustodian['id'], True)
+
+        yield custodian.update_identityaccessrequest(1, self.dummyCustodian['id'], iar1['id'],
+                                                     {'reply': 'authorized', 'reply_motivation': ''},
+                                                     helpers.USER_PRV_KEY)
+
+        yield custodian.update_identityaccessrequest(1, custodian2['id'], iar2['id'],
+                                                     {'reply': 'denied', 'reply_motivation': ''},
+                                                     helpers.USER_PRV_KEY)
+
+        rtip_desc = (yield self.get_rtips())[0]
+        self.assertEqual(rtip_desc['iar']['id'], iar1['id'])
+        self.assertEqual(rtip_desc['iar']['reply'], 'authorized')
+
+        # Once authorized no other request is accepted
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield self.assertFailure(handler.post(rtip_desc['id']), errors.ForbiddenOperation)
