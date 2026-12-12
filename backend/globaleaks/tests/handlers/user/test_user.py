@@ -279,6 +279,20 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
                                  errors.InvalidAuthentication)
 
     @inlineCallbacks
+    def test_user_change_password_refuses_invalid_keys(self):
+        # Missing, not a string, not base64, not the 32 bytes of a key
+        for args in ({},
+                     {'current_password': helpers.VALID_KEY},
+                     {'current_password': helpers.VALID_KEY, 'new_password': 5},
+                     {'current_password': helpers.VALID_KEY, 'new_password': '!!!'},
+                     {'current_password': helpers.VALID_KEY, 'new_password': ''},
+                     {'current_password': helpers.VALID_KEY, 'new_password': 'YWJj'},
+                     {'current_password': 5, 'new_password': helpers.VALID_KEY},
+                     {'current_password': '!!!', 'new_password': helpers.VALID_KEY}):
+            yield self.assertFailure(self._test_operation_handler('change_password', args),
+                                     errors.InputValidationError)
+
+    @inlineCallbacks
     def test_user_change_password_forced_skips_confirmation(self):
         # When a password change is forced (first login or password reset) the
         # session is flagged and the current credential is not required, as the

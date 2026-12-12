@@ -139,6 +139,15 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
                                             'password': helpers.VALID_KEY},
                                            headers={'x-confirmation': confirmation})
 
+    @defer.inlineCallbacks
+    def test_admin_set_user_password_refuses_what_is_not_a_key(self):
+        # Not a key derived by the client: refused, and not an error
+        for password in ['', 'YWJj', 5]:
+            yield self.assertFailure(self._test_operation_handler('set_user_password',
+                                                                  {'user_id': self.dummyReceiver_1['id'],
+                                                                   'password': password}),
+                                     errors.InputValidationError)
+
     def test_admin_set_user_password_requires_confirmation(self):
         # Without a valid confirmation of the operator's credential the
         # operation must be rejected.

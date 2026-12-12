@@ -11,7 +11,7 @@ from globaleaks.handlers.admin.notification import db_get_notification
 from globaleaks.handlers.operation import OperationHandler
 from globaleaks.handlers.user.reset_password import db_generate_password_reset_token
 from globaleaks.handlers.user import get_user
-from globaleaks.handlers.user.operation import disable_2fa
+from globaleaks.handlers.user.operation import decode_password_key, disable_2fa
 from globaleaks.models import Config, InternalTip, User
 from globaleaks.models.config import db_get_protected_users, db_set_config_variable, ConfigFactory, ConfigL10NFactory
 from globaleaks.orm import db_del, db_get, db_log, db_write_lock, transact, tw
@@ -340,7 +340,7 @@ def db_set_user_password(session, tid, user_session, user_id, key):
     if user.crypto_pub_key and not user_session.ek:
         return
 
-    key = Base64Encoder.decode(key.encode())
+    key = decode_password_key(key)
 
     if user.crypto_pub_key and user_session.ek:
         user_cc = db_get_user_escrow_cc(session, user_session, user)
