@@ -1,10 +1,14 @@
 # Handlers dealing with platform authentication
+import threading
+
 from datetime import timedelta
 from sqlalchemy import exists, func, or_, and_
 
 from nacl.encoding import Base64Encoder
-from twisted.internet.defer import inlineCallbacks
-from twisted.internet.threads import deferToThread
+from twisted.internet import reactor
+from twisted.internet.defer import CancelledError, inlineCallbacks
+from twisted.internet.threads import deferToThread, deferToThreadPool
+from twisted.python.threadpool import ThreadPool
 
 import globaleaks.handlers.auth.token
 
@@ -22,13 +26,139 @@ from globaleaks.utils.log import log
 from globaleaks.utils.utility import datetime_now
 
 
+# The keys of the receipts and of the passwords of the previous kind are
+# derived by the server, each taking seconds, one at a time (see GCE.argon2id).
+# They are derived on a thread of their own before the transaction of the
+# login, of the submission or of the change of the receipt: on the threads of
+# the pool of the transactions a row of such requests held every thread and
+# stopped the transactions of every tenant.
+#
+# The requests wait for their turn; beyond LEGACY_KDF_MAX_PENDING of them,
+# around a minute of derivations, a login is refused in place of queued. The
+# receipts of the reports being submitted always wait; the changes of a
+# receipt are refused as the logins.
+LEGACY_KDF_MAX_PENDING = 16
+legacy_kdf_pool = None
+legacy_kdf_pending = 0
+
+
+def get_legacy_kdf_pool():
+    global legacy_kdf_pool
+
+    if legacy_kdf_pool is None:
+        legacy_kdf_pool = ThreadPool(1, 1, 'legacy_kdf')
+        legacy_kdf_pool.start()
+        reactor.addSystemEventTrigger('during', 'shutdown', legacy_kdf_pool.stop)
+
+    return legacy_kdf_pool
+
+
+def legacy_kdf_done():
+    global legacy_kdf_pending
+    legacy_kdf_pending -= 1
+
+
+def legacy_kdf_derive(cancelled, derive, *args):
+    """
+    Derive a key on the thread of the derivations
+
+    A derivation is counted among the pending ones until its turn is over,
+    and not until its request is: the request of a client that closes its
+    connection is cancelled at once (see rest.api) while its derivation
+    remains queued, and counted as over would leave room for others without
+    any limit. The key of a request already cancelled is not derived.
+    """
+    try:
+        if cancelled.is_set():
+            return None
+
+        return derive(*args)
+    finally:
+        reactor.callFromThread(legacy_kdf_done)
+
+
+@inlineCallbacks
+def legacy_kdf_run(derive, *args, refusable=True):
+    """
+    Run a derivation on the thread of the derivations, refused beyond
+    LEGACY_KDF_MAX_PENDING pending ones
+
+    :param refusable: False for the derivations that wait for their turn
+                      whatever the queue (e.g. of a report being submitted,
+                      that is not to be lost to the logins of others)
+    """
+    global legacy_kdf_pending
+
+    if refusable and legacy_kdf_pending >= LEGACY_KDF_MAX_PENDING:
+        raise errors.ForbiddenOperation
+
+    legacy_kdf_pending += 1
+
+    cancelled = threading.Event()
+
+    try:
+        d = deferToThreadPool(reactor, get_legacy_kdf_pool(), legacy_kdf_derive, cancelled, derive, *args)
+    except Exception:
+        # Not queued (e.g. the pool stopped at the shutdown): not pending
+        legacy_kdf_done()
+        raise
+
+    try:
+        return (yield d)
+    except CancelledError:
+        cancelled.set()
+        raise
+
+
+@inlineCallbacks
+def legacy_calculate_key_and_hash(secret, salt):
+    """
+    Derive the key and the hash of a receipt or of a password of the previous kind
+
+    :param salt: The salt, None if no key is to be derived
+    :return: A tuple (salt, key, hash) for the transaction of the login, with
+             no key if its derivation has failed, or None if no key is to be derived
+    """
+    if not salt:
+        return None
+
+    try:
+        key, hash = yield legacy_kdf_run(GCE.calculate_key_and_hash, secret, salt)
+    except (CancelledError, errors.ForbiddenOperation):
+        raise
+    except Exception:
+        return salt, None, None
+
+    return salt, key, hash
+
+
+def db_get_legacy_key_and_hash(derived, secret, salt):
+    """
+    Return the key and the hash derived before the transaction (see
+    legacy_calculate_key_and_hash), deriving them only if not provided for the salt
+    """
+    if derived is not None and derived[0] == salt:
+        if derived[1] is None:
+            raise errors.InvalidAuthentication
+
+        return derived[1], derived[2]
+
+    return GCE.calculate_key_and_hash(secret, salt)
+
+
 def db_receipt_auth_is_legacy(session, tid):
     # Legacy server-hashed mode while any pre-key receipt_hash (length < 64) remains.
     return session.query(exists().where(and_(InternalTip.tid == tid,
                                               func.length(InternalTip.receipt_hash) < 64))).scalar()
 
 
-def db_set_receipt_hash(session, tid, itip, receipt):
+def db_get_receipt_key(session, tid, receipt, keys=None):
+    """
+    Return the key of a receipt
+
+    :param keys: The keys derived by the previous attempts of a transaction,
+                 not to derive them again (seconds) when it is retried
+    """
     # In key mode the receipt must be the client-derived 32-byte key; rejecting
     # any other format prevents a submission from downgrading the tenant mode.
     if not db_receipt_auth_is_legacy(session, tid):
@@ -40,13 +170,25 @@ def db_set_receipt_hash(session, tid, itip, receipt):
         if len(key) != 32:
             raise errors.InputValidationError
 
-        itip.receipt_hash = sha256(key).decode()
-    else:
-        # The server derives the client key from the receipt, so that the tenant
-        # switches to key mode once its server-hashed reports expire.
-        salt = ConfigFactory(session, tid).get_val('receipt_salt')
-        key = Base64Encoder.decode(GCE.derive_key(receipt, salt))
-        itip.receipt_hash = sha256(key).decode()
+        return key
+
+    # The server derives the client key from the receipt, so that the tenant
+    # switches to key mode once its server-hashed reports expire.
+    salt = ConfigFactory(session, tid).get_val('receipt_salt')
+
+    if keys is None:
+        keys = {}
+
+    if (receipt, salt) not in keys:
+        keys[(receipt, salt)] = Base64Encoder.decode(GCE.derive_key(receipt, salt))
+
+    return keys[(receipt, salt)]
+
+
+def db_set_receipt_hash(session, tid, itip, receipt, keys=None):
+    key = db_get_receipt_key(session, tid, receipt, keys)
+
+    itip.receipt_hash = sha256(key).decode()
 
     return key
 
@@ -87,13 +229,42 @@ def db_login_failure(session, tid, whistleblower=False, user_id=None):
 
 
 @transact
-def login_whistleblower(session, tid, receipt, client_using_tor, dpop_jkt=''):
+def get_legacy_receipt_salt(session, tid):
+    """
+    Return the salt of the receipts of a tenant if their keys are derived by the server
+    """
+    if db_receipt_auth_is_legacy(session, tid):
+        return ConfigFactory(session, tid).get_val('receipt_salt')
+
+
+@inlineCallbacks
+def legacy_derive_receipt_keys(tid, receipt, refusable=False):
+    """
+    Derive, on the thread of the derivations and before the transaction, the
+    key of a receipt sent in clear to a tenant in the legacy mode
+
+    :param refusable: True for the derivations refused, as the ones of the
+                      logins, beyond the pending ones (see legacy_kdf_run)
+    :return: The keys for db_get_receipt_key
+    """
+    salt = yield get_legacy_receipt_salt(tid)
+    if not salt:
+        return {}
+
+    key = yield legacy_kdf_run(GCE.derive_key, receipt, salt, refusable=refusable)
+
+    return {(receipt, salt): Base64Encoder.decode(key)}
+
+
+@transact
+def login_whistleblower(session, tid, receipt, client_using_tor, dpop_jkt='', derived=None):
     """
     Login transaction for whistleblowers' access
 
     :param session: An ORM session
     :param tid: A tenant ID
     :param receipt: A provided receipt
+    :param derived: The key derived before the transaction (see legacy_calculate_key_and_hash)
     :return: Returns a user session in case of success
     """
     legacy = db_receipt_auth_is_legacy(session, tid)
@@ -103,7 +274,7 @@ def login_whistleblower(session, tid, receipt, client_using_tor, dpop_jkt=''):
             hash = sha256(key).decode()
         else:
             salt = ConfigFactory(session, tid).get_val('receipt_salt')
-            key, hash = GCE.calculate_key_and_hash(receipt, salt)
+            key, hash = db_get_legacy_key_and_hash(derived, receipt, salt)
 
             # The client-derived key, for tenants holding both formats
             client_key = Base64Encoder.decode(hash)
@@ -145,8 +316,39 @@ def login_whistleblower(session, tid, receipt, client_using_tor, dpop_jkt=''):
     return session
 
 
+def db_get_login_user(session, tid, username):
+    if tid in State.tenants and State.tenants[tid].cache.simplified_login:
+        return session.query(User).filter(or_(User.id == username,
+                                              User.username == username),
+                                          User.enabled.is_(True),
+                                          User.tid == tid).one_or_none()
+
+    return session.query(User).filter(User.username == username,
+                                      User.enabled.is_(True),
+                                      User.tid == tid).one_or_none()
+
+
 @transact
-def login(session, tid, username, password, authcode, client_using_tor, client_ip, dpop_jkt=''):
+def get_legacy_password_salt(session, tid, username, client_ip, client_using_tor):
+    """
+    Return the salt of a user if the key of its password is derived by the
+    server, None if the login is refused anyway by the network it comes from
+    (see connection_check): its derivation would take its turn for nothing
+    """
+    user = db_get_login_user(session, tid, username)
+    if user is None or len(user.hash) == 64:
+        return None
+
+    try:
+        connection_check(tid, user.role, client_ip, client_using_tor)
+    except errors.InvalidAuthentication:
+        return None
+
+    return user.salt
+
+
+@transact
+def login(session, tid, username, password, authcode, client_using_tor, client_ip, dpop_jkt='', derived=None):
     """
     Login transaction for users' access
 
@@ -157,17 +359,10 @@ def login(session, tid, username, password, authcode, client_using_tor, client_i
     :param authcode: A provided authcode
     :param client_using_tor: A boolean signaling Tor usage
     :param client_ip:  The client IP
+    :param derived: The key derived before the transaction (see legacy_calculate_key_and_hash)
     :return: Returns a user session in case of success
     """
-    if tid in State.tenants and State.tenants[tid].cache.simplified_login:
-        user = session.query(User).filter(or_(User.id == username,
-                                              User.username == username),
-                                          User.enabled.is_(True),
-                                          User.tid == tid).one_or_none()
-    else:
-        user = session.query(User).filter(User.username == username,
-                                          User.enabled.is_(True),
-                                          User.tid == tid).one_or_none()
+    user = db_get_login_user(session, tid, username)
 
     if not user:
         db_login_failure(session, tid, 0)
@@ -179,7 +374,7 @@ def login(session, tid, username, password, authcode, client_using_tor, client_i
             key = Base64Encoder.decode(password.encode())
             hash = sha256(key).decode()
         else:
-            key, hash = GCE.calculate_key_and_hash(password, user.salt)
+            key, hash = db_get_legacy_key_and_hash(derived, password, user.salt)
     except Exception:
         db_login_failure(session, tid, 0, user_id=user.id)
 
@@ -272,13 +467,18 @@ class AuthenticationHandler(BaseHandler):
         if tid == 0:
             tid = self.request.tid
 
+        salt = yield get_legacy_password_salt(tid, request['username'], self.request.client_ip,
+                                              self.request.client_using_tor)
+        derived = yield legacy_calculate_key_and_hash(request['password'], salt)
+
         session = yield login(tid,
                               request['username'],
                               request['password'],
                               request['authcode'],
                               self.request.client_using_tor,
                               self.request.client_ip,
-                              self.get_dpop_thumbprint())
+                              self.get_dpop_thumbprint(),
+                              derived)
 
         if session.cc:
             yield enqueue_user(session.user_tid, session.user_id, session.cc, escrow=bool(session.ek))
@@ -345,9 +545,13 @@ class ReceiptAuthHandler(BaseHandler):
         dpop_jkt = self.get_dpop_thumbprint()
 
         if request['receipt']:
+            salt = yield get_legacy_receipt_salt(self.request.tid)
+            derived = yield legacy_calculate_key_and_hash(request['receipt'], salt)
+
             session = yield login_whistleblower(self.request.tid, request['receipt'],
                                                 self.request.client_using_tor,
-                                                dpop_jkt=dpop_jkt)
+                                                dpop_jkt=dpop_jkt,
+                                                derived=derived)
 
             if session.cc:
                 yield enqueue_whistleblower(session.tid, session.user_id, session.cc)
