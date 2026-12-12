@@ -1,7 +1,6 @@
 # Handlers implementing platform signup
-from twisted.internet.threads import deferToThread
+from twisted.internet.defer import inlineCallbacks
 from globaleaks import models
-from globaleaks.db import sync_refresh_tenant_cache
 from globaleaks.handlers.admin.node import db_admin_serialize_node
 from globaleaks.handlers.admin.notification import db_get_notification
 from globaleaks.handlers.admin.tenant import db_create as db_create_tenant, db_wizard
@@ -115,6 +114,7 @@ def signup_activation(session, token, hostname, language):
     :param token: A activation token
     :param hostname: The choosen hostname
     :param language: A language of the request
+    :return: The id of the tenant activated
     """
     config = ConfigFactory(session, 1)
 
@@ -185,7 +185,7 @@ def signup_activation(session, token, hostname, language):
 
     State.format_and_send_mail(session, 1, signup.email, template_vars)
 
-    deferToThread(sync_refresh_tenant_cache, tenant)
+    return tenant.id
 
 
 class Signup(BaseHandler):
@@ -213,5 +213,14 @@ class SignupActivation(BaseHandler):
     root_tenant_only = True
     invalidate_cache = True
 
+    @inlineCallbacks
     def post(self, token):
-        return signup_activation(token, self.request.hostname, self.request.language)
+        tid = yield signup_activation(token, self.request.hostname, self.request.language)
+        if not tid:
+            # Nothing has changed: no tenant is refreshed on an invalid token
+            self.invalidate_cache = False
+            return {}
+
+        # The tenant is loaded once the activation is committed, alone: from
+        # inside the transaction the refresh could not see it yet
+        self.invalidate_cache_tid = tid

@@ -1,5 +1,6 @@
 # -*- coding: UTF-8
 from sqlalchemy import and_, func, or_
+from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
 from globaleaks.db.appdata import load_appdata, db_load_defaults
@@ -324,6 +325,7 @@ class TenantCollection(BaseHandler):
         """
         return get_tenant_list()
 
+    @inlineCallbacks
     def post(self):
         """
         Create a new tenant
@@ -331,7 +333,12 @@ class TenantCollection(BaseHandler):
         request = self.validate_request(self.request.content.read(),
                                         requests.AdminTenantDesc)
 
-        return create_and_initialize(request)
+        t = yield create_and_initialize(request)
+
+        # Only the new tenant is loaded, and not all of them once more
+        self.invalidate_cache_tid = t['id']
+
+        return t
 
 
 class TenantInstance(BaseHandler):
@@ -349,6 +356,9 @@ class TenantInstance(BaseHandler):
         request = self.validate_request(self.request.content.read(),
                                         requests.AdminTenantDesc)
 
+        # Only the tenant updated is refreshed, and not all of them
+        self.invalidate_cache_tid = int(tid)
+
         return update(int(tid), request)
 
     def delete(self, tid):
@@ -356,5 +366,8 @@ class TenantInstance(BaseHandler):
         Delete the specified tenant.
         """
         self.check_confirmation()
+
+        # The tenant deleted is unloaded with no need to refresh all the others
+        self.invalidate_cache_tid = int(tid)
 
         return tw(db_del, models.Tenant, models.Tenant.id == int(tid))

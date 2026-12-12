@@ -29,3 +29,11 @@ class TestCache(unittest.TestCase):
         Cache.invalidate(1)
         self.assertIsNone(Cache.get(1, b"/test", "en"))
         self.assertIsNone(Cache.get(2, b"/test", "en"))
+
+    def test_cache_invalidates_only_the_root_tenant(self):
+        Cache.set(1, b"/test", "en", b"application/json", "cached_response")
+        Cache.set(2, b"/test", "en", b"application/json", "cached_response2")
+
+        Cache.invalidate(1, True)
+        self.assertIsNone(Cache.get(1, b"/test", "en"))
+        self.assertIsNotNone(Cache.get(2, b"/test", "en"))

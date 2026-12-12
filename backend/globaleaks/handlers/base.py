@@ -301,6 +301,16 @@ class BaseHandler:
     handler_exec_time_threshold = 120
     cache_resource = False
     invalidate_cache = False
+
+    # For the handlers changing only data of their own tenant (e.g. the
+    # preferences of a user): on the root tenant the cache of the other
+    # tenants, that depends on its configuration only, is then kept
+    invalidate_cache_of_tenant_only = False
+
+    # Set by the handlers of the root tenant changing another tenant (e.g.
+    # creating it): the tenant refreshed is then that one alone, in place of
+    # the root one and all the others with it
+    invalidate_cache_tid = None
     root_tenant_only = False
     root_tenant_or_management_only = False
     upload_handler = False

@@ -218,7 +218,11 @@ def db_get_tenants_using_voice(session, tids):
                                  .distinct()}
 
 
-def db_refresh_tenant_cache(session, to_refresh=None):
+def db_refresh_tenant_cache(session, to_refresh=None, tenant_only=False):
+    """
+    :param to_refresh: The tenant to refresh; all of them if None or if the root one
+    :param tenant_only: Refresh only the root tenant and not, with it, all the others
+    """
     active_tids = set([tid[0] for tid in session.query(models.Tenant.id).filter(models.Tenant.active.is_(True))])
 
     cached_tids = set(State.tenants.keys())
@@ -245,7 +249,7 @@ def db_refresh_tenant_cache(session, to_refresh=None):
 
         del State.tenants[tid]
 
-    if to_refresh is None or to_refresh == 1:
+    if to_refresh is None or (to_refresh == 1 and not tenant_only):
         tids = active_tids
     else:
         tids = [to_refresh] if to_refresh in active_tids else []
@@ -350,5 +354,5 @@ def refresh_tenant_cache(session, tid=None):
 
 
 @transact_sync
-def sync_refresh_tenant_cache(session, tid=None):
-    return db_refresh_tenant_cache(session, tid)
+def sync_refresh_tenant_cache(session, tid=None, tenant_only=False):
+    return db_refresh_tenant_cache(session, tid, tenant_only)

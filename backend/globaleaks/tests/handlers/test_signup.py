@@ -1,12 +1,17 @@
 import re
 
+from unittest import mock
+
 from twisted.internet.defer import inlineCallbacks
 from globaleaks import models
+from globaleaks.db import sync_refresh_tenant_cache
 from globaleaks.handlers import signup
 from globaleaks.handlers.admin import tenant
 from globaleaks.models.config import db_set_config_variable
 from globaleaks.orm import transact, tw
 from globaleaks.rest import errors
+from globaleaks.rest.decorators import decorator_cache_invalidate
+from globaleaks.state import State
 from globaleaks.tests import helpers
 
 
@@ -18,6 +23,11 @@ def get_signup_token(session):
                   .order_by(models.Mail.creation_date.desc()).first()
     match = re.search(r'activation\?token=([A-Za-z0-9]+)', mail.body)
     return match.group(1)
+
+
+@transact
+def get_signup_tids(session):
+    return [x[0] for x in session.query(models.Subscriber.tid)]
 
 
 class TestSignup(helpers.TestHandler):
@@ -96,3 +106,31 @@ class TestSignupActivation(helpers.TestHandler):
         r = yield handler.post(u'invalid')
 
         self.assertTrue(not r)
+
+        # Nothing has changed: no tenant is refreshed
+        self.assertFalse(handler.invalidate_cache)
+
+    @inlineCallbacks
+    def test_valid_signup_refreshes_only_the_tenant_activated(self):
+        yield tw(db_set_config_variable, 1, 'enable_signup', True)
+
+        self._handler = signup.Signup
+        yield self.request(self.dummySignup).post()
+        token = yield get_signup_token()
+        tid = (yield get_signup_tids())[0]
+
+        self.assertNotIn(tid, State.tenants)
+
+        self._handler = signup.SignupActivation
+        handler = self.request(self.dummySignup)
+
+        post = decorator_cache_invalidate(signup.SignupActivation.post.undecorated)
+
+        # The refresh is run here in place of in a thread
+        with mock.patch('globaleaks.rest.decorators.deferToThread', lambda f, *args: f(*args)), \
+             mock.patch('globaleaks.rest.decorators.sync_refresh_tenant_cache', wraps=sync_refresh_tenant_cache) as refresh:
+            yield post(handler, token)
+
+        refresh.assert_called_once_with(tid, False)
+
+        self.assertEqual(State.tenants[tid].cache.subdomain, self.dummySignup['subdomain'])

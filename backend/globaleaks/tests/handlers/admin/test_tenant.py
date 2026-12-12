@@ -1,6 +1,7 @@
 
 from twisted.internet.defer import inlineCallbacks
 
+from globaleaks.db import db_refresh_tenant_cache
 from globaleaks.handlers.admin import tenant
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.models import config
@@ -48,6 +49,14 @@ class TestTenantCollection(helpers.TestHandlerWithPopulatedDB):
         self.assertNotEqual(r[2], r[0])
 
     @inlineCallbacks
+    def test_post_refreshes_only_the_new_tenant(self):
+        handler = self.request(get_dummy_tenant_desc('subdomain-new'), role='admin')
+        t = yield handler.post()
+
+        self.assertNotEqual(t['id'], 1)
+        self.assertEqual(handler.invalidate_cache_tid, t['id'])
+
+    @inlineCallbacks
     def test_post_gives_the_site_the_language_of_the_platform(self):
         yield tw(config.db_set_config_variable, 1, 'default_language', 'it')
 
@@ -86,6 +95,25 @@ class TestTenantInstance(helpers.TestHandlerWithPopulatedDB):
 
     def test_put(self):
         return self.handler.put(4)
+
+    @inlineCallbacks
+    def test_put_and_delete_refresh_only_the_tenant_changed(self):
+        yield self.handler.put(4)
+        self.assertEqual(self.handler.invalidate_cache_tid, 4)
+
+        handler = self.request(role='admin')
+        yield handler.delete(4)
+        self.assertEqual(handler.invalidate_cache_tid, 4)
+
+    @inlineCallbacks
+    def test_the_refresh_of_the_root_tenant_alone_leaves_the_others(self):
+        self.state.tenants[2].cache['languages_enabled'] = ['as before']
+        self.state.tenants[1].cache['languages_enabled'] = ['as before']
+
+        yield tw(db_refresh_tenant_cache, 1, True)
+
+        self.assertEqual(self.state.tenants[2].cache['languages_enabled'], ['as before'])
+        self.assertNotEqual(self.state.tenants[1].cache['languages_enabled'], ['as before'])
 
     @inlineCallbacks
     def test_put_rejects_duplicate_subdomain(self):
