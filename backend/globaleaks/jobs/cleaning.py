@@ -19,7 +19,9 @@ __all__ = ['Cleaning']
 
 
 class Cleaning(DailyJob):
-    monitor_interval = 5 * 60
+    # The cleaning overwrites the files expired and compacts the whole
+    # database: on the database of many tenants it lasts minutes
+    monitor_interval = 3600
 
     def db_clean_expired_itips(self, session):
         """

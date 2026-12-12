@@ -63,7 +63,7 @@ class TestCertificateCheck(helpers.TestGLWithPopulatedDB):
 
     @inlineCallbacks
     def check(self, days):
-        with patch.object(certificate_check, 'deferred_sleep', lambda _: succeed(None)), \
+        with patch.object(CertificateCheck, 'sleep', lambda *_: succeed(None)), \
              patch.object(certificate_check, 'datetime_now', lambda: EXPIRATION - timedelta(days=days)), \
              patch.object(letsencrypt, 'get_renewal_window', **self.window) as self.asked:
             yield self.job.operation()

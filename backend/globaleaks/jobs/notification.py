@@ -18,7 +18,7 @@ from globaleaks.models.config import ConfigFactory
 from globaleaks.orm import db_del, transact, tw
 from globaleaks.utils.log import log
 from globaleaks.utils.templating import Templating
-from globaleaks.utils.utility import datetime_now, deferred_sleep
+from globaleaks.utils.utility import datetime_now
 
 
 def gen_cache_key(*args):
@@ -297,7 +297,10 @@ def get_mails_from_the_pool(session, excluded_tids=(), excluded_ids=()):
 
 class Notification(LoopingJob):
     interval = 10
-    monitor_interval = 3 * 60
+    # A run lasts as long as the SMTP servers failing make it last, each
+    # mail within the timeouts of the client (see utils.mail): minutes on a
+    # platform of many tenants, as the cleaning, without being stuck
+    monitor_interval = 3600
 
     def __init__(self):
         LoopingJob.__init__(self)
@@ -396,7 +399,7 @@ class Notification(LoopingJob):
                     for mail_id in pausing:
                         self.paused_mails[mail_id] = time.monotonic() + 2 * SERVER_RETRY_DELAY
 
-            yield deferred_sleep(1)
+            yield self.sleep(1)
 
     @defer.inlineCallbacks
     def operation(self):
