@@ -131,16 +131,15 @@ def signup_activation(session, token, hostname, language):
 
     signup, tenant = ret[0], ret[1]
 
-    tenant.active = True
-
-    signup.activation_token = None
-
     node_name = signup.organization_name or signup.subdomain
 
     node = ConfigFactory(session, tenant.id)
     mode = node.get_val('mode')
     salt = node.get_val('receipt_salt')
 
+    # The keys of the passwords are derived before the first write, that
+    # takes the write lock: each derivation takes seconds, during which no
+    # other transaction could write
     if mode == 'wbpa':
         skip_admin_account_creation = True
         admin_password = admin_key = ''
@@ -153,6 +152,10 @@ def signup_activation(session, token, hostname, language):
     receiver_password = generateRandomPassword(16)
     receiver_salt = GCE.generate_salt(salt + ":" + 'recipient')
     receiver_key = GCE.derive_key(receiver_password, receiver_salt).encode()
+
+    tenant.active = True
+
+    signup.activation_token = None
 
     wizard = {
         'node_language': signup.language,
