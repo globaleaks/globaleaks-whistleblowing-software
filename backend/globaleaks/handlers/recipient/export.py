@@ -206,11 +206,14 @@ def prepare_tip_export(user_session, tip_export):
 
     tip_export['comments'] = tip_export['tip']['comments']
 
-    export_template = Templating().format_template(tip_export['notification']['export_template'], tip_export).encode()
-    export_template = msdos_encode(export_template.decode()).encode()
+    # The composition of the report takes a time growing with its content:
+    # performed in a thread, as the decryption above
+    export_template = yield deferToThread(Templating().format_template, tip_export['notification']['export_template'], tip_export)
+    export_template = msdos_encode(export_template).encode()
 
     if REPORTPDF:
-        files.append({'fo': create_pdf_report(export_template.decode(), tip_export), 'name': 'report.pdf'})
+        fo = yield deferToThread(create_pdf_report, export_template.decode(), tip_export)
+        files.append({'fo': fo, 'name': 'report.pdf'})
     else:
         files.append({'fo': BytesIO(export_template), 'name': 'report.txt'})
 
