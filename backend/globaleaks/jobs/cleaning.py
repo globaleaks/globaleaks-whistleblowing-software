@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import not_
 
 from twisted.internet.defer import inlineCallbacks
+from twisted.internet.threads import deferToThread
 
 from globaleaks import models
 from globaleaks.db import compact_db, db_get_tracked_attachments, db_get_tracked_files, db_refresh_tenant_cache
@@ -70,31 +71,35 @@ class Cleaning(DailyJob):
                         'change_email_token': None,
                         'change_email_address': ''})
 
+    def perform_secure_deletion_of_file(self, path, days):
+        # Each file is deleted on its own: run in a thread the deletion finds
+        # files removed after being listed (e.g. an upload that is delivered),
+        # and failing on one of them would leave the following ones, and
+        # the database, as they are
+        try:
+            timestamp = datetime.fromtimestamp(os.path.getmtime(path))
+        except FileNotFoundError:
+            return
+
+        if is_expired(timestamp, days=days):
+            srm(path)
+
     def perform_secure_deletion_of_files(self, path, valid_files):
         # Delete the customization files not associated to the database
         for f in os.listdir(path):
             if f in valid_files:
                 continue
 
-            filepath = os.path.join(path, f)
-            timestamp = datetime.fromtimestamp(os.path.getmtime(filepath))
-            if is_expired(timestamp, days=1):
-                srm(filepath)
+            self.perform_secure_deletion_of_file(os.path.join(path, f), 1)
 
     def perform_secure_deletion_of_temporary_files(self):
         # Delete the outdated temp files if older than 1 day
         for f in os.listdir(self.state.settings.tmp_path):
-            path = os.path.join(self.state.settings.tmp_path, f)
-            timestamp = datetime.fromtimestamp(os.path.getmtime(path))
-            if is_expired(timestamp, days=1):
-                srm(path)
+            self.perform_secure_deletion_of_file(os.path.join(self.state.settings.tmp_path, f), 1)
 
         # Delete the outdated ramdisk tokens older than 1 week
         for f in os.listdir(self.state.settings.ramdisk_path):
-            path = os.path.join(self.state.settings.ramdisk_path, f)
-            timestamp = datetime.fromtimestamp(os.path.getmtime(path))
-            if is_expired(timestamp, days=7):
-                srm(path)
+            self.perform_secure_deletion_of_file(os.path.join(self.state.settings.ramdisk_path, f), 7)
 
     @transact
     def delete_expired_demo_platforms(self, session):
@@ -115,12 +120,15 @@ class Cleaning(DailyJob):
 
         yield self.clean()
 
+        # The deletion of the files overwrites each of them and the compaction
+        # rewrites the whole database: run on the reactor they would keep
+        # every request waiting for their whole duration.
         valid_files = yield tw(db_get_tracked_files)
-        self.perform_secure_deletion_of_files(self.state.settings.files_path, valid_files)
+        yield deferToThread(self.perform_secure_deletion_of_files, self.state.settings.files_path, set(valid_files))
 
         valid_files = yield tw(db_get_tracked_attachments)
-        self.perform_secure_deletion_of_files(self.state.settings.attachments_path, valid_files)
+        yield deferToThread(self.perform_secure_deletion_of_files, self.state.settings.attachments_path, set(valid_files))
 
-        self.perform_secure_deletion_of_temporary_files()
+        yield deferToThread(self.perform_secure_deletion_of_temporary_files)
 
-        compact_db()
+        yield deferToThread(compact_db)
