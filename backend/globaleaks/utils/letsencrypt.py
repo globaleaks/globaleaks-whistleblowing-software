@@ -13,12 +13,20 @@ class ChallTok:
 
 
 def select_http01_chall(orderr):
-    """Extract authorization resource from within order resource."""
+    """
+    Extract the challenge to answer from within order resource.
+
+    :return: the HTTP-01 challenge of the first authorization still to be
+             obtained, or None when the CA holds them all as already valid
+    """
     # Authorization Resource: authz.
     # This object holds the offered challenges by the server and their status.
-    authz_list = orderr.authorizations
+    for authz in orderr.authorizations:
+        # The CA reuses for a time the authorizations it has granted: there
+        # is no challenge to answer for them, and answering one is an error
+        if authz.body.status == messages.STATUS_VALID:
+            continue
 
-    for authz in authz_list:
         # Choosing challenge.
         # authz.body.challenges is a set of ChallengeBody objects.
         for i in authz.body.challenges:
@@ -26,7 +34,9 @@ def select_http01_chall(orderr):
             if isinstance(i.chall, challenges.HTTP01):
                 return i
 
-    raise Exception('HTTP-01 challenge was not offered by the CA server.')
+        raise Exception('HTTP-01 challenge was not offered by the CA server.')
+
+    return None
 
 
 def split_certificate_chain(full_chain_pem):
@@ -93,14 +103,14 @@ def request_new_certificate(hostname, accnt_key, key, tmp_chall_dict, directory_
     log.info('Created a new order for the issuance of a certificate for %s', hostname)
 
     challb = select_http01_chall(order)
+    if challb is not None:
+        _, chall_tok = challb.response_and_validation(client.net.key)
+        v = challb.chall.encode("token")
+        log.info('Exposing challenge on %s', v)
+        tmp_chall_dict[v] = ChallTok(chall_tok)
 
-    _, chall_tok = challb.response_and_validation(client.net.key)
-    v = challb.chall.encode("token")
-    log.info('Exposing challenge on %s', v)
-    tmp_chall_dict[v] = ChallTok(chall_tok)
-
-    cr = client.answer_challenge(challb, challb.response(client.net.key))
-    log.debug('Acme CA responded to challenge request with: %s', cr)
+        cr = client.answer_challenge(challb, challb.response(client.net.key))
+        log.debug('Acme CA responded to challenge request with: %s', cr)
 
     order = client.poll_and_finalize(order)
 
