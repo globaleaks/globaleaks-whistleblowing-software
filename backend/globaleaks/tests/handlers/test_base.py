@@ -1,7 +1,8 @@
 import json
 
 from globaleaks.handlers.base import BaseHandler, content_disposition_attachment
-from globaleaks.rest.errors import FileTooBig, InputValidationError
+from globaleaks.rest.errors import FileTooBig, InputValidationError, ResourceNotFound
+from globaleaks.sessions import Sessions
 from globaleaks.tests import helpers
 
 class BaseHandlerMock(BaseHandler):
@@ -39,6 +40,44 @@ class TestBaseHandler(helpers.TestHandlerWithPopulatedDB):
         handler.request.args = self._upload_args(total_size=1024 * 1024,
                                                  identifier=b'atlimit')
         self.assertIsNone(handler.process_file_upload())
+
+    def test_process_file_upload_refuses_the_chunks_of_an_expired_upload(self):
+        # A chunk following the first one, of a file that is not there, is
+        # not acknowledged: nothing of the upload would be kept
+        handler = self.request(handler_cls=BaseHandlerMock)
+        handler.request.args = self._upload_args(total_size=3, identifier=b'expired',
+                                                 chunk_number=b'2', total_chunks=b'3')
+        self.assertRaises(ResourceNotFound, handler.process_file_upload)
+        self.assertNotIn('expired', self.state.TempUploadFiles)
+
+    def test_process_file_upload_renews_the_expiration_at_every_chunk(self):
+        handler = self.request(handler_cls=BaseHandlerMock)
+        handler.request.args = self._upload_args(total_size=2, identifier=b'renewed')
+        handler.process_file_upload()
+
+        f = self.state.TempUploadFiles['renewed']
+        f.expireCall.reset(1)
+
+        handler = self.request(handler_cls=BaseHandlerMock)
+        handler.request.args = self._upload_args(total_size=2, identifier=b'renewed', chunk_number=b'2')
+        handler.process_file_upload()
+
+        self.assertGreater(f.expireCall.getTime() - self.state.TempUploadFiles.reactor.seconds(), 1)
+
+    def test_the_files_of_a_session_are_kept_as_long_as_the_session(self):
+        session = self.request(role='whistleblower').session
+
+        handler = self.request(handler_cls=BaseHandlerMock)
+        handler.request.args = self._upload_args(total_size=2, identifier=b'held')
+        handler.process_file_upload()
+
+        f = self.state.TempUploadFiles['held']
+        session.files.append({'body': f})
+        f.expireCall.reset(1)
+
+        Sessions.reset_timeout(session)
+
+        self.assertGreater(f.expireCall.getTime() - self.state.TempUploadFiles.reactor.seconds(), 1)
 
     def test_process_file_upload_rejects_malformed_requests(self):
         # A malformed upload is answered with a validation error, not with an
