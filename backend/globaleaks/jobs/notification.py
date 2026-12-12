@@ -146,6 +146,13 @@ class MailGenerator:
 
     @transact
     def generate(self, session):
+        # The writes are flushed all together at the commit: the first one
+        # takes the write lock, that would otherwise be held while every
+        # following mail is composed
+        with session.no_autoflush:
+            self.db_generate(session)
+
+    def db_generate(self, session):
         now = datetime_now()
 
         config = ConfigFactory(session, 1)
