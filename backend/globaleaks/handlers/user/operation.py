@@ -16,12 +16,37 @@ from globaleaks.utils.fs import directory_traversal_check, srm
 from globaleaks.utils.utility import datetime_now
 
 
+def decode_password_key(password):
+    """
+    Decode the key that the client derives from a password, refusing what is
+    not one: without encryption nothing else would refuse it, and an empty
+    key, saved, would not let the user login anymore
+
+    :return: The 32 bytes of the key
+    """
+    try:
+        # bytes as derived by the server on the activation of a site (see signup)
+        key = Base64Encoder.decode(password if isinstance(password, bytes) else password.encode())
+    except Exception:
+        raise errors.InputValidationError
+
+    if len(key) != 32:
+        raise errors.InputValidationError
+
+    return key
+
+
 @transact
 def change_password(session, tid, user_session, new_password, current_password):
     """
     :return: The private key of the user, upgraded if needed: the caller
              stores it in the session once the transaction is committed
     """
+    key = decode_password_key(new_password)
+
+    if current_password:
+        decode_password_key(current_password)
+
     # The key of the session is verified against the stored keys
     db_write_lock(session)
 
@@ -38,7 +63,6 @@ def change_password(session, tid, user_session, new_password, current_password):
     if not forced and sha256(Base64Encoder.decode(current_password.encode())).decode() != user.hash:
         raise errors.InvalidAuthentication
 
-    key = Base64Encoder.decode(new_password.encode())
     hash = sha256(key).decode()
 
     # Check that the new password is different form the current password
@@ -236,10 +260,16 @@ class UserOperationHandler(OperationHandler):
 
     @inlineCallbacks
     def change_password(self, req_args, *args, **kwargs):
+        new_password = req_args.get('new_password')
+        current_password = req_args.get('current_password', '')
+
+        if not isinstance(new_password, str) or not isinstance(current_password, str):
+            raise errors.InputValidationError
+
         cc = yield change_password(self.session.user_tid,
                                    self.session,
-                                   req_args['new_password'],
-                                   req_args.get('current_password', ''))
+                                   new_password,
+                                   current_password)
 
         if cc != self.session.cc:
             # The user key has been upgraded

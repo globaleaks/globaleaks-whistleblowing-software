@@ -759,9 +759,10 @@ class APIResourceWrapper(Resource):
 
         cache = tenant.cache
 
+        # The bytes that are not UTF-8 name no language
         raw_header = request.headers.get(
             b'accept-language', b''
-        ).decode()
+        ).decode(errors='ignore')
 
         for lang in parse_accept_language(raw_header):
             for candidate in expand_language(lang):

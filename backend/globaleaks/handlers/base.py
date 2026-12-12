@@ -382,7 +382,12 @@ class BaseHandler:
         # Check session header
         session_id = self.request.headers.get(b'x-session')
         if session_id:
-            self.session_id_cleartext = session_id.decode()
+            try:
+                self.session_id_cleartext = session_id.decode()
+            except UnicodeDecodeError:
+                # Not the id of any session
+                return
+
             session = Sessions.get(self.session_id_cleartext)
             self.session_from_token = False
 

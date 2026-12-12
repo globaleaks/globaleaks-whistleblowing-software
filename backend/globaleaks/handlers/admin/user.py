@@ -6,6 +6,7 @@ from globaleaks.handlers.admin.operation import db_check_escrow_key_kept, set_tm
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.user import parse_pgp_options, \
                                      user_serialize_user
+from globaleaks.handlers.user.operation import decode_password_key
 from globaleaks.handlers.user.reset_password import db_generate_password_reset_token
 from globaleaks.models import fill_localized_keys
 from globaleaks.models.config import db_get_protected_users
@@ -63,7 +64,7 @@ def db_create_user(session, tid, user_session, request, language):
         password = generateRandomPassword(16)
         key = Base64Encoder.decode(GCE.derive_key(password, user.salt).encode())
     else:
-        key = Base64Encoder.decode(password)
+        key = decode_password_key(password)
 
     user.hash = sha256(key)
 

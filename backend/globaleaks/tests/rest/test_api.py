@@ -78,6 +78,16 @@ class TestAPI(TestGL):
         request = forge_request(headers={'Accept-Language': 'antani1,antani2;q=0.8,antani3;q=0.6'})
         self.assertEqual(self.api.detect_language(request), 'en')
 
+    def test_get_with_accept_language_header_not_utf8(self):
+        request = forge_request(headers={'Accept-Language': b'\xff\xfe,it'})
+        self.assertEqual(self.api.detect_language(request), 'it')
+
+    def test_headers_not_utf8_do_not_fail_the_request(self):
+        for headers in ({'X-Session': b'\xff\xfe'}, {'Accept-Language': b'\xff\xfe'}):
+            request = forge_request(uri=b'https://globaleaks.org/api/public', headers=headers)
+            self.api.render(request)
+            self.assertEqual(request.responseCode, 200)
+
     def test_status_codes_and_headers(self):
         test_cases = [
             (b'', 501),
