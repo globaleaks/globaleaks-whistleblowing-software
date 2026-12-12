@@ -183,20 +183,26 @@ export class TipAdditionalQuestionnaireFormComponent implements OnInit {
         return;
       }
 
+      clearInterval(intervalId);
+
       this.httpService.whistleBlowerTipUpdate({
         "cmd": "additional_questionnaire",
         "answers": this.answers
       }).subscribe({
           next: () => {
+            // The modal is closed only once the answers are saved: closed
+            // before, they were lost when the request failed
+            this.activeModal.dismiss();
             this.wbTipResolver.reload(() => {
               this.utilsService.reloadCurrentRoute();
             });
+          },
+          error: () => {
+            this.done = false;
+            this.cdr.markForCheck();
           }
         }
       );
-
-      clearInterval(intervalId);
-      this.activeModal.dismiss();
     }, 1000);
   }
 
