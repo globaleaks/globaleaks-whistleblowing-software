@@ -1,4 +1,5 @@
 import os
+import threading
 
 from twisted.internet.defer import inlineCallbacks
 
@@ -72,3 +73,58 @@ class TestCleaning(helpers.TestGLWithPopulatedDB):
 
         # verify cascade deletion when tips expire
         yield self.check2()
+
+    @inlineCallbacks
+    def test_the_files_are_deleted_and_the_database_compacted_outside_of_the_reactor(self):
+        """
+        The overwriting of every expired file and the compaction of the
+        database take long, and run on the reactor they kept every request
+        waiting
+        """
+        path = os.path.join(Settings.attachments_path, 'expired')
+        with open(path, 'wb') as f:
+            f.write(b'x')
+        os.utime(path, (0, 0))
+
+        threads = []
+        srm, compact_db = cleaning.srm, cleaning.compact_db
+        self.patch(cleaning, 'srm', lambda path: threads.append(('srm', threading.current_thread())) or srm(path))
+        self.patch(cleaning, 'compact_db', lambda: threads.append(('compact_db', threading.current_thread())) or compact_db())
+
+        yield cleaning.Cleaning().operation()
+
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(sorted(name for name, _ in threads), ['compact_db', 'srm'])
+        self.assertNotIn(threading.main_thread(), [thread for _, thread in threads])
+
+    @inlineCallbacks
+    def test_a_file_removed_meanwhile_does_not_stop_the_cleaning(self):
+        """
+        Run in a thread the deletion finds the files that are removed
+        after being listed (e.g. an upload that is delivered): failing on
+        them it left the following files, and the database, as they were
+        """
+        expired = []
+        for path in (Settings.files_path, Settings.attachments_path, Settings.tmp_path, Settings.ramdisk_path):
+            expired.append(os.path.join(path, 'expired'))
+            with open(expired[-1], 'w') as f:
+                f.write('content')
+
+            os.utime(expired[-1], (0, 0))
+
+        listdir = os.listdir
+
+        def listdir_with_a_file_removed_meanwhile(path):
+            return ['removed'] + listdir(path)
+
+        compacted = []
+
+        self.patch(cleaning.os, 'listdir', listdir_with_a_file_removed_meanwhile)
+        self.patch(cleaning, 'compact_db', lambda: compacted.append(True))
+
+        yield cleaning.Cleaning().operation()
+
+        for path in expired:
+            self.assertFalse(os.path.exists(path))
+
+        self.assertEqual(compacted, [True])
