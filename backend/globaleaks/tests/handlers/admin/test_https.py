@@ -305,6 +305,16 @@ class TestAcmeCertRequest(helpers.TestGLWithPopulatedDB):
         self.assertEqual(tls_config, (yield tw(https.db_load_tls_config, self.tid)))
 
     @inlineCallbacks
+    def test_only_a_certificate_issued_by_the_ca_is_said_replaced(self):
+        yield tw(config.db_set_config_variable, self.tid, 'https_cert', helpers.HTTPS_DATA['cert'])
+
+        request, _ = yield self.request(self.tid)
+        self.assertIsNone(request.call_args[0][5])
+
+        request, _ = yield self.request(self.tid)
+        self.assertEqual(request.call_args[0][5], letsencrypt.certificate_id(helpers.HTTPS_DATA['cert']))
+
+    @inlineCallbacks
     def test_the_exchange_with_the_ca_does_not_hold_the_database(self):
         written = []
 

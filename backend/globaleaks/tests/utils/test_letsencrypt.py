@@ -1,8 +1,11 @@
 import copy
+import json
 import os
 import re
 
 from unittest.mock import MagicMock, patch
+
+from datetime import datetime, timedelta
 
 import josepy
 from acme import challenges, errors, messages
@@ -11,17 +14,23 @@ from OpenSSL import crypto
 from twisted.trial.unittest import TestCase
 
 from globaleaks.tests import helpers
-from globaleaks.utils import letsencrypt
+from globaleaks.utils import letsencrypt, tls
 
 DIRECTORY_URL = 'https://acme.invalid/directory'
 
 DIRECTORY = {
     'newAccount': 'https://acme.invalid/new-account',
     'newOrder': 'https://acme.invalid/new-order',
+    'renewalInfo': 'https://acme.invalid/renewal-info',
     'meta': {
         'termsOfService': 'https://acme.invalid/terms'
     }
 }
+
+# the test certificate, as the CA identifies it
+CERT_ID = 'f8ERs3TQeTOXLZNtvIdWEzoZb7Q.AJzpQ80f5Jms'
+
+NOT_BEFORE = datetime(2026, 1, 1)
 
 TOKEN = b'a token the CA hands out for the challenge'
 
@@ -182,10 +191,11 @@ class TestCertificateRequest(TestCase):
 
         self.exposed = {}
 
-    def request(self, key=helpers.HTTPS_DATA['key']):
-        with patch.object(letsencrypt, 'create_v2_client', return_value=self.acme_client) as create:
+    def request(self, key=helpers.HTTPS_DATA['key'], **kwargs):
+        with patch.object(letsencrypt, 'create_v2_client', return_value=self.acme_client) as create, \
+             patch.object(letsencrypt, 'get_directory', return_value=copy.deepcopy(DIRECTORY)):
             result = letsencrypt.request_new_certificate('www.globaleaks.org', 'the account key',
-                                                         key, self.exposed, DIRECTORY_URL)
+                                                         key, self.exposed, DIRECTORY_URL, **kwargs)
 
         create.assert_called_once_with(DIRECTORY_URL, 'the account key')
 
@@ -242,3 +252,155 @@ class TestCertificateRequest(TestCase):
         self.assertEqual(existing.uri, 'https://acme.invalid/account/1')
         self.acme_client.update_registration.assert_called_once_with(
             self.acme_client.query_registration.return_value)
+
+    def order_placed(self):
+        """
+        The order sent to the CA, as it goes on the wire
+        """
+        self.acme_client.new_order.assert_not_called()
+
+        url, order = self.acme_client._post.call_args[0]
+        self.assertEqual(url, self.acme_client.directory['newOrder'])
+
+        return json.loads(order.json_dumps())
+
+    def answer_orders(self):
+        self.acme_client._post.return_value.json.return_value = {
+            'status': 'pending',
+            'identifiers': [{'type': 'dns', 'value': 'www.globaleaks.org'}],
+            'authorizations': ['https://acme.invalid/authz/1'],
+            'finalize': 'https://acme.invalid/finalize/1'
+        }
+        self.acme_client._post.return_value.headers = {'Location': 'https://acme.invalid/order/1'}
+        self.acme_client._authzr_from_response.return_value = self.order.authorizations[0]
+
+    def test_a_renewal_tells_the_ca_the_certificate_it_replaces(self):
+        self.answer_orders()
+
+        self.request(replaces=CERT_ID)
+
+        order = self.order_placed()
+        self.assertEqual(order['replaces'], CERT_ID)
+        self.assertEqual(order['identifiers'], [{'type': 'dns', 'value': 'www.globaleaks.org'}])
+
+        # the challenge answered is the one of the authorization of the order placed
+        self.acme_client._post_as_get.assert_called_once_with('https://acme.invalid/authz/1')
+        self.acme_client.answer_challenge.assert_called_once()
+        finalized = self.acme_client.poll_and_finalize.call_args[0][0]
+        self.assertEqual(finalized.uri, 'https://acme.invalid/order/1')
+        self.assertIn(b'-----BEGIN CERTIFICATE REQUEST-----', finalized.csr_pem)
+
+    def test_an_order_the_ca_refuses_for_what_it_asks_is_placed_plain(self):
+        # a certificate already replaced is refused as a conflict, one of
+        # another account with an error of the protocol
+        refusals = [errors.ConflictError('https://acme.invalid/order/0'),
+                    messages.Error(typ='urn:ietf:params:acme:error:unauthorized')]
+
+        for refusal in refusals:
+            self.acme_client.new_order.reset_mock()
+            self.acme_client._post.side_effect = refusal
+
+            cert, _ = self.request(replaces=CERT_ID)
+
+            self.acme_client.new_order.assert_called_once()
+            self.assertEqual(cert, certificates_in(helpers.HTTPS_DATA['cert'])[0])
+
+
+class TestCertificateId(TestCase):
+    """
+    The CA is asked about a certificate, and told of its replacement, by the
+    identifier of RFC 9773: the key identifier of the issuer and the serial
+    number, each in base64url, the serial being a DER integer and so preceded
+    by a zero byte when its first bit is set.
+    """
+    def test_the_identifier_is_made_of_the_issuer_and_of_the_serial(self):
+        for cert in (helpers.HTTPS_DATA['cert'], helpers.HTTPS_DATA['cert'].encode()):
+            self.assertEqual(letsencrypt.certificate_id(cert), CERT_ID)
+
+    def test_a_certificate_naming_no_issuer_has_no_identifier(self):
+        _, selfsigned = tls.gen_selfsigned_certificate()
+
+        self.assertIsNone(letsencrypt.certificate_id(selfsigned))
+
+    def test_what_is_not_a_certificate_has_no_identifier(self):
+        self.assertIsNone(letsencrypt.certificate_id('not a certificate'))
+
+
+class TestRenewalWindow(TestCase):
+    """
+    The CA is the one knowing when a certificate should be renewed, sooner
+    than expected when it is going to revoke it: it is asked for a window.
+    """
+    def ask(self, window, directory=DIRECTORY):
+        def get(url, **kwargs):
+            response = MagicMock()
+            response.json.return_value = copy.deepcopy(directory) if url == DIRECTORY_URL else {'suggestedWindow': window}
+            return response
+
+        with patch.object(letsencrypt.requests, 'get', side_effect=get) as self.get:
+            return letsencrypt.get_renewal_window(DIRECTORY_URL, helpers.HTTPS_DATA['cert'])
+
+    def test_the_window_is_asked_for_the_certificate_and_read_in_utc(self):
+        window = self.ask({'start': '2026-03-02T04:00:00Z', 'end': '2026-03-04T06:30:00.5+02:00'})
+
+        self.assertEqual(window, (datetime(2026, 3, 2, 4), datetime(2026, 3, 4, 4, 30, 0, 500000)))
+        self.assertEqual(self.get.call_args[0][0], DIRECTORY['renewalInfo'] + '/' + CERT_ID)
+
+    def test_a_ca_giving_no_renewal_information_is_not_asked(self):
+        directory = {k: v for k, v in DIRECTORY.items() if k != 'renewalInfo'}
+
+        self.assertIsNone(self.ask(None, directory))
+        self.get.assert_called_once()
+
+    def test_a_window_ending_before_it_starts_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.ask({'start': '2026-03-04T04:00:00Z', 'end': '2026-03-02T04:00:00Z'})
+
+
+class TestRenewalTime(TestCase):
+    """
+    A certificate is renewed when the CA asks for it and, whatever the CA
+    says, when a third of its lifetime is left: half of it for the
+    certificates lasting days, that would otherwise be left a day or two.
+    """
+    cert = helpers.HTTPS_DATA['cert']
+    day = timedelta(days=1)
+
+    def due(self, lifetime, age, window=None):
+        return letsencrypt.renewal_due(NOT_BEFORE + timedelta(days=age), NOT_BEFORE,
+                                       NOT_BEFORE + timedelta(days=lifetime), window, self.cert, self.day)
+
+    def test_a_certificate_is_renewed_when_a_third_of_its_lifetime_is_left(self):
+        for lifetime, age, due in [(90, 59, False), (90, 60, True), (45, 29, False), (45, 30, True)]:
+            self.assertEqual(self.due(lifetime, age), due, f"{lifetime} days of lifetime, {age} of age")
+
+    def test_a_certificate_lasting_days_is_renewed_at_half_of_its_lifetime(self):
+        self.assertFalse(self.due(6, 2.9))
+        self.assertTrue(self.due(6, 3))
+
+    def test_a_window_set_by_the_ca_is_followed_unless_it_would_delay_the_renewal(self):
+        def window(start, end):
+            return (NOT_BEFORE + timedelta(days=start), NOT_BEFORE + timedelta(days=end))
+
+        for name, w, age, due in [
+                # already gone: an immediate renewal
+                ('gone', window(-2, -1), 1, True),
+                # still to come: waited for
+                ('to come', window(40, 50), 39, False),
+                ('to come', window(40, 50), 50, True),
+                # shorter than the time between two checks: not missed
+                ('short', window(40, 40.25), 40, True),
+                # set too late: not followed beyond a third of the lifetime left
+                ('too late', window(80, 85), 60, True)]:
+            self.assertEqual(self.due(90, age, w), due, f"window {name}, {age} days of age")
+
+    def test_the_time_within_the_window_is_the_same_at_every_check(self):
+        window = (NOT_BEFORE + timedelta(days=40), NOT_BEFORE + timedelta(days=50))
+
+        ages = [40 + x / 10 for x in range(100)]
+        first = [self.due(90, age, window) for age in ages]
+
+        self.assertEqual(first, [self.due(90, age, window) for age in ages])
+        # not due and then due, once and for all
+        self.assertEqual(first, sorted(first))
+        self.assertIn(False, first)

@@ -97,7 +97,9 @@ def db_acme_cert_request_prepare(session, tid):
     return {
         'hostname': config.get_val('hostname'),
         'accnt_key': db_acme_account_key(session),
-        'https_key': config.get_val('https_key')
+        'https_key': config.get_val('https_key'),
+        # only a certificate issued by the CA can be said replaced to it
+        'replaces': letsencrypt.certificate_id(config.get_val('https_cert')) if config.get_val('acme') else None
     }
 
 
@@ -138,7 +140,8 @@ def acme_cert_request(tid):
                                                   accnt_key,
                                                   request['https_key'],
                                                   State.tenants[tid].acme_tmp_chall_dict,
-                                                  Settings.acme_directory_url)
+                                                  Settings.acme_directory_url,
+                                                  request['replaces'])
 
     tls_config = yield tw(db_acme_cert_request_store, tid, request['https_key'], https_cert, https_chain)
 
