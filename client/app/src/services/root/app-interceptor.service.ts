@@ -15,6 +15,7 @@ import {AuthenticationService} from "@app/services/helper/authentication.service
 import {AppDataService} from "@app/app-data.service";
 import {RenderSchedulerService} from "@app/shared/services/render-scheduler.service";
 import {ErrorCodes} from "@app/models/app/error-code";
+import {Router} from "@angular/router";
 import {of} from 'rxjs';
 import {timer} from 'rxjs';
 
@@ -150,6 +151,7 @@ export class appInterceptor implements HttpInterceptor {
 export class ErrorCatchingInterceptor implements HttpInterceptor {
   private authenticationService = inject(AuthenticationService);
   private appDataService = inject(AppDataService);
+  private router = inject(Router);
 
 
   intercept(request: HttpRequest<any>, next: HttpHandler): Observable<HttpEvent<any>> {
@@ -162,7 +164,10 @@ export class ErrorCatchingInterceptor implements HttpInterceptor {
               this.authenticationService.deleteSession();
             } else if (error.error["error_code"] === 6 && this.authenticationService.session) {
               if (this.authenticationService.session.role !== "whistleblower") {
-                location.pathname = this.authenticationService.session.homepage;
+                // Navigate within the application: assigning the path reloaded the page,
+                // on a path that with the hash based routing is not even the homepage,
+                // losing the session that is kept in memory only.
+                this.router.navigate([this.authenticationService.session.homepage]).then();
               }
             }
             this.appDataService.errorCodes = new ErrorCodes(error.error["error_message"], error.error["error_code"], error.error["arguments"]);
