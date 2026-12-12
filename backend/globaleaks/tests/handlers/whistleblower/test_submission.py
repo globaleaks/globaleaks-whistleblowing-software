@@ -745,6 +745,29 @@ class TestSubmission(helpers.TestHandlerWithPopulatedDB):
         yield handler.post()
 
     @inlineCallbacks
+    def test_a_submission_sent_again_by_the_same_session_creates_no_other_report(self):
+        # The client lost the response to the submission and sends it again,
+        # with the same receipt: refused by the uniqueness of the receipt, it
+        # failed and the whistleblower was left without knowing of the report
+        self.submission_desc = yield self.get_dummy_submission(self.dummyContext['id'])
+        handler = self.request(self.submission_desc, role='whistleblower')
+        yield handler.post()
+        report_id = handler.session.user_id
+
+        @transact
+        def count_reports(session):
+            return session.query(models.InternalTip).filter(models.InternalTip.tid == 1).count()
+
+        count = yield count_reports()
+
+        again = self.request(self.submission_desc, role='whistleblower')
+        again.session = handler.session
+        yield again.post()
+
+        self.assertEqual(handler.session.user_id, report_id)
+        self.assertEqual((yield count_reports()), count)
+
+    @inlineCallbacks
     def test_create_submission_with_no_recipients(self):
         self.submission_desc = yield self.get_dummy_submission(self.dummyContext['id'])
         self.submission_desc['receivers'] = []
