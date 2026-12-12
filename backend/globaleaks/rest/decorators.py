@@ -10,6 +10,7 @@ from globaleaks.rest.cache import Cache
 from globaleaks.state import State
 from globaleaks.utils.ip import get_ip_identity
 from globaleaks.utils.json import JSONEncoder
+from globaleaks.utils.log import log
 from globaleaks.utils.utility import deferred_sleep
 
 
@@ -127,8 +128,12 @@ def decorator_cache_get(f):
     def wrapper(self, *args, **kwargs):
         c = Cache.get(self.request.tid, self.request.path, self.request.language)
         if c is None:
+            # A change committed while the request is served invalidates the
+            # cache before the answer, read before it, would be stored there
+            # and served until the next change
+            generation = Cache.generation(self.request.tid)
             d = defer.maybeDeferred(f, self, *args, **kwargs)
-            d.addCallback(lambda data: Cache.set(self.request.tid, self.request.path, self.request.language, b'application/json', json.dumps(data, cls=JSONEncoder))[1])
+            d.addCallback(lambda data: Cache.set(self.request.tid, self.request.path, self.request.language, b'application/json', json.dumps(data, cls=JSONEncoder), generation)[1])
             return d
         self.request.setHeader(b'Content-type', c[0])
         return c[1]
@@ -152,8 +157,14 @@ def decorator_cache_invalidate(f):
             # The root tenant is refreshed with all the others, depending
             # on its configuration, unless the handler changes only data
             # of its own tenant (see BaseHandler.invalidate_cache_of_tenant_only)
-            Cache.invalidate(tid, self.invalidate_cache_of_tenant_only)
-            deferToThread(sync_refresh_tenant_cache, tid, self.invalidate_cache_of_tenant_only)
+            only = self.invalidate_cache_of_tenant_only
+            Cache.invalidate(tid, only)
+
+            # Once more at the end of the refresh: an answer read meanwhile
+            # from the tenants not yet refreshed would be stored as current
+            d = deferToThread(sync_refresh_tenant_cache, tid, only)
+            d.addErrback(lambda failure: log.err("Unable to refresh the cache of tenant %d: %s", tid, failure.getErrorMessage()))
+            d.addBoth(lambda _: Cache.invalidate(tid, only))
             return result
 
         d.addCallback(callback)
