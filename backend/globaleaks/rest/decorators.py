@@ -32,6 +32,9 @@ CSP_REPORTS_PER_MINUTE_PER_SYSTEM = 1000
 # UserOperationHandler.
 ENFORCED_LIMITED_APIS = {b"/api/user/preferences", b"/api/user/operations", b"/api/auth/session"}
 
+# The seconds of delay from which a request beyond a threshold is refused
+RATE_LIMIT_MAX_DELAY = 60
+
 def has_session_or_token(self):
     return self.token or self.session
 
@@ -180,6 +183,7 @@ def decorator_rate_limit(f):
             return
 
         delay = False
+        refuse = False
         block = False
         client_ip = get_ip_identity(self.request.client_ip).encode()
         tid = str(self.request.tid).encode()
@@ -193,10 +197,15 @@ def decorator_rate_limit(f):
                                               root_tenant.cache.threshold_logins_per_minute_per_tenant_per_ip,
                                               60)
 
-                delay = delay or \
-                        State.RateLimit.check(b"logins_per_minute_per_ip:" + client_ip,
-                                              root_tenant.cache.threshold_logins_per_minute_per_ip,
-                                              60)
+                # The counter per IP address is the only one beyond which a
+                # login is refused: it is consumed by every login, also by
+                # the ones already delayed by the counter above, that
+                # would otherwise keep it from ever being exhausted
+                refuse = State.RateLimit.check(b"logins_per_minute_per_ip:" + client_ip,
+                                               root_tenant.cache.threshold_logins_per_minute_per_ip,
+                                               60)
+
+                delay = delay or refuse
 
             delay = delay or \
                     State.RateLimit.check(b"logins_per_minute_per_tenant:" + tid,
@@ -290,16 +299,19 @@ def decorator_rate_limit(f):
                                                   3600) > 0
                 else:
                     if not self.upload_handler:
-                        delay = State.RateLimit.check(b"operations_per_second_per_report:" + user_id,
-                                                      root_tenant.cache.threshold_operations_per_second_per_report,
-                                                      1)
+                        refuse = State.RateLimit.check(b"operations_per_second_per_report:" + user_id,
+                                                       root_tenant.cache.threshold_operations_per_second_per_report,
+                                                       1)
 
-                        delay = delay or \
-                                State.RateLimit.check(b"operations_per_minute_per_report:" + user_id,
-                                                      root_tenant.cache.threshold_operations_per_minute_per_report,
-                                                      60)
+                        refuse = refuse or \
+                                 State.RateLimit.check(b"operations_per_minute_per_report:" + user_id,
+                                                       root_tenant.cache.threshold_operations_per_minute_per_report,
+                                                       60)
 
-                        delay = delay or \
+                        # Beyond the threshold per hour the requests are only
+                        # delayed: a whistleblower reading and answering a
+                        # report for an hour exceeds it with no flood
+                        delay = refuse or \
                                 State.RateLimit.check(b"operations_per_hour_per_report:" + user_id,
                                                       root_tenant.cache.threshold_operations_per_hour_per_report,
                                                       3600)
@@ -308,7 +320,26 @@ def decorator_rate_limit(f):
             raise errors.ForbiddenOperation()
 
         elif delay:
-            d = deferred_sleep(min(60, 0.2 * 2 ** delay))
+            # The delay doubles at every request beyond the threshold: once
+            # it reaches the longest one the request is refused, as the
+            # requests sent all together would otherwise be only queued and
+            # all run within that delay, whatever the threshold. The exponent
+            # is bounded not to overflow on a long row of requests.
+            #
+            # Only the requests beyond the thresholds of a single client (per
+            # IP address, per report) are refused: the ones of a tenant and
+            # of the system are exhausted by anyone, and over Tor are the
+            # only ones, so that refusing beyond them would let a few requests
+            # a second have the logins of every user of a tenant refused.
+            # The same goes for the threshold per tenant per IP address, of
+            # a login a minute, that the users of a tenant behind the same
+            # address exhaust by merely logging in together. Beyond those
+            # the requests are only delayed.
+            timeout = min(RATE_LIMIT_MAX_DELAY, 0.2 * 2 ** min(delay, 16))
+            if refuse and 0.2 * 2 ** min(refuse, 16) >= RATE_LIMIT_MAX_DELAY:
+                raise errors.ForbiddenOperation()
+
+            d = deferred_sleep(timeout)
             d.addCallback(lambda _: f(self, *args, **kwargs))
             return d
 
