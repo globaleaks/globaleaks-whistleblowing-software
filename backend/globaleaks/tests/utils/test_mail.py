@@ -2,7 +2,7 @@ from email import message_from_bytes
 from twisted.internet.defer import Deferred, fail, succeed
 from twisted.internet.testing import MemoryReactorClock
 from twisted.trial import unittest
-from twisted.mail.smtp import DNSNAME, AuthenticationError, ESMTPSenderFactory, SMTPConnectError
+from twisted.mail.smtp import DNSNAME, AuthenticationError, ESMTPSenderFactory, SMTPConnectError, SMTPDeliveryError
 from unittest.mock import patch
 
 from globaleaks.utils.mail import MIME_mail_build, describe_smtp_error, sendmail
@@ -185,6 +185,41 @@ class TestDescribeSMTPError(unittest.TestCase):
         self.assertNotIn('c2VjcmV0', logged)
         self.assertNotIn('dXNlcg==', logged)
         return d
+
+    def _sendmail_failing_with(self, error):
+        with patch("globaleaks.utils.mail.reactor", new=MemoryReactorClock()), \
+             patch("globaleaks.utils.mail.TCP4ClientEndpoint.connect", side_effect=lambda *args, **kwargs: fail(error)):
+            return sendmail(tid=1,
+                            smtp_host="smtp.example.com",
+                            smtp_port=587,
+                            security="TLS",
+                            authentication=True,
+                            username="user",
+                            password="secret",
+                            from_name="Sender",
+                            from_address="sender@example.com",
+                            to_address="receiver@example.com",
+                            subject="Test Subject",
+                            body="Test Body",
+                            anonymize=False)
+
+    def test_sendmail_tells_the_mail_refused_from_the_failure_of_the_server(self):
+        # the server works and refuses the mail, here for its recipient
+        error = SMTPDeliveryError(550, b'No recipients accepted', self.transcript,
+                                  [(b'receiver@example.com', 550, b'5.1.1 User unknown')])
+        self.assertIsNone(self.successResultOf(self._sendmail_failing_with(error)))
+
+        # a server failing for every mail: the sender refused, the answers of
+        # policy and the temporary ones given at the recipient
+        for error in (SMTPDeliveryError(553, b'5.7.1 Sender address rejected', self.transcript, []),
+                      SMTPDeliveryError(554, b'No recipients accepted', self.transcript,
+                                        [(b'receiver@example.com', 554, b'5.7.1 Relay access denied')]),
+                      SMTPDeliveryError(451, b'No recipients accepted', self.transcript,
+                                        [(b'receiver@example.com', 451, b'4.7.1 Rate limit exceeded')]),
+                      AuthenticationError(535, b'5.7.8 Error', self.transcript),
+                      SMTPConnectError(-1, b'Timeout waiting for SMTP server response', self.transcript),
+                      Exception('Connection Failed')):
+            self.assertIs(self.successResultOf(self._sendmail_failing_with(error)), False)
 
 
 class TestSendmailEHLO(unittest.TestCase):

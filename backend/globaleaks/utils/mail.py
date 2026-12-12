@@ -8,12 +8,35 @@ from email.mime.text import MIMEText
 
 from twisted.internet import reactor, defer
 from twisted.internet.endpoints import TCP4ClientEndpoint, UNIXClientEndpoint
-from twisted.mail.smtp import messageid, ESMTPSenderFactory, SMTPClientError
+from twisted.mail.smtp import messageid, ESMTPSenderFactory, SMTPClientError, SMTPDeliveryError
 from twisted.protocols import tls
 
 from globaleaks.utils.socks import SOCKS5ClientEndpoint
 from globaleaks.utils.tls import client_tls_options, new_tls_client_context
 from globaleaks.utils.log import log
+
+
+def is_mail_refused(error):
+    """
+    Tell the answer of a server refusing a mail for its recipient from the
+    failure of the server, that is the one of every other mail.
+
+    A mail is refused by a permanent answer (5xx) given for its recipient,
+    as an address that does not exist. A sender refused (e.g. not allowed,
+    authentication required) is reported with no recipient answered; a
+    temporary answer (4xx, e.g. a limit of the rate or of the quota) and an
+    answer of policy (5.7.x, e.g. relay access denied) are given to every
+    mail: refused one by one, the mails of a server failing for all of them
+    would be tried at every run, holding the pool of the mails of every tenant.
+    """
+    if not isinstance(error, SMTPDeliveryError) or not error.addresses:
+        return False
+
+    for _, code, resp in error.addresses:
+        if not 500 <= code < 600 or resp.lstrip().startswith(b'5.7.'):
+            return False
+
+    return True
 
 
 def MIME_mail_build(src_name, src_mail, dest_name, dest_mail, mail_subject, mail_body):
@@ -75,7 +98,10 @@ def sendmail(tid, smtp_host, smtp_port, security, authentication, username, pass
     :param anonymize: A boolean to enable anonymous mail connection
     :param socks_socket: The path of the tor SOCKS unix-domain socket
     :param ehlo_name: The name to greet the server with, in place of the name of the machine
-    :return: A deferred resource resolving at the end of the connection
+    :return: A deferred resource resolving at the end of the connection to
+             True if the mail is sent, to False if the server has failed
+             (connection, TLS, authentication, timeout) and to None if the
+             server works and has refused the mail (e.g. for its recipient)
     """
     try:
         timeout = 30
@@ -139,9 +165,12 @@ def sendmail(tid, smtp_host, smtp_port, security, authentication, username, pass
             """
             :param failure {Failure {twisted.internet.FirstError {Failure}}}
             """
+            error = failure.value.subFailure.value
+
             log.err("SMTP connection failed (Exception: %s)",
-                    describe_smtp_error(failure.value.subFailure.value), tid=tid)
-            return False
+                    describe_smtp_error(error), tid=tid)
+
+            return None if is_mail_refused(error) else False
 
         def success_cb(results):
             """
