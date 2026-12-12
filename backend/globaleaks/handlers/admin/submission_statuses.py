@@ -132,7 +132,11 @@ def order_status_elements(session, handler, req_args, *args, **kwargs):
                       .filter(models.SubmissionStatus.tid == handler.request.tid)
 
     id_dict = {status.id: status for status in statuses}
-    ids = req_args['ids']
+    ids = req_args.get('ids')
+
+    # Each status of the tenant is given an order, once
+    if not isinstance(ids, list) or any(not isinstance(x, str) for x in ids) or sorted(ids) != sorted(id_dict):
+        raise errors.InputValidationError
 
     for i, status_id in enumerate(ids):
         id_dict[status_id].order = i
@@ -148,7 +152,11 @@ def order_substatus_elements(session, handler, req_args, *args, **kwargs):
                                  models.SubmissionSubStatus.submissionstatus_id == status_id)
 
     id_dict = {substatus.id: substatus for substatus in substatuses}
-    ids = req_args['ids']
+    ids = req_args.get('ids')
+
+    # Each substatus of the status is given an order, once
+    if not isinstance(ids, list) or any(not isinstance(x, str) for x in ids) or sorted(ids) != sorted(id_dict):
+        raise errors.InputValidationError
 
     for i, substatus_id in enumerate(ids):
         id_dict[substatus_id].order = i

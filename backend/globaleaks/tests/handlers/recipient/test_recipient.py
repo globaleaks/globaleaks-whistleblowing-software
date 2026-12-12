@@ -1,6 +1,7 @@
 from twisted.internet.defer import inlineCallbacks
 
 from globaleaks.handlers import recipient
+from globaleaks.rest import errors
 from globaleaks.tests import helpers
 
 
@@ -18,6 +19,25 @@ class TestTipsCollection(helpers.TestHandlerWithPopulatedDB):
         rtips = yield handler.get()
         for idx in range(len(rtips)):
             self.assertEqual(rtips[idx]['receiver_count'], 2)
+
+    @inlineCallbacks
+    def test_get_with_time_interval(self):
+        handler = self.request(user_id=self.dummyReceiver_1['id'], role='receiver',
+                               args={b'updated_after': [b'0'], b'updated_before': [b'32503680000']})
+        rtips = yield handler.get()
+        self.assertEqual(len(rtips), self.population_of_submissions)
+
+        handler = self.request(user_id=self.dummyReceiver_1['id'], role='receiver',
+                               args={b'updated_before': [b'1']})
+        rtips = yield handler.get()
+        self.assertEqual(len(rtips), 0)
+
+    @inlineCallbacks
+    def test_get_refuses_an_invalid_time_interval(self):
+        for arg in (b'updated_after', b'updated_before'):
+            for value in (b'abc', b'', b'1.5', b'99999999999999999999', b'-99999999999999999999'):
+                handler = self.request(user_id=self.dummyReceiver_1['id'], role='receiver', args={arg: [value]})
+                yield self.assertFailure(handler.get(), errors.InputValidationError)
 
     @staticmethod
     def find_answer(answers):

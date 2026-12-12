@@ -247,6 +247,10 @@ def order_elements(session, tid, ids, *args, **kwargs):
 
     id_dict = {ctx.id: ctx for ctx in ctxs}
 
+    # Each context of the tenant is given an order, once
+    if not isinstance(ids, list) or any(not isinstance(x, str) for x in ids) or sorted(ids) != sorted(id_dict):
+        raise errors.InputValidationError
+
     for i, ctx_id in enumerate(ids):
         id_dict[ctx_id].order = i
 
@@ -285,7 +289,7 @@ class ContextsCollection(OperationHandler):
         return create_context(self.request.tid, self.session, request, self.request.language)
 
     def order_elements(self, req_args, *args, **kwargs):
-        return order_elements(self.request.tid, req_args['ids'])
+        return order_elements(self.request.tid, req_args.get('ids'))
 
     def operation_descriptors(self):
         return {
