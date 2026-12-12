@@ -16,6 +16,11 @@ def count_audit_entries(session, type):
     return session.query(models.AuditLog).filter(models.AuditLog.type == type).count()
 
 
+@transact
+def count_tenant_audit_entries(session, tid, type):
+    return session.query(models.AuditLog).filter(models.AuditLog.tid == tid, models.AuditLog.type == type).count()
+
+
 class TestAuthTypeHandler(helpers.TestHandlerWithPopulatedDB):
     _handler = auth.AuthTypeHandler
 

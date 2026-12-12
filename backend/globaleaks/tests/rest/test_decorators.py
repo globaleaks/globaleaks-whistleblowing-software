@@ -1,9 +1,10 @@
 from twisted.trial import unittest
-from twisted.internet import defer
+from twisted.internet import defer, task
 from unittest.mock import MagicMock, patch
 from globaleaks.rest import errors
 from globaleaks.state import State
 from globaleaks.rest.cache import Cache
+from globaleaks.utils.ratelimit import RateLimit
 from globaleaks.rest.decorators import (decorator_rate_limit, decorator_require_session_or_token,
                                         decorator_authentication, decorator_cache_get, decorator_cache_invalidate)
 from globaleaks.utils.utility import uuid4
@@ -386,6 +387,111 @@ class TestDecorators(unittest.TestCase):
         # Holding a session must not exempt login endpoints from login throttling
         checked_keys = [call.args[0] for call in rate_limit_mock.check.call_args_list]
         self.assertTrue(any(key.startswith(b"logins_per_minute") for key in checked_keys))
+
+    def send_logins(self, count, client_using_tor=False, clock=None):
+        """
+        Send logins all together, from one address or through Tor, with a
+        threshold per tenant per IP address of a login a minute and one per
+        tenant of 20, delaying them on the clock given or at once
+
+        :return: the logins executed, the delays and the logins refused
+        """
+        self.handler = FakeHandler()
+        self.handler.session = None
+        self.handler.token = "x"
+        self.handler.request = FakeRequest(path=b"/api/auth/authentication", client_using_tor=client_using_tor)
+
+        State.tenants[1].cache.threshold_logins_per_minute_per_tenant_per_ip = 1
+        State.tenants[1].cache.threshold_logins_per_minute_per_ip = 20
+        State.tenants[1].cache.threshold_logins_per_minute_per_tenant = 20
+        State.tenants[1].cache.threshold_logins_per_minute_per_system = 1000
+
+        State.RateLimit = RateLimit(10000)
+
+        executed, delays, refused = [], [], []
+
+        def sleep(timeout):
+            delays.append(timeout)
+            if clock is None:
+                return defer.succeed(None)
+
+            d = defer.Deferred()
+            clock.callLater(timeout, d.callback, True)
+            return d
+
+        @decorator_rate_limit
+        def test_func(self): executed.append(1)
+
+        with patch("globaleaks.rest.decorators.deferred_sleep", sleep):
+            for _ in range(count):
+                try:
+                    test_func(self.handler)
+                except errors.ForbiddenOperation:
+                    refused.append(1)
+
+        return executed, delays, refused
+
+    def test_decorator_rate_limit_refuses_the_requests_beyond_the_longest_delay(self):
+        # Far more requests than the ones that make the delay overflow a float
+        clock = task.Clock()
+        executed, delays, refused = self.send_logins(1200, clock=clock)
+        self.assertEqual(len(executed), 1)
+
+        clock.advance(60)
+
+        # The requests sent all together are not run all within a minute: only
+        # the ones within the threshold per IP address and the ones beyond it
+        # delayed less than the longest delay are, the others are refused
+        self.assertEqual(len(executed), 1 + len(delays))
+        self.assertEqual(len(refused), 1200 - len(executed))
+        self.assertEqual(len(delays), 19 + 8)
+
+    def test_decorator_rate_limit_refuses_the_operations_of_a_report_only_beyond_a_flood(self):
+        # Beyond the thresholds per second and per minute the operations of a
+        # whistleblower are refused; beyond the one per hour, that a reading
+        # of an hour exceeds, they are only delayed
+        for bucket, refused in ((b"operations_per_second_per_report", True),
+                                (b"operations_per_minute_per_report", True),
+                                (b"operations_per_hour_per_report", False)):
+            self.handler = FakeHandler()
+            self.handler.token = "x"
+            self.handler.request = FakeRequest(path=b"/api/whistleblower/operations")
+            self.handler.session = FakeSession(role="whistleblower")
+            self.handler.session.user_id = uuid4()
+
+            rate_limit_mock = MagicMock()
+            rate_limit_mock.check.side_effect = lambda key, *_, b=bucket: 16 if key.startswith(b) else 0
+            self.patch(State, 'RateLimit', rate_limit_mock)
+
+            @decorator_rate_limit
+            def test_func(self): return "Passed"
+
+            if refused:
+                self.assertRaises(errors.ForbiddenOperation, test_func, self.handler)
+            else:
+                self.assertEqual(self.successResultOf(test_func(self.handler)), "Passed")
+
+    def test_decorator_rate_limit_only_delays_the_logins_of_the_users_of_a_tenant_sharing_an_address(self):
+        """
+        The users of a tenant behind the same address share the counter per
+        tenant per IP address, whose threshold is of a login a minute: refused
+        beyond it, a handful of recipients logging in with the two factor
+        authentication from the same office had their logins refused
+        """
+        executed, delays, refused = self.send_logins(20)
+
+        self.assertEqual((len(executed), len(delays), max(delays), refused), (20, 19, 60, []))
+
+    def test_decorator_rate_limit_only_delays_the_requests_beyond_a_threshold_shared_by_the_clients(self):
+        """
+        The counters of a tenant and of the system are exhausted by anyone:
+        refused beyond them, the logins of every user of a tenant were
+        refused for as long as a client kept sending a few logins a second
+        """
+        # Far more requests than the ones that make the delay overflow a float
+        executed, delays, refused = self.send_logins(1200, client_using_tor=True)
+
+        self.assertEqual((len(executed), len(delays), max(delays), refused), (1200, 1200 - 20, 60, []))
 
     # Contract for every endpoint throttled by decorator_rate_limit: the buckets
     # it must consult, whether each is skipped on Tor (per-IP buckets, where the
