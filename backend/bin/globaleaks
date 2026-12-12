@@ -133,3 +133,6 @@ try:
 except Exception as excep:
     print("Unable to start GlobaLeaks: %s" % excep)
     sys.exit(1)
+
+# The exit code of a failed startup
+sys.exit(State.exit_code)
