@@ -127,7 +127,7 @@ class TestTenantInstance(helpers.TestHandlerWithPopulatedDB):
     def test_delete_requires_confirmation(self):
         self.patch(BaseHandler, 'check_confirmation', BaseHandler.real_check_confirmation)
 
-        self.assertRaises(errors.InvalidAuthentication, self.handler.delete, 4)
+        return self.assertFailure(self.handler.delete(4), errors.InvalidAuthentication)
 
     @inlineCallbacks
     def test_delete_with_confirmation(self):

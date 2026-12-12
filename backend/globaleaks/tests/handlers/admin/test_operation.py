@@ -60,7 +60,7 @@ class TestAdminResetSubmissions(helpers.TestHandlerWithPopulatedDB):
 
         handler = self.request(data_request, role='admin', tid=2)
 
-        self.assertRaises(errors.ForbiddenOperation, handler.put)
+        return self.assertFailure(handler.put(), errors.ForbiddenOperation)
 
     def test_put_on_secondary_tenant_with_management_session(self):
         # A root administrator operating on a secondary tenant through a
@@ -144,11 +144,10 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         # operation must be rejected.
         self.patch(BaseHandler, 'check_confirmation', BaseHandler.real_check_confirmation)
 
-        self.assertRaises(errors.InvalidAuthentication,
-                          self._test_operation_handler,
-                          'set_user_password',
-                          {'user_id': self.dummyReceiver_1['id'],
-                           'password': helpers.VALID_KEY})
+        return self.assertFailure(self._test_operation_handler('set_user_password',
+                                                               {'user_id': self.dummyReceiver_1['id'],
+                                                                'password': helpers.VALID_KEY}),
+                                  errors.InvalidAuthentication)
 
     def test_admin_disable_2fa(self):
         return self._test_operation_handler('disable_2fa',
@@ -170,10 +169,9 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         # operation must be rejected.
         self.patch(BaseHandler, 'check_confirmation', BaseHandler.real_check_confirmation)
 
-        self.assertRaises(errors.InvalidAuthentication,
-                          self._test_operation_handler,
-                          'send_password_reset_email',
-                          {'value': self.dummyReceiver_1['id']})
+        return self.assertFailure(self._test_operation_handler('send_password_reset_email',
+                                                               {'value': self.dummyReceiver_1['id']}),
+                                  errors.InvalidAuthentication)
 
     def test_admin_send_password_reset_email_skips_confirmation_in_management_session(self):
         # A root administrator operating on a secondary tenant through a

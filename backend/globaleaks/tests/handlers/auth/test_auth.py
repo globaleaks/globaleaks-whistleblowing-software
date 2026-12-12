@@ -191,8 +191,12 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
                                handler_cls=auth.SessionHandler)
 
         for _ in range(5):
-            self.assertRaises((errors.InvalidAuthentication, errors.InvalidTwoFactorAuthCode),
-                              BaseHandler.real_check_confirmation, handler)
+            try:
+                yield BaseHandler.real_check_confirmation(handler)
+            except (errors.InvalidAuthentication, errors.InvalidTwoFactorAuthCode):
+                pass
+            else:
+                self.fail('The confirmation is not refused')
 
         self.assertIsNone(Sessions.get(child_id))
         self.assertIsNone(Sessions.get(parent_id))

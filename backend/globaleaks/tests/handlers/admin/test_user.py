@@ -120,7 +120,7 @@ class TestAdminInstance(helpers.TestInstanceHandler):
 
         handler = self.request(data, role='admin')
 
-        self.assertRaises(errors.InvalidAuthentication, handler.delete, data['id'])
+        yield self.assertFailure(handler.delete(data['id']), errors.InvalidAuthentication)
 
     @inlineCallbacks
     def test_delete_with_confirmation(self):

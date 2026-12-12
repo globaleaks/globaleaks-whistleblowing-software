@@ -361,13 +361,14 @@ class TenantInstance(BaseHandler):
 
         return update(int(tid), request)
 
+    @inlineCallbacks
     def delete(self, tid):
         """
         Delete the specified tenant.
         """
-        self.check_confirmation()
+        yield self.check_confirmation()
 
         # The tenant deleted is unloaded with no need to refresh all the others
         self.invalidate_cache_tid = int(tid)
 
-        return tw(db_del, models.Tenant, models.Tenant.id == int(tid))
+        yield tw(db_del, models.Tenant, models.Tenant.id == int(tid))

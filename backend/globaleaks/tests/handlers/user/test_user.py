@@ -7,7 +7,7 @@ from cryptography.hazmat.primitives.hashes import SHA1
 
 from nacl.encoding import Base32Encoder, Base64Encoder
 
-from twisted.internet.defer import inlineCallbacks
+from twisted.internet.defer import DeferredList, inlineCallbacks
 
 from globaleaks import models
 from globaleaks.handlers import user
@@ -15,6 +15,7 @@ from globaleaks.handlers.user.operation import UserOperationHandler
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.orm import tw
 from globaleaks.rest import errors
+from globaleaks.sessions import Sessions
 from globaleaks.tests import helpers
 from globaleaks.utils.crypto import generateRandomPassword, GCE
 from globaleaks.utils.utility import datetime_null
@@ -211,6 +212,42 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
         return handler.put()
 
     @inlineCallbacks
+    def test_the_confirmations_sent_together_are_verified_within_the_budget(self):
+        # A row of wrong confirmations sent together by a session is verified
+        # one at a time: past the fifth the session is ended and no other is
+        # verified
+        from globaleaks.handlers import base
+
+        self.patch(BaseHandler, 'check_confirmation', BaseHandler.real_check_confirmation)
+
+        checks = []
+        db_confirmation_check = base.db_confirmation_check
+
+        def counted_db_confirmation_check(*args, **kwargs):
+            checks.append(1)
+            return db_confirmation_check(*args, **kwargs)
+
+        self.patch(base, 'db_confirmation_check', counted_db_confirmation_check)
+
+        wrong = base64.b64encode(base64.b64encode(b'x' * 32).decode().encode('utf-16-le')).decode()
+
+        session = Sessions.new(1, self.dummyReceiver_1['id'], 1, 'receiver', helpers.USER_PRV_KEY, False,
+                               dpop_jkt=helpers.DPOP_JKT)
+
+        requests = []
+        for _ in range(20):
+            handler = self.request({'operation': 'get_recovery_key', 'args': {}},
+                                   headers={b'x-session': session.id, 'x-confirmation': wrong},
+                                   uri=b'https://globaleaks.org/api/user/operations')
+            requests.append(self.assertFailure(handler.put(), errors.InvalidAuthentication))
+
+        yield DeferredList(requests)
+
+        self.assertEqual(len(checks), 5)
+        self.assertIsNone(Sessions.get(session.id))
+        self.assertFalse(base.confirmation_locks)
+
+    @inlineCallbacks
     def test_user_change_password(self):
         # A voluntary password change requires the current credential; reusing
         # it as the new password is rejected.
@@ -297,9 +334,9 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
         totp = TOTP(Base32Encoder.decode(totp_secret), 6, SHA1(), 30, default_backend())  # noqa: S303 - SHA1 mandated by the TOTP standard (RFC 6238)
         token = base64.b64encode(totp.generate(time.time()).decode().encode('utf-16-le')).decode()
 
-        self.assertRaises(errors.InvalidAuthentication,
-                          self._test_operation_handler, 'change_recovery_key',
-                          headers={'x-confirmation': token})
+        yield self.assertFailure(self._test_operation_handler('change_recovery_key',
+                                                              headers={'x-confirmation': token}),
+                                 errors.InvalidAuthentication)
 
         yield self._test_operation_handler('change_recovery_key',
                                            headers={'x-confirmation': helpers.VALID_CONFIRMATION})
