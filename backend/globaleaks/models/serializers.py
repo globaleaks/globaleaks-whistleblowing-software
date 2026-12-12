@@ -30,6 +30,29 @@ def get_identity_files(data):
     return ids
 
 
+def db_get_denied_identity_files(session, itip_id):
+    """
+    Return the fields of the files of the identity of the whistleblower of a
+    report (see get_identity_files), not served while the access to the
+    identity is not authorized
+
+    :param session: An ORM session
+    :param itip_id: The ID of the report
+    :return: The IDs of the fields, ['1'] if the access is authorized
+    """
+    if session.query(models.IdentityAccessRequest) \
+              .filter(models.IdentityAccessRequest.internaltip_id == itip_id,
+                      models.IdentityAccessRequest.reply == 'authorized').count():
+        return ['1']
+
+    schemas = session.query(models.ArchivedSchema.schema) \
+                     .filter(models.ArchivedSchema.hash == models.InternalTipAnswers.questionnaire_hash,
+                             models.InternalTipAnswers.internaltip_id == itip_id) \
+                     .order_by(models.InternalTipAnswers.creation_date.asc())
+
+    return get_identity_files([{'steps': schema} for (schema,) in schemas])
+
+
 def serialize_archived_field_recursively(field, language):
     for key, _ in field.get('attrs', {}).items():
         if key not in field['attrs']:
