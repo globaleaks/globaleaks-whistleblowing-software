@@ -5,7 +5,7 @@ import re
 from unittest.mock import MagicMock, patch
 
 import josepy
-from acme import challenges, errors
+from acme import challenges, errors, messages
 from cryptography.hazmat.primitives import serialization
 from OpenSSL import crypto
 from twisted.trial.unittest import TestCase
@@ -222,6 +222,16 @@ class TestCertificateRequest(TestCase):
 
         self.acme_client.answer_challenge.assert_called_once_with(self.challb,
                                                                   self.challb.response.return_value)
+
+    def test_no_challenge_is_answered_for_a_name_the_ca_holds_as_validated(self):
+        self.order.authorizations[0].body.status = messages.STATUS_VALID
+
+        cert, _ = self.request()
+
+        self.assertEqual(self.exposed, {})
+        self.acme_client.answer_challenge.assert_not_called()
+        self.acme_client.poll_and_finalize.assert_called_once_with(self.order)
+        self.assertEqual(cert, certificates_in(helpers.HTTPS_DATA['cert'])[0])
 
     def test_an_account_already_registered_with_the_ca_is_reused(self):
         self.acme_client.new_account.side_effect = errors.ConflictError('https://acme.invalid/account/1')
