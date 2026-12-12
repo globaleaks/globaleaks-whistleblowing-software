@@ -253,16 +253,27 @@ export class AuthenticationService {
 
   logout(callback?: () => void) {
     const requestObservable = this.httpService.requestDeleteUserSession();
+
+    // The session is closed in the page even when the server could not be told:
+    // left in place, the user that asked to log out stayed logged in
+    const closeSession = () => {
+      this.reset();
+
+      // A session the server no longer knows is already closed by the
+      // interceptor: closed again, it would be taken for the one of a recipient
+      if (this.session) {
+        this.deleteSession();
+      }
+
+      if (callback) {
+        callback();
+      }
+    };
+
     requestObservable.subscribe(
       {
-        next: () => {
-          this.reset();
-	  this.deleteSession();
-
-          if (callback) {
-            callback();
-          }
-        }
+        next: closeSession,
+        error: closeSession
       }
     );
   };
