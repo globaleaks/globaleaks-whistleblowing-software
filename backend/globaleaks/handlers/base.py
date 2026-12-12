@@ -17,7 +17,7 @@ from twisted.protocols.basic import FileSender
 
 from globaleaks.utils.ip import get_ip_identity
 from globaleaks import models
-from globaleaks.orm import transact, transact_sync
+from globaleaks.orm import transact
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.settings import Settings
@@ -179,8 +179,8 @@ def db_confirmation_check(session, tid, user_id, secret, password=False):
             raise errors.InvalidAuthentication
 
 
-@transact_sync
-def sync_confirmation_check(session, tid, user_id, secret, password=False):
+@transact
+def confirmation_check(session, tid, user_id, secret, password=False):
     return db_confirmation_check(session, tid, user_id, secret, password)
 
 
@@ -208,6 +208,11 @@ def open_tip_file(cc, wrapped_tip_prv_key, name, path, wrapped_files_prv_key=Non
         files_prv_key = GCE.asymmetric_decrypt_b64(cc, wrapped_files_prv_key)
         return name, GCE.streaming_encryption_open('DECRYPT', files_prv_key, path)
 
+
+
+# The confirmations being verified, by the session counting them (see
+# BaseHandler.check_confirmation)
+confirmation_locks = {}
 
 
 # The attempts of with_tip_key
@@ -572,34 +577,56 @@ class BaseHandler:
         if not os.path.exists(filepath) or not os.path.isfile(filepath):
             raise errors.ResourceNotFound
 
+    @inlineCallbacks
     def check_confirmation(self, password=False):
+        """
+        Verify the confirmation of an operation, in a thread as every other
+        transaction: on the reactor the query, and the key derivation of the
+        passwords of the previous kind, would hold every other request
+        """
         user_id = self.session.user_id
 
         secret = decodeString(self.request.headers.get(b'x-confirmation', b''))
 
+        # The confirmations of a session are verified one at a time: verified
+        # at once, each would be counted only once verified, and a row of them
+        # sent together would all be verified beyond the budget
+        holder = self.budget_session()
+        lock = confirmation_locks.setdefault(holder.id, DeferredLock())
+        yield lock.acquire()
+
         try:
-            sync_confirmation_check(self.session.user_tid, user_id, secret, password)
-        except (errors.InvalidAuthentication, errors.InvalidTwoFactorAuthCode):
-            # Count consecutive failed confirmations and drop the session once
-            # the budget is exhausted: this prevents a session-holding attacker
-            # from brute forcing the six-digit TOTP or the password used to
-            # authorize sensitive operations (e.g. disable_2fa, get_recovery_key).
-            # Counted on the session the user logged in with, as the sessions
-            # opened from it on the other tenants (see Session.parent) are
-            # opened again with a new budget
-            holder = self.budget_session()
-            failures = holder.properties.get('confirmation_failures', 0) + 1
-            if failures >= 5:
-                # Also the session this one has been opened from (see
-                # Session.parent), which would open new ones with a new budget
-                Sessions.revoke(self.session.user_tid, self.session.user_id)
-                Sessions.revoke(self.session.tid, self.session.user_id)
-            else:
-                holder.properties['confirmation_failures'] = failures
+            # The confirmations verified meanwhile may have exhausted the
+            # budget and ended the session
+            if self.session.id not in Sessions:
+                raise errors.InvalidAuthentication
 
-            raise
+            try:
+                yield confirmation_check(self.session.user_tid, user_id, secret, password)
+            except (errors.InvalidAuthentication, errors.InvalidTwoFactorAuthCode):
+                # Count consecutive failed confirmations and drop the session once
+                # the budget is exhausted: this prevents a session-holding attacker
+                # from brute forcing the six-digit TOTP or the password used to
+                # authorize sensitive operations (e.g. disable_2fa, get_recovery_key).
+                # Counted on the session the user logged in with, as the sessions
+                # opened from it on the other tenants (see Session.parent) are
+                # opened again with a new budget
+                failures = holder.properties.get('confirmation_failures', 0) + 1
+                if failures >= 5:
+                    # Also the session this one has been opened from (see
+                    # Session.parent), which would open new ones with a new budget
+                    Sessions.revoke(self.session.user_tid, self.session.user_id)
+                    Sessions.revoke(self.session.tid, self.session.user_id)
+                else:
+                    holder.properties['confirmation_failures'] = failures
 
-        self.budget_session().properties.pop('confirmation_failures', None)
+                raise
+
+            holder.properties.pop('confirmation_failures', None)
+        finally:
+            lock.release()
+            if not lock.locked and not lock.waiting:
+                confirmation_locks.pop(holder.id, None)
 
     def budget_session(self):
         """

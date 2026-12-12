@@ -1,4 +1,5 @@
 from sqlalchemy.sql.expression import not_
+from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
 from globaleaks.handlers.base import BaseHandler
@@ -308,10 +309,11 @@ class ContextInstance(BaseHandler):
                               request,
                               self.request.language)
 
+    @inlineCallbacks
     def delete(self, context_id):
         """
         Delete the specified context.
         """
-        self.check_confirmation()
+        yield self.check_confirmation()
 
-        return delete_context(self.request.tid, context_id)
+        yield delete_context(self.request.tid, context_id)

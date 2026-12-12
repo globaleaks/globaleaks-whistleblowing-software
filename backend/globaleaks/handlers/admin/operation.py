@@ -446,6 +446,7 @@ class AdminOperationHandler(OperationHandler):
                                  req_args['user_id'],
                                  req_args['password'])
 
+    @inlineCallbacks
     def send_password_reset_email(self, req_args, *args, **kwargs):
         if self.session.user_id == req_args['value']:
             raise errors.ForbiddenOperation
@@ -456,11 +457,11 @@ class AdminOperationHandler(OperationHandler):
         # already authenticated fully on the root tenant before switching and
         # is therefore exempted.
         if not self.session.properties.get('management_session', False):
-            self.check_confirmation()
+            yield self.check_confirmation()
 
-        return send_password_reset_token(self.request.tid,
-                                         self.session,
-                                         req_args['value'])
+        yield send_password_reset_token(self.request.tid,
+                                        self.session,
+                                        req_args['value'])
 
     @inlineCallbacks
     def reset_onion_private_key(self, req_args, *args, **kargs):

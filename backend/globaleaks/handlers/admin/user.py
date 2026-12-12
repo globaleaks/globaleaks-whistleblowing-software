@@ -263,10 +263,11 @@ class UserInstance(BaseHandler):
                   request,
                   self.request.language)
 
+    @inlineCallbacks
     def delete(self, user_id):
         """
         Delete the specified user.
         """
-        self.check_confirmation()
+        yield self.check_confirmation()
 
-        return tw(db_delete_user, self.request.tid, self.session, user_id)
+        yield tw(db_delete_user, self.request.tid, self.session, user_id)
