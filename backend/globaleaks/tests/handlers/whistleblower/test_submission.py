@@ -1,16 +1,18 @@
+import sqlite3
 import threading
 from types import SimpleNamespace
 
 from twisted.internet.defer import inlineCallbacks
 from twisted.trial import unittest
 
-from globaleaks import models
+from globaleaks import models, orm
 from globaleaks.handlers import auth
 from globaleaks.handlers.whistleblower import submission, wbtip
 from globaleaks.jobs import delivery
 from globaleaks.orm import transact
 from globaleaks.rest import errors
 from globaleaks.tests import helpers
+from globaleaks.settings import Settings
 from globaleaks.utils.crypto import GCE
 
 
@@ -731,6 +733,77 @@ class TestSubmission(helpers.TestHandlerWithPopulatedDB):
     _handler = submission.SubmissionInstance
 
     files_created = 6
+
+    @inlineCallbacks
+    def test_report_created_meanwhile_by_another_submission(self):
+        """
+        The reports created at the same time are serialized: each one takes
+        the progressive following the one of the report created before it
+        """
+        done = []
+
+        def db_write_lock(session):
+            if not done:
+                done.append(True)
+
+                # Another report is created after this one has been validated
+                connection = sqlite3.connect(Settings.db_file_path)
+                connection.execute("UPDATE config SET value = value + 1 WHERE tid = 1 AND var_name = 'counter_submissions'")
+                connection.commit()
+                connection.close()
+
+            orm.db_write_lock(session)
+
+        self.patch(submission, 'db_write_lock', db_write_lock)
+
+        counter = yield orm.tw(models.config.db_get_config_variable, 1, 'counter_submissions')
+
+        yield self.create_submission(None)
+
+        self.assertTrue(done)
+        self.assertEqual((yield orm.tw(models.config.db_get_config_variable, 1, 'counter_submissions')), counter + 2)
+
+        @transact
+        def get_progressives(session):
+            return [x[0] for x in session.query(models.InternalTip.progressive).filter(models.InternalTip.tid == 1)]
+
+        self.assertIn(counter + 2, (yield get_progressives()))
+
+    @inlineCallbacks
+    def test_a_submission_sent_again_while_the_first_is_running_creates_no_other_report(self):
+        """
+        The report of the first request, still running, is created while the
+        repeated one waits for the lock: checked only before the lock, a
+        second report was created
+        """
+        self.submission_desc = yield self.get_dummy_submission(self.dummyContext['id'])
+        handler = self.request(self.submission_desc, role='whistleblower')
+        yield handler.post()
+        report_id = handler.session.user_id
+
+        @transact
+        def count_reports(session):
+            return session.query(models.InternalTip).filter(models.InternalTip.tid == 1).count()
+
+        count = yield count_reports()
+
+        # The repeated request does not see the report before the lock
+        done = []
+        db_is_submitted = submission.db_is_submitted
+
+        def is_submitted(*args):
+            done.append(True)
+            return len(done) > 1 and db_is_submitted(*args)
+
+        self.patch(submission, 'db_is_submitted', is_submitted)
+
+        again = self.request(self.submission_desc, role='whistleblower')
+        again.session = handler.session
+        yield again.post()
+
+        self.assertEqual(done, [True, True])
+        self.assertEqual((yield count_reports()), count)
+        self.assertEqual(handler.session.user_id, report_id)
 
     @inlineCallbacks
     def create_submission(self, request):

@@ -15,7 +15,7 @@ from globaleaks import models
 from globaleaks.handlers.admin.questionnaire import db_get_questionnaire
 from globaleaks.handlers.auth import db_set_receipt_hash, legacy_derive_receipt_keys
 from globaleaks.handlers.base import BaseHandler
-from globaleaks.orm import db_get, db_log, transact
+from globaleaks.orm import db_get, db_log, db_write_lock, transact
 from globaleaks.rekeying import db_pq_tip_key
 from globaleaks.rest import errors, requests
 from globaleaks.state import State
@@ -147,6 +147,11 @@ def db_assign_submission_progressive(session, tid):
 
 
 def db_archive_questionnaire_schema(session, questionnaire):
+    """
+    Archive the schema of a questionnaire, to be called holding the write
+    lock: two reports may be the first ones on a questionnaire at the same
+    time, and the second one finds the schema archived by the first
+    """
     hash = sha256(json.dumps(questionnaire, sort_keys=True)).decode("utf-8")
     if session.query(models.ArchivedSchema).filter(models.ArchivedSchema.hash == hash).count():
         return hash
@@ -797,7 +802,16 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
     # The key derivation of the receipts of the previous kind takes seconds
     key = db_set_receipt_hash(session, tid, itip, request['receipt'], receipt_keys)
 
-    # The first write of the transaction, when the schema is not yet archived
+    # The reports created at the same time are serialized from here on: each
+    # one reads the counter of the reports, and the archived schemas, that the
+    # previous one has written. What precedes (the validation, the generation
+    # of the keys, the derivation of the receipt) is performed without the lock.
+    db_write_lock(session)
+
+    # The request repeated while the first one was still running
+    if db_is_submitted(session, tid, user_session):
+        return
+
     questionnaire_hash = db_archive_questionnaire_schema(session, steps)
 
     itip.tid = tid
