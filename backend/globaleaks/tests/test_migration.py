@@ -7,6 +7,7 @@ for each version one an empty and a populated db must be sessiond in directories
 """
 import os
 import shutil
+import sqlite3
 
 from twisted.trial import unittest
 
@@ -37,6 +38,26 @@ class TestMigrationRoutines(unittest.TestCase):
 
         # the connections opened on the replaced database file are not reused
         self.assertEqual(get_db_file(Settings.working_path)[0], DATABASE_VERSION)
+
+
+    def _execute(self, sql):
+        connection = sqlite3.connect(os.path.join(Settings.working_path, 'globaleaks.db'))
+        try:
+            result = connection.execute(sql).fetchall()
+            connection.commit()
+            return result
+        finally:
+            connection.close()
+
+    def preconditions_68(self):
+        # A copy of the key of the users of the root tenant held by the escrow
+        # key of a secondary tenant, as written by the previous versions
+        self._execute("UPDATE config SET value = '\"5.0.100\"' WHERE var_name = 'version'")
+        self._execute("UPDATE user SET crypto_escrow_bkp2_key = 'key' WHERE tid = 1")
+        self.assertTrue(self._execute("SELECT count(*) FROM user WHERE tid = 1 AND crypto_escrow_bkp2_key = 'key'")[0][0])
+
+    def postconditions_68(self):
+        self.assertFalse(self._execute("SELECT count(*) FROM user WHERE tid = 1 AND crypto_escrow_bkp2_key != ''")[0][0])
 
 
 def test(path, version):

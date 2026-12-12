@@ -216,6 +216,17 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         yield self._test_operation_handler('toggle_escrow', tid=2)
         yield self._test_operation_handler('toggle_escrow', tid=2)
 
+        # The escrow key of the secondary tenant does not hold the key of the
+        # operator of the root tenant enabling it: its holders would recover it
+        def get_escrow(session):
+            user = session.query(models.User).filter(models.User.id == self.dummyAdmin['id']).one()
+            return user.tid, user.crypto_escrow_bkp2_key, db_get_config_variable(session, 2, 'crypto_escrow_pub_key')
+
+        tid, bkp2_key, escrow_pub_key = yield tw(get_escrow)
+        self.assertEqual(tid, 1)
+        self.assertTrue(escrow_pub_key)
+        self.assertEqual(bkp2_key, '')
+
     @defer.inlineCallbacks
     def test_admin_toggle_user_escrow_on_a_user(self):
         # double toggle is needed to test disabling and enabling

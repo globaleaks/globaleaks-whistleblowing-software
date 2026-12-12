@@ -138,7 +138,11 @@ def toggle_escrow(session, tid, user_session):
             user.crypto_escrow_bkp1_key = crypto_escrow_bkp_key
             session.query(models.User).filter(models.User.id != user_session.user_id).update({'password_change_needed': True}, synchronize_session=False)
         else:
-            user.crypto_escrow_bkp2_key = crypto_escrow_bkp_key
+            # Only for the users of the tenant: the key of an operator of the
+            # root tenant would be given to the holders of this escrow key
+            if user.tid == tid:
+                user.crypto_escrow_bkp2_key = crypto_escrow_bkp_key
+
             root_config_escrow = root_config.get_val('crypto_escrow_pub_key')
             if root_config_escrow:
                 config.set_val('crypto_escrow_prv_key', GCE.asymmetric_encrypt_b64(root_config_escrow, crypto_escrow_prv_key))

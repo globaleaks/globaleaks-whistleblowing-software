@@ -90,6 +90,19 @@ def get_right_model(snapshots, current, model_name, version):
     return current.get(model_name)
 
 
+def db_remove_misplaced_escrow_backups(session):
+    """
+    Remove the copies of the keys of the users of the root tenant held by the
+    escrow key of a secondary tenant: the previous versions encrypted for
+    that escrow key the key of the operator of the root tenant enabling it,
+    that its holders could then recover. The keys of the users of the root
+    tenant are held by the escrow key of the root tenant only.
+    """
+    session.query(models.User) \
+           .filter(models.User.tid == 1, models.User.crypto_escrow_bkp2_key != '') \
+           .update({'crypto_escrow_bkp2_key': ''}, synchronize_session=False)
+
+
 def perform_data_update(db_file):
     """
     Update the database including up-to-date application data
@@ -114,6 +127,8 @@ def perform_data_update(db_file):
         original_version = config.ConfigFactory(session, 1).get_val('version')
         if original_version != __version__:
             db_mark_invalidated_receipts(session, original_version)
+
+            db_remove_misplaced_escrow_backups(session)
 
             for tid in [t[0] for t in session.query(models.Tenant.id)]:
                 config.update_defaults(session, tid, appdata)
