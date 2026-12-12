@@ -47,8 +47,6 @@ class TestUniqueName(helpers.TestGL):
 
 class TestExportOfFilesOfTheSameName(helpers.TestHandlerWithPopulatedDB):
     _handler = export.ExportHandler
-    # Disable PGP wrapping so the exported ZIP body can be inspected directly.
-    pgp_configuration = 'NONE'
 
     @inlineCallbacks
     def setUp(self):
@@ -72,8 +70,6 @@ class TestExportOfFilesOfTheSameName(helpers.TestHandlerWithPopulatedDB):
 
 class TestExportHandler(helpers.TestHandlerWithPopulatedDB):
     _handler = export.ExportHandler
-    # Disable PGP wrapping so the exported ZIP body can be inspected directly.
-    pgp_configuration = 'NONE'
 
     # All of the setup here is used by the templating that goes into the data.txt file.
     @inlineCallbacks
@@ -196,34 +192,3 @@ class TestExportHandler(helpers.TestHandlerWithPopulatedDB):
 
         names = yield self.export_zip_names(itip_id, receiver_id)
         self.assertFalse(any(n.startswith('files_attached_from_recipients/') for n in names))
-
-
-class TestExportHandlerPGP(helpers.TestHandlerWithPopulatedDB):
-    _handler = export.ExportHandler
-    # Keep PGP wrapping enabled (the default) to exercise the export path that
-    # assembles the full archive off the reactor and then PGP-encrypts it.
-    pgp_configuration = 'ALL'
-
-    @inlineCallbacks
-    def setUp(self):
-        yield helpers.TestHandlerWithPopulatedDB.setUp(self)
-
-        yield self.perform_full_submission_actions()
-
-        yield Delivery().run()
-
-    @inlineCallbacks
-    def test_export_pgp(self):
-        rtips_desc = yield self.get_rtips()
-
-        handler = self.request({}, role='receiver')
-        handler.session.user_id = rtips_desc[0]['receiver_id']
-
-        yield handler.get(rtips_desc[0]['id'])
-
-        # The body is the PGP-wrapped archive (not a plain ZIP) and the download
-        # is advertised with the .pgp extension.
-        self.assertNotEqual(handler.request.getResponseBody(), b'')
-
-        content_disposition = handler.request.responseHeaders.getRawHeaders(b'content-disposition')[0]
-        self.assertIn(b'.zip.pgp', content_disposition)

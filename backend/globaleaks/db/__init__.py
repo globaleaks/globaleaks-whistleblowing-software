@@ -294,12 +294,12 @@ def db_refresh_tenant_cache(session, to_refresh=None, tenant_only=False):
         else:
             State.tenants[tid].cache['notification'][var_name] = json.loads(value)
 
-    for tid, mail, pub_key in session.query(models.User.tid, models.User.mail_address, models.User.pgp_key_public) \
+    for tid, mail in session.query(models.User.tid, models.User.mail_address) \
                                      .filter(models.User.role == 'admin',
                                              models.User.enabled.is_(True),
                                              models.User.notification.is_(True),
                                              models.User.tid.in_(tids)):
-        State.tenants[tid].cache.notification.admin_list.extend([(mail, pub_key)])
+        State.tenants[tid].cache.notification.admin_list.append(mail)
 
     for (tid,) in session.query(models.User.tid) \
                          .filter(models.User.role == 'custodian',

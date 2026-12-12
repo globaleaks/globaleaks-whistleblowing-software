@@ -26,7 +26,6 @@ from globaleaks.utils.fs import read_json_file
 from globaleaks.utils.log import log, openLogFile
 from globaleaks.utils.mail import sendmail
 from globaleaks.utils.objectdict import ObjectDict
-from globaleaks.utils.pgp import PGPContext
 from globaleaks.utils.ratelimit import RateLimit
 from globaleaks.utils.singleton import Singleton
 from globaleaks.utils.sni import SNIMap
@@ -103,11 +102,11 @@ class StateClass(ObjectDict, metaclass=Singleton):
         # operation never evicts a live token.
         self.tokens = TokenList(60, 100000)
 
-        # Per-user serialization of CPU-heavy downloads: report exports and
-        # PGP-wrapped attachment downloads. Rather than rejecting concurrent
-        # requests, a per-user lock makes a recipient's heavy downloads run one
-        # at a time, queueing the rest. Locks are created on demand and dropped
-        # once idle to keep the mapping bounded. See BaseHandler.serialize_download.
+        # Per-user serialization of the exports of the reports, that are CPU-heavy
+        # downloads. Rather than rejecting concurrent requests, a per-user lock
+        # makes the exports of a recipient run one at a time, queueing the rest.
+        # Locks are created on demand and dropped once idle to keep the mapping
+        # bounded. See BaseHandler.serialize_download.
         self.download_locks = {}
         self.TempKeys = TempDict(3600 * 72)
         self.TwoFactorTokens = TempDict(120)
@@ -262,21 +261,9 @@ class StateClass(ObjectDict, metaclass=Singleton):
         delivery_list = set.union(set(self.tenants[1].cache.notification.admin_list),
                                   set(self.tenants[tid].cache.notification.admin_list))
 
-        for mail_address, pgp_key_public in delivery_list:
-            body = text
-
-            # Opportunisticly encrypt the mail body.
-            # NOTE that mails will go out unencrypted if one address in
-            #      the list does not have a public key set.
-            if pgp_key_public:
-                try:
-                    body = PGPContext(pgp_key_public).encrypt_message(body)
-                except Exception as e:
-                    log.err("Unable to encrypt the support request email body: %s", e, tid=tid)
-                    continue
-
+        for mail_address in delivery_list:
             # avoid waiting for the notification to send and instead rely on threads to handle it
-            tw(db_schedule_email, tid, mail_address, subject, body)
+            tw(db_schedule_email, tid, mail_address, subject, text)
 
     def schedule_exception_email(self, tid, exception_text, *args):
         if not hasattr(self.tenants[tid].cache, 'notification'):
@@ -312,19 +299,14 @@ class StateClass(ObjectDict, metaclass=Singleton):
                 delivery_list += self.tenants[t].cache.notification.admin_list
 
         if self.tenants[1].cache.enable_developers_exception_notification:
-            delivery_list.append(('exceptions@globaleaks.org', ''))
+            delivery_list.append('exceptions@globaleaks.org')
 
-        for mail_address, pgp_key_public in delivery_list:
+        for mail_address in delivery_list:
             mail_body = "Platform: %s\nHost: %s (%s)\nVersion: %s\n\n%s" % (self.tenants[tid].cache.name,
                                                                             self.tenants[tid].cache.hostname,
                                                                             self.tenants[tid].cache.onionservice,
                                                                             __version__,
                                                                             exception_text)
-
-            # Opportunisticly encrypt the mail body. NOTE that mails will go out
-            # unencrypted if one address in the list does not have a public key set.
-            if pgp_key_public:
-                mail_body = PGPContext(pgp_key_public).encrypt_message(mail_body)
 
             # avoid waiting for the notification to send and instead rely on threads to handle it
             tw(db_schedule_email, 1, mail_address, mail_subject, mail_body)

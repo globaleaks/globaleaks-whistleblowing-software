@@ -135,10 +135,6 @@ AdminUserDesc = {
     'password_change_needed': bool,
     'enabled': bool,
     'mail_address': email_regexp,
-    'pgp_key_remove': bool,
-    'pgp_key_fingerprint': str,
-    'pgp_key_expiration': str,
-    'pgp_key_public': str,
     'language': str,
     'notification': bool,
     'can_edit_general_settings': bool,
@@ -160,10 +156,6 @@ UserUserDesc = {
     'role': user_role_regexp,
     'password_change_needed': bool,
     'mail_address': email_regexp,
-    'pgp_key_remove': bool,
-    'pgp_key_fingerprint': str,
-    'pgp_key_expiration': str,
-    'pgp_key_public': str,
     'language': str,
     'notification': bool
 }
@@ -264,7 +256,6 @@ AdminNodeDesc = {
     'two_factor': bool,
     'adminonly': bool,
     'custom_support_url': url_regexp_or_empty,
-    'pgp': bool,
     'user_privacy_policy_text': str,
     'user_privacy_policy_url': str
 }

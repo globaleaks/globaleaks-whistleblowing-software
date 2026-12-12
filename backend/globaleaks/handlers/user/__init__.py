@@ -7,32 +7,10 @@ from globaleaks.rest import errors, requests
 from globaleaks.state import State
 from globaleaks.transactions import db_get_user
 from globaleaks.utils.crypto import generateRandomKey
-from globaleaks.utils.pgp import PGPContext
 from globaleaks.utils.crypto import sha256
-from globaleaks.utils.utility import datetime_now, datetime_null
+from globaleaks.utils.utility import datetime_now
 
 import globaleaks.handlers.user.validate_email
-
-
-def parse_pgp_options(user, request):
-    """
-    Used for parsing PGP key infos and fill related user configurations.
-
-    :param user: A user model
-    :param request: A request to be parsed
-    """
-    pgp_key_public = request['pgp_key_public']
-    remove_key = request['pgp_key_remove']
-
-    if not remove_key and pgp_key_public:
-        pgpctx = PGPContext(pgp_key_public)
-        user.pgp_key_public = pgp_key_public
-        user.pgp_key_fingerprint = pgpctx.fingerprint
-        user.pgp_key_expiration = pgpctx.expiration
-    else:
-        user.pgp_key_public = ''
-        user.pgp_key_fingerprint = ''
-        user.pgp_key_expiration = datetime_null()
 
 
 def user_serialize_user(session, user, language):
@@ -64,10 +42,6 @@ def user_serialize_user(session, user, language):
         'language': user.language,
         'password_change_needed': user.password_change_needed,
         'password_change_date': user.password_change_date,
-        'pgp_key_fingerprint': user.pgp_key_fingerprint,
-        'pgp_key_public': user.pgp_key_public,
-        'pgp_key_expiration': user.pgp_key_expiration,
-        'pgp_key_remove': False,
         'picture': picture,
         'tid': user.tid,
         'notification': user.notification,
@@ -169,8 +143,6 @@ def db_user_update_user(session, tid, user_session, request):
         }
 
         State.format_and_send_mail(session, tid, user_desc['mail_address'], template_vars)
-
-    parse_pgp_options(user, request)
 
     return user
 

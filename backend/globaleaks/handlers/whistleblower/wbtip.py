@@ -399,7 +399,7 @@ class ReceiverFileDownload(BaseHandler):
 
         db_log(session, tid=tid, type='whistleblower_access_file', user_id=self.session.user_id, object_id=rfile.id, data={'internaltip_id': rfile.internaltip_id})
 
-        return rfile.name, rfile.id, wbtip.crypto_tip_prv_key, ''
+        return rfile.name, rfile.id, wbtip.crypto_tip_prv_key
 
     @inlineCallbacks
     def get(self, rfile_id):
@@ -407,7 +407,7 @@ class ReceiverFileDownload(BaseHandler):
         use_tip_files(self.session.user_id, self)
 
         try:
-            name, filelocation, tip_prv_key, pgp_key = yield self.download_rfile(self.request.tid, rfile_id)
+            name, filelocation, tip_prv_key = yield self.download_rfile(self.request.tid, rfile_id)
 
             filelocation = os.path.join(self.state.settings.attachments_path, filelocation)
             directory_traversal_check(self.state.settings.attachments_path, filelocation)
@@ -417,7 +417,7 @@ class ReceiverFileDownload(BaseHandler):
         finally:
             release_tip_files(self)
 
-        yield self.write_file_as_download(name, filelocation, pgp_key)
+        yield self.write_file_as_download(name, filelocation)
 
 
 class WBTipIdentityHandler(BaseHandler):

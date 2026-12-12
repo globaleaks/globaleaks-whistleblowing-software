@@ -28,7 +28,6 @@ Depends:
   python3-acme,
   python3-brotli,
   python3-cryptography,
-  python3-gnupg,
   python3-nacl,
   python3-openssl,
   python3-packaging,

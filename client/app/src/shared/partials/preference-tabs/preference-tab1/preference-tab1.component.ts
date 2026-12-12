@@ -1,4 +1,4 @@
-import {ChangeDetectorRef, Component, ElementRef, OnInit, inject, viewChild} from "@angular/core";
+import {ChangeDetectorRef, Component, OnInit, inject} from "@angular/core";
 import {AppConfigService} from "@app/services/root/app-config.service";
 import {Constants} from "@app/shared/constants/constants";
 import {PreferenceResolver} from "@app/shared/resolvers/preference.resolver";
@@ -17,7 +17,6 @@ import {ConfirmationWith2faComponent} from "@app/shared/modals/confirmation-with
 import {
   ConfirmationWithPasswordComponent
 } from "@app/shared/modals/confirmation-with-password/confirmation-with-password.component";
-import {DatePipe} from "@angular/common";
 import {FormsModule} from "@angular/forms";
 
 type InlineField = "name" | "public_name" | "mail_address";
@@ -26,7 +25,7 @@ type InlineField = "name" | "public_name" | "mail_address";
     selector: "src-preference-tab1",
     templateUrl: "./preference-tab1.component.html",
     standalone: true,
-    imports: [FormsModule, DatePipe, TranslatePipe]
+    imports: [FormsModule, TranslatePipe]
 })
 export class PreferenceTab1Component implements OnInit {
   private cdr = inject(ChangeDetectorRef);
@@ -47,7 +46,6 @@ export class PreferenceTab1Component implements OnInit {
   draft: Record<InlineField, string> = {name: "", public_name: "", mail_address: ""};
   languageModel = "";
   role = "";
-  readonly uploaderInput = viewChild<ElementRef<HTMLInputElement>>('uploader');
 
   constructor() {
     this.languageModel = this.preferenceResolver.dataModel.language;
@@ -172,30 +170,7 @@ export class PreferenceTab1Component implements OnInit {
   }
 
   save() {
-    if (this.preferenceResolver.dataModel.pgp_key_remove) {
-      this.preferenceResolver.dataModel.pgp_key_public = "";
-    }
-    const requestObservable = this.httpService.updatePreferenceResource(JSON.stringify(this.preferenceResolver.dataModel));
-    requestObservable.subscribe(
-      {
-        error: () =>{
-          const uploaderInput = this.uploaderInput();
-          if (uploaderInput) {
-            uploaderInput.nativeElement.value = "";
-          }
-        }
-      }
-    );
-  };
-
-  loadPublicKeyFile(files: any) {
-    if (files && files.length > 0) {
-      this.utilsService.readFileAsText(files[0])
-        .subscribe((txt: string) => {
-          this.preferenceResolver.dataModel.pgp_key_public = txt;
-          return this.save();
-        });
-    }
+    this.httpService.updatePreferenceResource(JSON.stringify(this.preferenceResolver.dataModel)).subscribe();
   };
 
   onlanguagechange() {

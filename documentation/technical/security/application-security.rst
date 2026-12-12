@@ -332,7 +332,6 @@ GlobaLeaks also incorporates various other encryption components. The main libra
 * `Python-NaCL <https://github.com/pyca/pynacl>`__: used for implementing data encryption
 * `PyOpenSSL <https://github.com/pyca/pyopenssl>`__: used for implementing HTTPS
 * `Python-Cryptography <https://cryptography.io>`__: used for implementing authentication
-* `Python-GnuPG <http://pythonhosted.org/python-gnupg/index.html>`__: used for encrypting email notifications and file downloads via ```PGP```
 
 Application sandboxing
 ======================
@@ -474,16 +473,6 @@ The supported file formats are:
 * PDF
 * VIDEO
 * TXT
-
-PGP encryption
-++++++++++++++
-The system offers an optional PGP encryption feature.
-
-When enabled, users can activate a personal PGP key that will be used by the system to encrypt email notifications and files on-the-fly.
-
-This feature is recommended for high-risk threat models, especially when used in conjunction with air-gapped systems for report visualization.
-
-The default configuration has this feature disabled.
 
 Encryption of temporary files
 -----------------------------

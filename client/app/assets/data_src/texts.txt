@@ -103,7 +103,6 @@ Description
 Deselect
 Deselect all
 Details
-Details of the PGP key:
 Devices
 Disable
 Disable notifications to administrators
@@ -124,7 +123,6 @@ Edit the expiration date
 Email
 Email address
 Enable
-Enable PGP
 Enable administrators to change user passwords
 Enable custom privacy panel
 Enable email notifications
@@ -154,7 +152,6 @@ Filename
 Files
 Files attached by recipients
 Fill the additional questionnaire
-Fingerprint
 First
 Fiscal code
 Footer
@@ -371,7 +368,6 @@ Send activation link
 Send reset link
 Set a reminder
 Set the value to 0 to disable this feature.
-Set up encryption by providing a PGP public key
 Settings
 Severity
 Show

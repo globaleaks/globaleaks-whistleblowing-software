@@ -53,7 +53,6 @@ Security features
 - Application sandboxing with `AppArmor <http://wiki.apparmor.net/>`_
 - Complete protection against automated submissions (spam prevention)
 - Continuous peer review and periodic security audits
-- PGP support for encrypted email notifications and file downloads
 - Leaves no traces in browser cache
 
 Technical features
