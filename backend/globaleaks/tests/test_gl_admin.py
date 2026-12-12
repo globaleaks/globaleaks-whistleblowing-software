@@ -15,14 +15,15 @@ from twisted.trial import unittest
 class TestGLAdminBackupRestore(unittest.TestCase):
     def setUp(self):
         self.test_dir = tempfile.mkdtemp()
-        self.backup_file = os.path.join(tempfile.gettempdir(), 'test_backup.tar.gz')
+        # In a directory of its own: the tests may run in parallel
+        self.backup_dir = tempfile.mkdtemp()
+        self.backup_file = os.path.join(self.backup_dir, 'test_backup.tar.gz')
 
     def tearDown(self):
         if os.path.exists(self.test_dir):
             shutil.rmtree(self.test_dir)
 
-        if os.path.exists(self.backup_file):
-            os.remove(self.backup_file)
+        shutil.rmtree(self.backup_dir)
 
     def _create_test_directory_structure(self):
         """Create a directory structure similar to /var/globaleaks"""
