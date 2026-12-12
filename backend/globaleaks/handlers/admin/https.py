@@ -110,6 +110,8 @@ def db_acme_cert_request(session, tid):
 
 
 def db_load_https_key(session, tid, data=None):
+    db_check_https_disabled(session, tid)
+
     if not data:
       data = tls.gen_ecc_key()
 
@@ -126,6 +128,8 @@ def db_load_https_key(session, tid, data=None):
 
 
 def db_load_https_cert(session, tid, data):
+    db_check_https_disabled(session, tid)
+
     db_cfg = db_load_tls_config(session, tid, True)
     db_cfg['ssl_cert'] = data
 
@@ -140,6 +144,8 @@ def db_load_https_cert(session, tid, data):
 
 
 def db_load_https_chain(session, tid, data):
+    db_check_https_disabled(session, tid)
+
     db_cfg = db_load_tls_config(session, tid, True)
     db_cfg['ssl_intermediate'] = data
 
@@ -212,6 +218,17 @@ def db_reset_https_config(session, tid, user_id):
     db_log(session, tid=tid, type='reset_https_config', user_id=user_id)
 
 
+def db_check_https_disabled(session, tid):
+    """
+    Refuse to remove or to replace a file of the TLS configuration in use: the
+    HTTPS would be left enabled on a configuration that does not load (e.g. a
+    key replaced, that the certificate does not match), and served until the
+    next restart only
+    """
+    if ConfigFactory(session, tid).get_val('https_enabled'):
+        raise errors.ForbiddenOperation
+
+
 class FileResource:
     """
     An interface for interacting with files stored on disk or in the db
@@ -244,6 +261,7 @@ class KeyFileRes(FileResource):
     @staticmethod
     @transact
     def delete_file(session, tid):
+        db_check_https_disabled(session, tid)
         config = ConfigFactory(session, tid)
         config.set_val('https_key', '')
 
@@ -260,6 +278,7 @@ class CertFileRes(FileResource):
     @staticmethod
     @transact
     def delete_file(session, tid):
+        db_check_https_disabled(session, tid)
         ConfigFactory(session, tid).set_val('https_cert', '')
         State.tenants[tid].cache.https_cert = ''
 
@@ -288,6 +307,7 @@ class ChainFileRes(FileResource):
     @staticmethod
     @transact
     def delete_file(session, tid):
+        db_check_https_disabled(session, tid)
         ConfigFactory(session, tid).set_val('https_chain', '')
 
     @staticmethod
@@ -420,6 +440,9 @@ class AcmeHandler(BaseHandler):
 
     @inlineCallbacks
     def post(self):
+        # As the upload of a certificate (see db_check_https_disabled): the
+        # one in use is replaced by the job renewing it
+        yield tw(db_check_https_disabled, self.request.tid)
         yield tw(db_acme_cert_request, self.request.tid)
         yield tw(db_log, tid=self.request.tid, type='request_acme_cert', user_id=self.session.user_id)
 

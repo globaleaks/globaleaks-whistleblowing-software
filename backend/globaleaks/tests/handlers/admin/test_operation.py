@@ -93,6 +93,16 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         return self._test_operation_handler('set_hostname',
                                            {'value': 'www.nsa.gov'})
 
+    @defer.inlineCallbacks
+    def test_admin_set_hostname_refused_while_https_is_enabled(self):
+        def enable_https(session):
+            ConfigFactory(session, 1).set_val('https_enabled', True)
+
+        yield tw(enable_https)
+        yield self.assertFailure(self._test_operation_handler('set_hostname', {'value': 'www.nsa.gov'}),
+                                 errors.ForbiddenOperation)
+        self.assertNotEqual((yield tw(db_get_config_variable, 1, 'hostname')), 'www.nsa.gov')
+
     def test_admin_set_hostname_invalid_because_used(self):
         return self.assertFailure(self._test_operation_handler('set_hostname',
                                                                {'value': 'www.gov.il'}),

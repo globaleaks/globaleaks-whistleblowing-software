@@ -17,7 +17,7 @@
               <span>{{ 'Generate' | translate }}</span>
             </button>
           }
-          @if (tlsConfig().files.key.set) {
+          @if (tlsConfig().files.key.set && !tlsConfig().enabled) {
             <span>
               <button id="deleteKey" class="btn btn-sm btn-danger" (click)="deleteFile(fileResources.key)">
                 <i class="fa-solid fa-xmark"></i>
@@ -92,7 +92,7 @@
                   <button type="button" id="certUpload" class="btn btn-sm btn-primary" (click)="certificateInput.click()">{{'Upload' | translate}}</button>
                 </span>
               }
-              @if (tlsConfig().files.cert.set) {
+              @if (tlsConfig().files.cert.set && !tlsConfig().enabled) {
                 <span>
                   <button id="deleteCert" class="btn btn-sm btn-danger" (click)="deleteFile(fileResources.cert)">
                     <i class="fa-solid fa-xmark"></i>
@@ -122,7 +122,7 @@
                   <button type="button" id="chainUpload" class="btn btn-sm btn-primary" (click)="iCertificateInput.click()">{{'Upload' | translate}}</button>
                 </span>
               }
-              @if (tlsConfig().files.chain.set) {
+              @if (tlsConfig().files.chain.set && !tlsConfig().enabled) {
                 <span>
                   <button id="deleteChain" class="btn btn-sm btn-danger" (click)="deleteFile(fileResources.chain)">
                     <i class="fa-solid fa-xmark"></i>

@@ -6,6 +6,7 @@ from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
 from globaleaks.db.appdata import load_appdata
+from globaleaks.handlers.admin.https import db_check_https_disabled
 from globaleaks.handlers.admin.node import db_admin_serialize_node
 from globaleaks.handlers.admin.notification import db_get_notification
 from globaleaks.handlers.operation import OperationHandler
@@ -508,6 +509,10 @@ class AdminOperationHandler(OperationHandler):
     def set_hostname(self, req_args, *args, **kwargs):
         self.check_root_or_management_session()
 
+        # The certificate in use is the one of the hostname: changed with the
+        # HTTPS enabled, the site would be served with the certificate of
+        # another name, or with none at the next start (see db_check_https_disabled)
+        yield tw(db_check_https_disabled, self.request.tid)
         yield check_hostname(self.request.tid, req_args['value'])
         yield tw(db_set_config_variable, self.request.tid, 'hostname', req_args['value'])
         self.state.tenants[self.request.tid].cache.hostname = req_args['value']
