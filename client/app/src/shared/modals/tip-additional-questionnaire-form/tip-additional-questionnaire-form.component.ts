@@ -1,4 +1,4 @@
-import {Component, OnInit, inject, viewChild, viewChildren} from "@angular/core";
+import {ChangeDetectorRef, Component, OnInit, inject, viewChild, viewChildren} from "@angular/core";
 import {RenderSchedulerService} from "@app/shared/services/render-scheduler.service";
 import {WbTipResolver} from "@app/shared/resolvers/wb-tip-resolver.service";
 import {NgbActiveModal} from "@ng-bootstrap/ng-bootstrap";
@@ -23,6 +23,7 @@ import {OrderByPipe} from "@app/shared/pipes/order-by.pipe";
 })
 export class TipAdditionalQuestionnaireFormComponent implements OnInit {
   private renderScheduler = inject(RenderSchedulerService);
+  private cdr = inject(ChangeDetectorRef);
   protected whistleblowerSubmissionService = inject(WhistleblowerSubmissionService);
   private wbTipResolver = inject(WbTipResolver);
   private httpService = inject(HttpService);
@@ -164,10 +165,21 @@ export class TipAdditionalQuestionnaireFormComponent implements OnInit {
 
     const intervalId = setInterval(() => {
       this.fieldUtilitiesService.onAnswersUpdate(this);
-      // Upload progress is polled outside change detection: render it.
+      // Upload progress is polled outside change detection: render it, also
+      // in the modal, a view of its own that the scheduler does not mark
+      this.cdr.markForCheck();
       this.renderScheduler.schedule();
 
       if (this.uploading()) {
+        return;
+      }
+
+      // A file whose upload failed would be missing from the answers: give the form
+      // back to the user, that can upload the file again or remove it and then submit.
+      if (this.utilsService.hasFailedUploads(this.uploads)) {
+        clearInterval(intervalId);
+        this.done = false;
+        this.cdr.markForCheck();
         return;
       }
 

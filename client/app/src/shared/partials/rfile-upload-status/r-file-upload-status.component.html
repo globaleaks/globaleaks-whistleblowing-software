@@ -2,9 +2,9 @@
   <div class="row">
     <div class="col-md-4">
       <div class="file-preview">
-        @if (!formUploader() || (!file().flowFile.isComplete() && !file().flowFile.isUploading())) {
+        @if (!formUploader() || file().flowFile.error || (!file().flowFile.isComplete() && !file().flowFile.isUploading())) {
           <div class="file-buttons">
-            @if (appDataService.page === 'submissionpage' || !file().complete) {
+            @if (appDataService.page === 'submissionpage' || file().flowFile.error || !file().complete) {
               <div class="removeFileButton text-danger">
                 <button type="button" class="btn btn-sm btn-danger" (click)="file().flowFile.cancel();updated.emit(null)" [attr.aria-label]="'Remove' | translate">
                   <i class="fa-solid fa-xmark"></i>

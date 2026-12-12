@@ -189,6 +189,13 @@ export class TippageComponent implements OnInit {
         return;
       }
 
+      // A file whose upload failed would be missing from the identity: stop here, so
+      // that the user can upload the file again or remove it and then submit.
+      if (this.utilsService.hasFailedUploads(this.uploads)) {
+        clearInterval(intervalId);
+        return;
+      }
+
       this.httpService.whistleBlowerIdentityUpdate({
         "identity_field_id": this.tip.whistleblower_identity_field.id,
         "identity_field_answers": this.answers

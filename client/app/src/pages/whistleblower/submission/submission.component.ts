@@ -291,6 +291,14 @@ export class SubmissionComponent implements OnInit {
 
       clearInterval(intervalId);
 
+      // A file whose upload failed would be missing from the report: give the form
+      // back to the user, that can upload the file again or remove it and then submit.
+      if (this.utilsService.hasFailedUploads(this.uploads)) {
+        this.done = false;
+        this.renderScheduler.schedule();
+        return;
+      }
+
       void this.finalizeSubmission();
     }, 1000);
   }

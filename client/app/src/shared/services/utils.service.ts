@@ -106,6 +106,21 @@ export class UtilsService {
     return false;
   }
 
+  hasFailedUploads(uploads?: any) {
+    if (uploads) {
+      for (const key in uploads) {
+        const flow = uploads[key]?.flowJs ?? uploads[key];
+        // A failed chunk is never sent again (maxChunkRetries: 0): flow.js marks its file
+        // in error and drops its chunks, so that the file reports itself complete and
+        // isUploading stops waiting for it though it never reached the server.
+        if (flow && Array.isArray(flow.files) && flow.files.some((file: FlowFile) => file.error)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   resumeFileUploads(uploads: any) {
     if (uploads) {
       for (const key in uploads) {
@@ -114,6 +129,14 @@ export class UtilsService {
         // upload is never started, yet isUploading still sees its files incomplete, leaving the
         // additional-questionnaire submit stuck in the "uploading" state.
         const flow = uploads[key]?.flowJs ?? uploads[key];
+
+        // Submitting again is how the files whose upload failed are uploaded again:
+        // it needs no other control nor message, and covers as well the uploads
+        // showing no state of their own, as the voice recordings.
+        if (flow && Array.isArray(flow.files)) {
+          flow.files.filter((file: FlowFile) => file.error).forEach((file: FlowFile) => file.retry());
+        }
+
         flow?.upload();
       }
     }
