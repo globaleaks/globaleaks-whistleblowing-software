@@ -7,7 +7,7 @@ from twisted.internet.defer import inlineCallbacks
 
 from OpenSSL.crypto import load_certificate, FILETYPE_PEM
 
-from globaleaks.handlers.admin.https import db_acme_cert_request, db_load_tls_config
+from globaleaks.handlers.admin.https import acme_cert_request
 from globaleaks.handlers.admin.node import db_admin_serialize_node
 from globaleaks.handlers.admin.notification import db_get_notification
 from globaleaks.handlers.admin.user import db_get_users
@@ -52,15 +52,15 @@ class CertificateCheck(DailyJob):
 
             self.state.format_and_send_mail(session, tid, user_desc['mail_address'], template_vars)
 
-    @transact
-    def renew_certificate(self, session, tid):
+    @inlineCallbacks
+    def renew_certificate(self, tid):
         try:
-            db_acme_cert_request(session, tid)
+            tls_config = yield acme_cert_request(tid)
         except Exception as e:
             log.err('Automatic HTTPS renewal failed (%s)', e, tid=tid)
             return False
 
-        return db_load_tls_config(session, tid)
+        return tls_config
 
     @inlineCallbacks
     def operation(self):
