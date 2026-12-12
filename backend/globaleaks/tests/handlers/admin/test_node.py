@@ -77,3 +77,14 @@ class TestNodeInstance(helpers.TestHandlerWithPopulatedDB):
                 self.assertEqual((yield tw(db_get_config_variable, tid, var)), sent[var] if tid == 1 else initial[var])
 
             self.assertEqual((yield tw(db_get_config_variable, tid, 'maximum_filesize')), 100)
+
+    @inlineCallbacks
+    def test_get_derives_what_is_possible_from_the_root_tenant(self):
+        for root_value in (False, True):
+            for var in ('reachable_via_web', 'encryption'):
+                yield tw(db_set_config_variable, 1, var, root_value)
+                yield tw(db_set_config_variable, 2, var, not root_value)
+
+            response = yield tw(node.db_admin_serialize_node, 2, 'en')
+            self.assertEqual(response['https_possible'], root_value)
+            self.assertEqual(response['encryption_possible'], root_value)
