@@ -366,11 +366,24 @@ def set_user_password(session, tid, user_session, user_id, password):
   return db_set_user_password(session, tid, user_session, user_id, password)
 
 
-def set_tmp_key(session, user_session, user, token, user_cc=''):
+def derive_tmp_key(token, salt):
+    """
+    Derive from a password reset token the key encrypting the private key
+    stored with it: the derivation takes seconds
+    """
+    return Base64Encoder.decode(GCE.derive_key(token, salt).encode())
+
+
+def set_tmp_key(session, user_session, user, token, user_cc='', key=None):
+    """
+    :param key: The key derived from the token (see derive_tmp_key), derived if not provided
+    """
     if not user_cc:
         user_cc = db_get_user_escrow_cc(session, user_session, user)
 
-    key = Base64Encoder.decode(GCE.derive_key(token, user.salt).encode())
+    if key is None:
+        key = derive_tmp_key(token, user.salt)
+
     key = GCE.symmetric_encrypt_b64(key, user_cc).encode()
 
     with contextlib.suppress(OSError):

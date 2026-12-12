@@ -22,14 +22,16 @@ from globaleaks.utils.fs import directory_traversal_check
 from globaleaks.utils.utility import datetime_null
 
 
-def db_generate_password_reset_token(session, user):
+def db_generate_password_reset_token(session, user, token=None):
     """
     Transaction for issuing password reset tokens
 
     :param session: An ORM session
     :param user: The user for which issuing a password reset token
+    :param token: The token to issue, generated if not provided
     """
-    token = generateRandomKey()
+    if token is None:
+        token = generateRandomKey()
 
     if user.last_login > datetime_null():
         template = 'password_reset_validation'

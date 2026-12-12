@@ -1,13 +1,17 @@
 
+import sqlite3
+
 from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
-from globaleaks.handlers.admin import user
+from globaleaks.handlers.admin import operation, user
 from globaleaks.handlers.base import BaseHandler
+from globaleaks.handlers.user import reset_password
 from globaleaks.models.config import db_set_config_variable
 from globaleaks.orm import tw
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
+from globaleaks.settings import Settings
 from globaleaks.tests import helpers
 
 
@@ -91,6 +95,50 @@ class TestAdminCollection(helpers.TestCollectionHandler):
         data = helpers.TestCollectionHandler.get_dummy_request(self)
         data['pgp_key_remove'] = False
         return data
+
+
+class TestActivationLink(helpers.TestHandlerWithPopulatedDB):
+    _handler = user.UsersCollection
+
+    @inlineCallbacks
+    def test_the_key_of_the_activation_token_is_derived_before_taking_the_write_lock(self):
+        # The derivation takes seconds, during which no other transaction could write
+        locked = []
+
+        def derive_tmp_key(token, salt):
+            # Another connection can write only while the transaction has not written yet
+            connection = sqlite3.connect(Settings.db_file_path, timeout=0)
+            try:
+                connection.execute('BEGIN IMMEDIATE')
+                connection.rollback()
+                locked.append(False)
+            except sqlite3.OperationalError:
+                locked.append(True)
+            finally:
+                connection.close()
+
+            return operation.derive_tmp_key(token, salt)
+
+        def db_generate_password_reset_token(session, u, token):
+            tokens.append(token)
+            return generate(session, u, token)
+
+        tokens = []
+        generate = user.db_generate_password_reset_token
+        self.patch(user, 'derive_tmp_key', derive_tmp_key)
+        self.patch(user, 'db_generate_password_reset_token', db_generate_password_reset_token)
+
+        desc = self.get_dummy_user('receiver', 'activated')
+        desc['password'] = ''
+        desc['send_activation_link'] = True
+
+        yield self.request(desc, role='admin').post()
+
+        self.assertEqual(locked, [False])
+
+        # The key derived in advance opens the key of the user at the activation
+        result = yield reset_password.validate_password_reset(tokens[0], '', '')
+        self.assertEqual(result['status'], 'success')
 
 
 class TestAdminInstance(helpers.TestInstanceHandler):
