@@ -6,7 +6,7 @@ from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
 from globaleaks.handlers.base import BaseHandler
-from globaleaks.orm import transact, tw
+from globaleaks.orm import db_write_lock, transact
 from globaleaks.rest import errors, requests
 from globaleaks.state import State
 from globaleaks.utils.fs import directory_traversal_check
@@ -77,8 +77,34 @@ def get_file_id_by_name(session, tid, name):
 
 
 @transact
+def replace_file(session, tid, file_id, name):
+    """
+    Register a file in place of the one of the same name, in one
+    transaction: two uploads of the same name at once would otherwise
+    remove one the file of the other, and register a file failing for the
+    name already registered
+
+    :return: The id of the file replaced, whose content is to be removed
+    """
+    db_write_lock(session)
+
+    replaced = session.query(models.File) \
+                      .filter(models.File.tid == tid,
+                              models.File.name == name).one_or_none()
+
+    if replaced is not None:
+        session.delete(replaced)
+        session.flush()
+
+    db_add_file(session, tid, file_id, name)
+
+    return replaced.id if replaced is not None else None
+
+
+@transact
 def delete_file_if_existing(session, tid, id_or_name):
     file_obj = db_get_file_by_id_or_name(session, tid, id_or_name)
+
     if not file_obj:
         return
 
@@ -140,16 +166,37 @@ class FileInstance(BaseHandler):
 
         if name in special_files or re.match(requests.uuid_regexp, name):
             self.uploaded_file['name'] = name
+        elif self.uploaded_file['name'] in special_files or re.match(requests.uuid_regexp, self.uploaded_file['name']):
+            # A custom file takes its name from the client: named as the
+            # files above, or as the id of another file, it would replace
+            # them skipping the checks on their type and on their owner
+            raise errors.InputValidationError
 
         id = uuid4()
 
         path = os.path.join(self.state.settings.files_path, id)
 
-        yield delete_file_if_existing(self.request.tid, name)
+        # The file is written before being registered: a failure must leave
+        # neither a file registered and never served nor remove the one
+        # replaced, whose content is removed only once the new one is registered.
+        #
+        # The file replaced is the one of the name registered, that for
+        # a custom file is the name of the file and not the one of the request,
+        # and never the one whose id is that name
+        try:
+            yield self.write_upload_plaintext_to_disk(path)
+            replaced_id = yield replace_file(self.request.tid, id, self.uploaded_file['name'])
+        except Exception:
+            if os.path.exists(path):
+                os.remove(path)
 
-        yield tw(db_add_file, self.request.tid, id, self.uploaded_file['name'])
+            raise
 
-        yield self.write_upload_plaintext_to_disk(path)
+        if replaced_id is not None:
+            replaced_path = os.path.join(self.state.settings.files_path, replaced_id)
+            directory_traversal_check(self.state.settings.files_path, replaced_path)
+            if os.path.exists(replaced_path):
+                os.remove(replaced_path)
 
         return id
 
