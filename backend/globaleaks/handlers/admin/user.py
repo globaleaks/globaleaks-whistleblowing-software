@@ -2,7 +2,7 @@ from nacl.encoding import Base64Encoder
 from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
-from globaleaks.handlers.admin.operation import db_check_escrow_key_kept, set_tmp_key
+from globaleaks.handlers.admin.operation import db_check_escrow_key_kept, set_tmp_key, derive_tmp_key
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.user import parse_pgp_options, \
                                      user_serialize_user
@@ -16,7 +16,7 @@ from globaleaks.rest import errors, requests
 from globaleaks.sessions import Sessions
 from globaleaks.state import State
 from globaleaks.transactions import db_get_user
-from globaleaks.utils.crypto import GCE, generateRandomPassword, sha256
+from globaleaks.utils.crypto import GCE, generateRandomKey, generateRandomPassword, sha256
 from globaleaks.utils.utility import datetime_null, uuid4
 
 
@@ -68,25 +68,19 @@ def db_create_user(session, tid, user_session, request, language):
 
     user.hash = sha256(key)
 
-    session.add(user)
-
-    session.flush()
-
-    # After flush align date to user.creation_date
-    user.password_change_date = user.creation_date
-
-    if user_session:
-        db_log(session, tid=tid, type='create_user', user_id=user_session.user_id, object_id=user.id)
-
-    if request.get('send_activation_link', False):
-        token = db_generate_password_reset_token(session, user)
-        db_log(session, tid=tid, type='send_password_reset_email', user_id=user_session.user_id, object_id=user.id)
-    else:
-        token = None
-
     crypto_escrow_pub_key_tenant_1 = models.config.ConfigFactory(session, 1).get_val('crypto_escrow_pub_key')
     crypto_escrow_pub_key_tenant_n = config.get_val('crypto_escrow_pub_key')
 
+    # The activation token and the key encrypting with it the private key of
+    # the user are prepared before the write lock: the derivation of the key
+    # takes seconds, during which no other transaction could write
+    token = tmp_key = None
+    if request.get('send_activation_link', False):
+        token = generateRandomKey()
+        if user_session and (encryption and crypto_escrow_pub_key_tenant_1 or crypto_escrow_pub_key_tenant_n):
+            tmp_key = derive_tmp_key(token, user.salt)
+
+    cc = ''
     if encryption and crypto_escrow_pub_key_tenant_1 or crypto_escrow_pub_key_tenant_n:
         # The kind of the key depends on the escrow keys, read under the lock
         # as the hybrid keys of the reports rely on the keys of the users
@@ -100,17 +94,28 @@ def db_create_user(session, tid, user_session, request, language):
         user.crypto_prv_key = GCE.symmetric_encrypt_b64(key, cc)
         user.crypto_bkp_key, user.crypto_rec_key = GCE.generate_recovery_key(cc)
 
-        if user_session and token:
-            set_tmp_key(session, user_session, user, token, cc)
+        if crypto_escrow_pub_key_tenant_1:
+            user.crypto_escrow_bkp1_key = GCE.asymmetric_encrypt_b64(crypto_escrow_pub_key_tenant_1, cc)
 
-    if not crypto_escrow_pub_key_tenant_1 and not crypto_escrow_pub_key_tenant_n:
-        return user
+        if tid != 1 and crypto_escrow_pub_key_tenant_n:
+            user.crypto_escrow_bkp2_key = GCE.asymmetric_encrypt_b64(crypto_escrow_pub_key_tenant_n, cc)
 
-    if crypto_escrow_pub_key_tenant_1:
-        user.crypto_escrow_bkp1_key = GCE.asymmetric_encrypt_b64(crypto_escrow_pub_key_tenant_1, cc)
+    session.add(user)
 
-    if tid != 1 and crypto_escrow_pub_key_tenant_n:
-        user.crypto_escrow_bkp2_key = GCE.asymmetric_encrypt_b64(crypto_escrow_pub_key_tenant_n, cc)
+    session.flush()
+
+    # After flush align date to user.creation_date
+    user.password_change_date = user.creation_date
+
+    if user_session:
+        db_log(session, tid=tid, type='create_user', user_id=user_session.user_id, object_id=user.id)
+
+    if request.get('send_activation_link', False):
+        db_generate_password_reset_token(session, user, token)
+        db_log(session, tid=tid, type='send_password_reset_email', user_id=user_session.user_id, object_id=user.id)
+
+        if user_session and cc:
+            set_tmp_key(session, user_session, user, token, cc, tmp_key)
 
     return user
 
