@@ -1,4 +1,6 @@
-import {Component, HostListener, OnInit, inject} from "@angular/core";
+import {Component, DestroyRef, HostListener, OnInit, inject} from "@angular/core";
+import {takeUntilDestroyed} from "@angular/core/rxjs-interop";
+import {HttpErrorResponse} from "@angular/common/http";
 import {TranslatePipe} from "@ngx-translate/core";
 import {AppConfigService} from "@app/services/root/app-config.service";
 import {NgbDate, NgbModal, NgbTooltipModule} from "@ng-bootstrap/ng-bootstrap";
@@ -12,7 +14,9 @@ import {TokenResource} from "@app/shared/services/token-resource.service";
 import {Router, RouterLink} from "@angular/router";
 import {rtipResolverModel} from "@app/models/resolvers/rtips-resolver-model";
 import {AuthenticationService} from "@app/services/helper/authentication.service";
-import {concatMap, delay, from, tap} from "rxjs";
+import {Subject, catchError, concatMap, debounceTime, delay, from, map, of, retry, switchMap, tap, throwError, timer} from "rxjs";
+import {HttpService} from "@app/shared/services/http.service";
+import {RenderSchedulerService} from "@app/shared/services/render-scheduler.service";
 import {formatDate, DatePipe} from "@angular/common";
 import {FormsModule} from "@angular/forms";
 import {DateRangeSelectorComponent} from "@app/shared/components/date-selector/date-selector.component";
@@ -36,6 +40,17 @@ export class TipsComponent implements OnInit {
   protected appDataService = inject(AppDataService);
   private translateService = inject(TranslateService);
   private tokenResourceService = inject(TokenResource);
+  private httpService = inject(HttpService);
+  private renderScheduler = inject(RenderSchedulerService);
+  private destroyRef = inject(DestroyRef);
+
+  // The reports whose contents, searched by the server, contain the search
+  // text; the search on the contents failing, the list is searched on the
+  // data it holds only
+  searchMatches: ReadonlySet<string> | null = null;
+  searchMatchesTerm = "";
+  searchFailed = false;
+  private searchText = new Subject<string>();
 
   selectedTips: string[] = [];
   filteredTips: rtipResolverModel[];
@@ -72,6 +87,28 @@ export class TipsComponent implements OnInit {
   };
 
   ngOnInit() {
+    this.searchText.pipe(
+      map(text => text.trim().toLowerCase()),
+      debounceTime(300),
+      switchMap(term => !term ? of({term, ids: [] as string[], failed: false}) :
+        this.httpService.searchReceiverTips(term).pipe(
+          // A server unreachable or failing is asked again; a refusal is not
+          retry({
+            count: 2,
+            delay: (error: HttpErrorResponse, count: number) =>
+              error.status === 0 || error.status >= 500 ? timer(1000 * count) : throwError(() => error)
+          }),
+          map(ids => ({term, ids, failed: false})),
+          catchError(() => of({term, ids: [] as string[], failed: true}))
+        )),
+      takeUntilDestroyed(this.destroyRef)
+    ).subscribe(({term, ids, failed}) => {
+      this.searchMatchesTerm = term;
+      this.searchMatches = new Set(ids);
+      this.searchFailed = failed;
+      this.renderScheduler.schedule();
+    });
+
     if (!this.RTips.dataModel) {
       this.router.navigate(["/recipient/home"]).then();
     } else {
@@ -122,6 +159,15 @@ export class TipsComponent implements OnInit {
           this.appDataService.updateShowLoadingPanel(false);
         }
       });
+  }
+
+  onSearchChange(text: string) {
+    // The matches of another text are not shown while those of this one are awaited
+    if (text.trim().toLowerCase() !== this.searchMatchesTerm) {
+      this.searchMatches = null;
+    }
+
+    this.searchText.next(text);
   }
 
   reload() {

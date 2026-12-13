@@ -16,6 +16,7 @@ from globaleaks.db import create_db, initialize_db, update_db, \
     sync_refresh_tenant_cache, sync_initialize_snimap
 from globaleaks.rekeying import sync_check_cryptography
 from globaleaks.rest.api import APIResourceWrapper
+from globaleaks.sessions import Sessions
 from globaleaks.settings import Settings
 from globaleaks.state import State
 from globaleaks.utils.brotli import BrotliEncoderFactory
@@ -90,6 +91,9 @@ class Service(service.Service):
 
             # Not started without ML-KEM on a database holding hybrid keys
             sync_check_cryptography()
+
+            # The keys of the reports kept by the sessions of a previous process
+            Sessions.remove_all_tip_keys()
 
             for sock in self.state.http_socks:
                 listen_tcp_on_sock(reactor, sock.fileno(), self.api_factory)

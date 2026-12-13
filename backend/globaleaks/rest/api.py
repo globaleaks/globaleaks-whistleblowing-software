@@ -81,6 +81,7 @@ api_spec = [
 
     # Receiver Handlers
     ('/api/recipient/rtips', recipient.TipsCollection),
+    ('/api/recipient/rtips/search', recipient.TipsSearch),
     ('/api/recipient/rtips', recipient.rtip.RTipInstance, r'/api/recipient/rtips/' + uuid_regexp),
     ('/api/recipient/rtips', recipient.rtip.RTipCommentCollection, r'/api/recipient/rtips/' + uuid_regexp + r'/comments'),
     ('/api/recipient/rtips', recipient.rtip.IdentityAccessRequestsCollection, r'/api/recipient/rtips/' + uuid_regexp + r'/iars'),

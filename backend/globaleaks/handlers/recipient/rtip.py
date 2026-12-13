@@ -7,7 +7,7 @@ import time
 
 from datetime import datetime
 
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, event, or_
 from twisted.internet.threads import deferToThread
 from twisted.internet.defer import inlineCallbacks
 
@@ -24,6 +24,7 @@ from globaleaks.models import serializers
 from globaleaks.orm import db_get, db_del, db_log, db_write_lock, transact
 from globaleaks.rekeying import release_tip_files, use_tip_files
 from globaleaks.rest import errors, requests
+from globaleaks.sessions import Sessions
 from globaleaks.settings import Settings
 from globaleaks.state import State
 from globaleaks.utils.crypto import GCE
@@ -139,6 +140,12 @@ def db_revoke_tip_access(session, tid, user_id, itip, receiver_id):
         return False
 
     session.delete(rtip)
+
+    # The keys of the reports kept by the sessions of the user are removed
+    # with the access: they would not be used, being of a report it has no
+    # longer access to, and are not kept. They are removed once the access
+    # is: a listing reading the database before would keep them again
+    event.listen(session, 'after_commit', lambda _: Sessions.remove_tip_keys(receiver_id), once=True)
 
     return True
 

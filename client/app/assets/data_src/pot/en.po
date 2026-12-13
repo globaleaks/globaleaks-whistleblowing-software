@@ -1673,6 +1673,9 @@ msgstr "Main navigation"
 msgid "Copied to clipboard"
 msgstr "Copied to clipboard"
 
+msgid "The search on the contents of the reports is not available."
+msgstr "The search on the contents of the reports is not available."
+
 msgid "Select a reporting channel:"
 msgstr "Select a reporting channel:"
 
