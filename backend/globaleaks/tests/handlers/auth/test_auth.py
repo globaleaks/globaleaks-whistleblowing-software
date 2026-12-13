@@ -103,7 +103,6 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
     @inlineCallbacks
     def test_successful_login(self):
         handler = self.request({
-            'tid': 1,
             'username': 'admin',
             'password': helpers.VALID_KEY,
             'authcode': '',
@@ -114,7 +113,6 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
     @inlineCallbacks
     def test_successful_multitenant_login_switch(self):
         handler = self.request({
-            'tid': 1,
             'username': 'admin',
             'password': helpers.VALID_KEY,
             'authcode': ''
@@ -137,7 +135,6 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
         :return: A tuple (id of the session on the root tenant, id of the session on the tenant 2)
         """
         handler = self.request({
-            'tid': 1,
             'username': 'admin',
             'password': helpers.VALID_KEY,
             'authcode': ''
@@ -234,7 +231,6 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
     @inlineCallbacks
     def test_switch_to_the_root_tenant_refused(self):
         handler = self.request({
-            'tid': 1,
             'username': 'admin',
             'password': helpers.VALID_KEY,
             'authcode': ''
@@ -253,7 +249,6 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
         open a session that would not end with it
         """
         handler = self.request({
-            'tid': 1,
             'username': 'admin',
             'password': helpers.VALID_KEY,
             'authcode': ''
@@ -304,7 +299,6 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
     @inlineCallbacks
     def test_accept_login_in_https(self):
         handler = self.request({
-            'tid': 1,
             'username': 'admin',
             'password': helpers.VALID_KEY,
             'authcode': ''
@@ -316,7 +310,6 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
     @inlineCallbacks
     def test_deny_login_in_https(self):
         handler = self.request({
-            'tid': 1,
             'username': 'admin',
             'password': helpers.VALID_KEY,
             'authcode': ''
@@ -327,7 +320,6 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
     @inlineCallbacks
     def test_invalid_login_wrong_password(self):
         handler = self.request({
-            'tid': 1,
             'username': 'admin',
             'password': 'INVALIDPASSWORD',
             'authcode': '',
@@ -340,7 +332,6 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
         # db_login_failure logs and then raises; the raise reaches the @transact
         # wrapper, so the entry must survive the resulting rollback.
         handler = self.request({
-            'tid': 1,
             'username': 'admin',
             'password': 'INVALIDPASSWORD',
             'authcode': '',
@@ -351,8 +342,9 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
         self.assertEqual((yield count_audit_entries('login_failure')), 1)
 
     @inlineCallbacks
-    def test_invalid_login_on_another_tenant_is_recorded_in_its_audit_log(self):
-        # A login on the tenant 2 requested through the root tenant
+    def test_login_is_performed_on_the_tenant_of_the_request_only(self):
+        # A tenant named by the request is ignored: nothing is attempted on
+        # it, nor written in its audit log
         for username in ('admin', 'unexistent'):
             handler = self.request({
                 'tid': 2,
@@ -363,12 +355,12 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
 
             yield self.assertFailure(handler.post(), errors.InvalidAuthentication)
 
-        self.assertEqual((yield count_tenant_audit_entries(2, 'login_failure')), 2)
+        self.assertEqual((yield count_tenant_audit_entries(1, 'login_failure')), 2)
+        self.assertEqual((yield count_tenant_audit_entries(2, 'login_failure')), 0)
 
     @inlineCallbacks
     def test_invalid_login_of_unexistent_user_is_recorded_in_the_audit_log(self):
         handler = self.request({
-            'tid': 1,
             'username': 'unexistent',
             'password': 'INVALIDPASSWORD',
             'authcode': '',
@@ -381,7 +373,6 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
     @inlineCallbacks
     def test_single_session_per_user(self):
         handler = self.request({
-            'tid': 1,
             'username': 'admin',
             'password': helpers.VALID_KEY,
             'authcode': '',
@@ -390,7 +381,6 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
         r1 = yield handler.post()
 
         handler = self.request({
-            'tid': 1,
             'username': 'admin',
             'password': helpers.VALID_KEY,
             'authcode': '',
@@ -404,7 +394,6 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
     @inlineCallbacks
     def test_session_is_revoked(self):
         auth_handler = self.request({
-            'tid': 1,
             'username': 'receiver1',
             'password': helpers.VALID_KEY,
             'authcode': '',
@@ -420,7 +409,6 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
 
         # The second authentication invalidates the first session
         auth_handler = self.request({
-            'tid': 1,
             'username': 'receiver1',
             'password': helpers.VALID_KEY,
             'authcode': '',
@@ -446,7 +434,6 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
         State.tenants[1].cache['ip_filter_admin'] = '192.168.2.0/24'
 
         handler = self.request({
-            'tid': 1,
             'username': 'admin',
             'password': helpers.VALID_KEY,
             'authcode': ''
@@ -459,7 +446,6 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
         State.tenants[1].cache['ip_filter_admin'] = '192.168.2.0/24'
 
         handler = self.request({
-            'tid': 1,
             'username': 'admin',
             'password': helpers.VALID_KEY,
             'authcode': ''
@@ -475,7 +461,6 @@ class TestAuthenticationWithServersideHashing(helpers.TestHandlerWithPopulatedDB
     @inlineCallbacks
     def test_successful_login(self):
         handler = self.request({
-            'tid': 1,
             'username': 'admin',
             'password': helpers.VALID_PASSWORD,
             'authcode': '',
@@ -489,7 +474,6 @@ class TestAuthenticationWithServersideHashing(helpers.TestHandlerWithPopulatedDB
         State.tenants[1].cache['ip_filter_admin'] = '192.168.2.0/24'
 
         handler = self.request({
-            'tid': 1,
             'username': 'admin',
             'password': helpers.VALID_PASSWORD,
             'authcode': '',
@@ -502,7 +486,6 @@ class TestAuthenticationWithServersideHashing(helpers.TestHandlerWithPopulatedDB
     @inlineCallbacks
     def test_login_refused_while_too_many_keys_are_being_derived(self):
         request = {
-            'tid': 1,
             'username': 'admin',
             'password': helpers.VALID_PASSWORD,
             'authcode': '',
@@ -708,7 +691,6 @@ class TestSessionHandler(helpers.TestHandlerWithPopulatedDB):
 
         # Login
         handler = self.request({
-            'tid': 1,
             'username': 'admin',
             'password': helpers.VALID_KEY,
             'authcode': ''

@@ -112,7 +112,7 @@ export class WizardComponent implements OnInit {
       this.appConfigService.reinit();
       this.appConfigService.loadAdminRoute("/admin/home");
     };
-    this.authenticationService.login(0, this.wizard.admin_username, this.admin_password, "", "", promise);
+    this.authenticationService.login(this.wizard.admin_username, this.admin_password, "", "", promise);
   }
 
   loadLicense() {

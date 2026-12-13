@@ -99,7 +99,6 @@ FileDesc = {
 
 
 AuthDesc = {
-    'tid': int,
     'username': str,
     'password': str,
     'authcode': str

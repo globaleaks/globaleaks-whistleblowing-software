@@ -67,7 +67,7 @@ export class AuthenticationService {
     );
   }
 
-  async login(tid?: number, username?: string, password?: string | undefined, authcode?: string | undefined, authtoken?: string | null, callback?: () => void) {
+  async login(username?: string, password?: string | undefined, authcode?: string | undefined, authtoken?: string | null, callback?: () => void) {
     this.appDataService.updateShowLoadingPanel(true);
 
     try {
@@ -97,7 +97,6 @@ export class AuthenticationService {
           requestObservable = this.httpService.requestWhistleBlowerLogin(JSON.stringify({"receipt": password}), authHeader);
         } else {
           requestObservable = this.httpService.requestGeneralLogin(JSON.stringify({
-            "tid": tid,
             "username": username,
             "password": password,
             "authcode": authcode
@@ -107,13 +106,6 @@ export class AuthenticationService {
 
       requestObservable.pipe(finalize(() => this.appDataService.updateShowLoadingPanel(false))).subscribe({
           next: (response: Session) => {
-            if (response.redirect) {
-              response.redirect = this.sanitizer.sanitize(SecurityContext.URL, response.redirect) || '';
-              if (response.redirect) {
-                this.router.navigate([response.redirect]).then();
-              }
-            }
-
             if (response.role === "whistleblower") {
               response.homepage = "/";
             } else {
