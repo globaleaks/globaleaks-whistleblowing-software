@@ -463,9 +463,8 @@ class AuthenticationHandler(BaseHandler):
     def post(self):
         request = self.validate_request(self.request.content.read(), requests.AuthDesc)
 
-        tid = int(request['tid'])
-        if tid == 0:
-            tid = self.request.tid
+        # The login is performed on the tenant of the request and on no other
+        tid = self.request.tid
 
         salt = yield get_legacy_password_salt(tid, request['username'], self.request.client_ip,
                                               self.request.client_using_tor)
@@ -482,17 +481,6 @@ class AuthenticationHandler(BaseHandler):
 
         if session.cc:
             yield enqueue_user(session.user_tid, session.user_id, session.cc, escrow=bool(session.ek))
-
-        if tid != self.request.tid:
-            # The session is issued for the redirect login flow: a freshly loaded
-            # client on the target tenant adopts it via /api/auth/tokenauth with
-            # its own DPoP key. Flag it as presentable as an authtoken so that
-            # token login is restricted to such sessions and never accepts a
-            # primary session id.
-            session.properties['authtoken'] = True
-            return {
-                'redirect': 'https://%s/#/login?token=%s' % (State.tenants[tid].cache.hostname, session.id)
-            }
 
         return session.serialize()
 
