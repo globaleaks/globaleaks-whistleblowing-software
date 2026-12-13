@@ -3,9 +3,10 @@ import json
 import threading
 
 from twisted.internet.defer import inlineCallbacks
+from twisted.python.failure import Failure
 
 from globaleaks.handlers.base import BaseHandler, content_disposition_attachment, serve_file
-from globaleaks.rest.errors import FileTooBig, InputValidationError, ResourceNotFound
+from globaleaks.rest.errors import FileTooBig, ForbiddenOperation, InputValidationError, ResourceNotFound
 from globaleaks.sessions import Sessions
 from globaleaks.tests import helpers
 from globaleaks.utils.crypto import GCE
@@ -83,6 +84,77 @@ class TestBaseHandler(helpers.TestHandlerWithPopulatedDB):
         Sessions.reset_timeout(session)
 
         self.assertGreater(f.expireCall.getTime() - self.state.TempUploadFiles.reactor.seconds(), 1)
+
+    def _upload_last_chunk(self, identifier, session=None):
+        handler = self.request(handler_cls=BaseHandlerMock, role='whistleblower' if session else None)
+        if session:
+            handler.session = session
+        handler.request.args = self._upload_args(total_size=1, identifier=identifier, total_chunks=b'1')
+        handler.process_file_upload()
+        return handler
+
+    def test_process_file_upload_finalizes_again_a_file_whose_finalization_failed(self):
+        # The last chunk hands the file to the handler
+        handler = self._upload_last_chunk(b'refinalized')
+        self.assertIsNotNone(handler.uploaded_file)
+
+        f = self.state.TempUploadFiles['refinalized']
+
+        # While the handler runs its re-send is refused: the handler may fail
+        self.assertRaises(ForbiddenOperation, self._upload_last_chunk, b'refinalized')
+
+        # The handler fails: the re-send hands the file again, written once
+        handler.conclude_file_upload(Failure(Exception()))
+        handler = self._upload_last_chunk(b'refinalized')
+        self.assertIsNotNone(handler.uploaded_file)
+        self.assertEqual(f.written_chunks, 1)
+        self.assertEqual(f.size, 1)
+
+        # The handler succeeds: the file is never handed again, nor extended
+        handler.conclude_file_upload(None)
+        self.assertIsNone(self._upload_last_chunk(b'refinalized').uploaded_file)
+
+        handler = self.request(handler_cls=BaseHandlerMock)
+        handler.request.args = self._upload_args(total_size=2, identifier=b'refinalized', chunk_number=b'2')
+        handler.process_file_upload()
+        self.assertIsNone(handler.uploaded_file)
+        self.assertEqual(f.size, 1)
+
+    def test_process_file_upload_finalizes_again_a_file_at_the_size_limit(self):
+        # The chunk sent again is already counted in the size of the file
+
+        self.state.tenants[1].cache.maximum_filesize = 1
+        args = self._upload_args(total_size=1024 * 1024, chunk=b'x' * 1024 * 1024,
+                                 identifier=b'atlimit', total_chunks=b'1')
+
+        handler = self.request(handler_cls=BaseHandlerMock)
+        handler.request.args = args
+        handler.process_file_upload()
+        handler.conclude_file_upload(Failure(Exception()))
+
+        handler = self.request(handler_cls=BaseHandlerMock)
+        handler.request.args = args
+        handler.process_file_upload()
+        self.assertIsNotNone(handler.uploaded_file)
+
+    def test_process_file_upload_acknowledges_a_file_sent_again_once_consumed(self):
+        # The response to the last chunk is lost: the client sends the file
+        # again, with its identifier, after the delivery job has consumed its
+        # temporary copy. The file is not attached twice nor received again.
+        session = self.request(role='whistleblower').session
+
+        handler = self._upload_last_chunk(b'consumed', session)
+        handler.conclude_file_upload(None)
+        self.state.TempUploadFiles.pop('consumed')
+
+        self.assertIsNone(self._upload_last_chunk(b'consumed', session).uploaded_file)
+        self.assertNotIn('consumed', self.state.TempUploadFiles)
+
+        # A file whose handling failed is not one the session has uploaded
+        handler = self._upload_last_chunk(b'failed', session)
+        handler.conclude_file_upload(Failure(Exception()))
+        self.assertNotIn('failed', session.uploaded_files)
+        self.assertIsNotNone(self._upload_last_chunk(b'failed', session).uploaded_file)
 
     def test_process_file_upload_rejects_malformed_requests(self):
         # A malformed upload is answered with a validation error, not with an

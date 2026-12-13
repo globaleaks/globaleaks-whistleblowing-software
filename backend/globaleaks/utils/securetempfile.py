@@ -22,6 +22,10 @@ class SecureTemporaryFile:
         filename = filename or str(uuid.uuid4())
         self.mode = None
         self.written_chunks = 0
+
+        # The state of the handling of the file once uploaded: None before
+        # it and after its failure, then 'running' and 'done'
+        self.finalization = None
         self.filepath = os.path.join(filesdir, filename)
         self.cipher = Cipher(ChaCha20(os.urandom(32), os.urandom(16)), mode=None, backend=default_backend())
 

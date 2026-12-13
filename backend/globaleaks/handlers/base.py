@@ -14,6 +14,7 @@ from twisted.internet import abstract
 from twisted.internet.defer import DeferredLock, inlineCallbacks
 from twisted.internet.threads import deferToThread
 from twisted.protocols.basic import FileSender
+from twisted.python.failure import Failure
 
 from globaleaks.utils.ip import get_ip_identity
 from globaleaks import models
@@ -761,6 +762,15 @@ class BaseHandler:
         if total_file_size < 0 or not file_id or not 1 <= chunk_number <= total_chunks:
             raise errors.InputValidationError
 
+        # A file is uploaded once by a session, as a report is submitted once
+        # (see db_create_submission): the client sends a file again with the
+        # identifier it gave it when the response to its last chunk was lost,
+        # and the file may be already attached and its temporary copy consumed
+        # (see the delivery job). Its chunks are acknowledged as received, so
+        # that the file is not attached twice nor sent again in full.
+        if self.session and file_id in self.session.uploaded_files:
+            return
+
         if file_id not in self.state.TempUploadFiles:
             if self.session and self.session.role == 'whistleblower':
                 user_id = self.session.user_id.encode()
@@ -787,9 +797,7 @@ class BaseHandler:
         max_file_size_bytes = max_file_size * 1024 * 1024
 
         chunk_size = len(self.request.args[b'file'][0])
-        if (chunk_size > max_file_size_bytes or
-            total_file_size > max_file_size_bytes or
-            f.size + chunk_size > max_file_size_bytes):
+        if chunk_size > max_file_size_bytes or total_file_size > max_file_size_bytes:
             log.err("File upload request rejected: file too big", tid=self.request.tid)
             raise errors.FileTooBig(max_file_size)
 
@@ -802,14 +810,38 @@ class BaseHandler:
             # keystream, while re-finalizing the last chunk would attach the file twice.
             # process_file_upload runs synchronously on the reactor thread, so this
             # check-and-write needs no lock.
-            if chunk_number != f.written_chunks + 1:
+            #
+            # The file is finalized again only when its finalization has
+            # failed, at the re-send of its last chunk: acknowledged as the
+            # others, the file would be shown as uploaded and be attached to nothing.
+            # Nothing is added to a file being finalized or already finalized.
+            #
+            # The last chunk of a file still being finalized is not
+            # acknowledged: the finalization may fail, and the file be
+            # attached to nothing while shown as uploaded. Refused, it is sent
+            # again by the client, and acknowledged or finalized again.
+            if f.finalization is not None:
+                if f.finalization == 'running' and chunk_number == total_chunks:
+                    raise errors.ForbiddenOperation
+
                 return None
 
-            f.write(self.request.args[b'file'][0])
-            f.written_chunks += 1
+            if chunk_number == f.written_chunks + 1:
+                # Checked on the chunks written: a chunk sent again is
+                # already counted in the size of the file
+                if f.size + chunk_size > max_file_size_bytes:
+                    log.err("File upload request rejected: file too big", tid=self.request.tid)
+                    raise errors.FileTooBig(max_file_size)
+
+                f.write(self.request.args[b'file'][0])
+                f.written_chunks += 1
+            elif chunk_number != f.written_chunks:
+                return None
 
             if chunk_number != total_chunks:
                 return None
+
+            f.finalization = 'running'
 
         filename = sanitize_filename(filename)
         mime_type, _ = mimetypes.guess_type(filename)
@@ -828,6 +860,17 @@ class BaseHandler:
             'reference_id': self.request.args.get(b'reference_id', [''])[0],
             'visibility': self.request.args.get(b'visibility', [''])[0]
         }
+
+    def conclude_file_upload(self, result):
+        """
+        Record the outcome of the handling of the uploaded file (see process_file_upload)
+        """
+        self.uploaded_file['body'].finalization = None if isinstance(result, Failure) else 'done'
+
+        if self.session and not isinstance(result, Failure):
+            self.session.uploaded_files.add(self.uploaded_file['id'])
+
+        return result
 
     def write_upload_plaintext_to_disk(self, destination):
         """

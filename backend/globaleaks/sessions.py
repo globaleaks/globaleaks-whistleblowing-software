@@ -25,6 +25,9 @@ class Session(dict):
             'role': user_role,
             'ek': ek,
             'files': [],
+            # The identifiers given by the client to the files whose upload the
+            # session has completed (see BaseHandler.process_file_upload)
+            'uploaded_files': set(),
             'token': State.tokens.new(tid),
             'properties': {},
             'permissions': {},
