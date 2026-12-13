@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 from twisted.internet import reactor
 from twisted.internet.defer import Deferred
+from twisted.python.failure import Failure
 
 
 def get_distribution_codename():
@@ -43,6 +44,30 @@ def is_uuid4(s: str) -> bool:
     except ValueError:
         return False
     return str(val) == s and val.version == 4
+
+
+def shield(d):
+    """
+    Wait for a deferred without letting its cancellation reach it
+
+    The handler of a request is cancelled when the client disconnects, while
+    the transaction it waits for goes on in its thread and commits: what is
+    to follow the commit is added to the deferred of the transaction, that
+    waited through this function is not cancelled with the handler.
+    """
+    ret = Deferred()
+
+    def conclude(result):
+        if not ret.called:
+            ret.callback(result)
+        elif isinstance(result, Failure):
+            # Waited for by nobody any more: the failure is logged
+            from globaleaks.utils.log import log
+            log.err("Unable to complete the operation of a request ended meanwhile: %s", result.getErrorMessage())
+
+    d.addBoth(conclude)
+
+    return ret
 
 
 def deferred_sleep(timeout):

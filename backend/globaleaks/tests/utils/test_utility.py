@@ -1,12 +1,25 @@
 import re
 import uuid
 from datetime import datetime, timezone
+from unittest.mock import patch
+
+from twisted.internet.defer import CancelledError, Deferred
 from twisted.trial import unittest
 
 from globaleaks.utils import utility
 
 
 class TestUtility(unittest.TestCase):
+    def test_shield_logs_the_failure_waited_for_by_nobody(self):
+        d = Deferred()
+        ret = utility.shield(d)
+        ret.addErrback(lambda failure: failure.trap(CancelledError))
+        ret.cancel()
+
+        with patch('globaleaks.utils.log.log') as log:
+            d.errback(Exception('failed after the disconnection'))
+            self.assertTrue(log.err.called)
+
     def test_msdos_encode(self):
         strs = [
             ('This is \n news', 'This is \r\n news'),

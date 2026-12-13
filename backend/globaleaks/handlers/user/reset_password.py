@@ -12,7 +12,7 @@ from globaleaks.handlers.admin.node import db_admin_serialize_node
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.user import user_serialize_user
 from globaleaks.models.config import db_get_protected_users
-from globaleaks.orm import db_log, transact
+from globaleaks.orm import db_log, db_write_lock, transact
 from globaleaks.rekeying import db_pq_user_key
 from globaleaks.rest import requests
 from globaleaks.sessions import Sessions
@@ -174,6 +174,17 @@ def validate_password_reset(session, reset_token, recovery_key, auth_code, dpop_
                 return {'status': 'invalid_reset_token_provided'}
 
             return {'status': 'require_two_factor_authentication'}
+
+    # The user is read again under the lock, after the derivation of the keys:
+    # disabling or deleting it meanwhile revokes its sessions before its
+    # commit, and the session opened here from what was read before it would
+    # remain
+    db_write_lock(session)
+
+    user = session.query(models.User).filter(models.User.id == user_id,
+                                             models.User.enabled.is_(True)).one_or_none()
+    if user is None:
+        return {'status': 'invalid_reset_token_provided'}
 
     # Special condition where the user is accessing for the first time via a reset
     # link on a system with no escrow keys.
