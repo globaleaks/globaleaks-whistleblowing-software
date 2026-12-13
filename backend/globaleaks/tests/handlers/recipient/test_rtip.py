@@ -15,6 +15,7 @@ from globaleaks.handlers.whistleblower import wbtip
 from globaleaks.jobs.delivery import Delivery
 from globaleaks.orm import transact
 from globaleaks.rest import errors
+from globaleaks.state import State
 from globaleaks.tests import helpers
 from globaleaks.utils import crypto
 from globaleaks.utils.crypto import GCE
@@ -1578,6 +1579,28 @@ class TestWhistleblowerFileDownload(helpers.TestHandlerWithPopulatedDB):
         yield d
         self.assertNotEqual(handler.request.getResponseBody(), b'')
         self.assertEqual(self.state.download_locks, {})
+
+
+class TestIdentityAccessRequestWithoutEncryption(helpers.TestHandlerWithPopulatedDB):
+    _handler = rtip.IdentityAccessRequestsCollection
+
+    @inlineCallbacks
+    def setUp(self):
+        yield helpers.TestHandlerWithPopulatedDB.setUp(self)
+        State.tenants[1].cache.encryption = False
+        yield self.perform_minimal_submission_actions()
+
+    @inlineCallbacks
+    def test_post(self):
+        # A report created with the encryption disabled has no key: the
+        # motivation is kept in clear, as the custodians read it
+        rtip_desc = (yield self.get_rtips())[0]
+
+        handler = self.request({'request_motivation': 'motivation'}, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield handler.post(rtip_desc['id'])
+
+        requests = yield custodian.get_identityaccessrequest_list(1, self.dummyCustodian['id'], helpers.USER_PRV_KEY)
+        self.assertEqual([r['request_motivation'] for r in requests], ['motivation'])
 
 
 class TestIdentityAccessRequestsCollection(helpers.TestHandlerWithPopulatedDB):
