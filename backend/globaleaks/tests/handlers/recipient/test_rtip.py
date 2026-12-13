@@ -1581,6 +1581,45 @@ class TestWhistleblowerFileDownload(helpers.TestHandlerWithPopulatedDB):
         self.assertEqual(self.state.download_locks, {})
 
 
+class TestRedactionWithoutEncryption(helpers.TestHandlerWithPopulatedDB):
+    _handler = rtip.RTipRedactionCollection
+
+    @inlineCallbacks
+    def setUp(self):
+        yield helpers.TestHandlerWithPopulatedDB.setUp(self)
+        State.tenants[1].cache.encryption = False
+        yield self.perform_minimal_submission_actions()
+
+    @inlineCallbacks
+    def test_redact_comment(self):
+        # A report created with the encryption disabled has no key: the
+        # comment redacted is stored in clear, as it was
+        rtip_desc = (yield self.get_rtips())[0]
+
+        comment = yield rtip.create_comment(1, rtip_desc['receiver_id'], rtip_desc['id'], 'masked comment')
+
+        body = {
+            'internaltip_id': rtip_desc['id'],
+            'reference_id': comment['id'],
+            'entry': '0',
+            'permanent_redaction': [],
+            'temporary_redaction': [{'start': 0, 'end': 5}]
+        }
+
+        yield self.request(body, role='receiver', user_id=rtip_desc['receiver_id']).post()
+
+        redaction_id = (yield self.get_rtips())[0]['redactions'][0]['id']
+        body.update({'id': redaction_id, 'operation': 'redact', 'content_type': 'comment',
+                     'permanent_redaction': [{'start': 0, 'end': 5}], 'temporary_redaction': []})
+
+        tip, _ = yield rtip.get_rtip(1, rtip_desc['receiver_id'], rtip_desc['id'], 'en')
+        yield rtip.update_redaction(1, rtip_desc['receiver_id'], redaction_id, body, tip)
+
+        tip, _ = yield rtip.get_rtip(1, rtip_desc['receiver_id'], rtip_desc['id'], 'en')
+        contents = {c['id']: c['content'] for c in tip['comments']}
+        self.assertEqual(contents[comment['id']], chr(0x2588) * 6 + ' comment')
+
+
 class TestIdentityAccessRequestWithoutEncryption(helpers.TestHandlerWithPopulatedDB):
     _handler = rtip.IdentityAccessRequestsCollection
 
