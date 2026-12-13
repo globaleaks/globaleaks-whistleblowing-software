@@ -30,7 +30,10 @@
   </div>
   <div id="TipList" class="row mt-2">
     <div class="col-md-12 table-responsive">
-      <app-paginated-interface [mode]="'table'" [items]="filteredTips" [orderBy]="sortKey" [orderDesc]="sortReverse">
+      @if (searchFailed) {
+        <div class="alert alert-warning" role="status">{{ "The search on the contents of the reports is not available." | translate }}</div>
+      }
+      <app-paginated-interface [mode]="'table'" [items]="filteredTips" [orderBy]="sortKey" [orderDesc]="sortReverse" [searchMatches]="searchMatches" (searchChange)="onSearchChange($event)">
         <ng-template #header let-tip="item" let-index="index">
           <tr>
             <th>

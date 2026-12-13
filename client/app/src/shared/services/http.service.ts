@@ -1,5 +1,6 @@
 import {Injectable, inject} from "@angular/core";
-import {HttpClient, HttpHeaders, HttpResponse} from "@angular/common/http";
+import {HttpClient, HttpContext, HttpHeaders, HttpResponse} from "@angular/common/http";
+import {BACKGROUND_REQUEST} from "@app/services/root/background-request";
 import {Observable} from "rxjs";
 import {tap} from "rxjs/operators";
 import {PasswordRecoveryResponseModel} from "@app/models/authentication/password-recovery-response-model";
@@ -319,6 +320,14 @@ export class HttpService {
 
   receiverTipResource(): Observable<rtipResolverModel[]> {
     return this.httpClient.get<rtipResolverModel[]>("api/recipient/rtips");
+  }
+
+  // The ids of the reports whose label or answers contain a term: the answers
+  // are searched by the server and never leave it
+  searchReceiverTips(term: string): Observable<string[]> {
+    return this.httpClient.post<string[]>("api/recipient/rtips/search", {term}, {
+      context: new HttpContext().set(BACKGROUND_REQUEST, true)
+    });
   }
 
   requestStatisticsResource(): Observable<statisticsResolverModel> {

@@ -1,12 +1,56 @@
+import base64
 import copy
+import glob
+import hashlib
+import json
+import os
 import threading
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from nacl.utils import random as nacl_random
+
 from globaleaks.rest import errors
 from globaleaks.settings import Settings
 from globaleaks.state import State
 from globaleaks.utils.crypto import sha256, GCE
 from globaleaks.utils.tempdict import TempDict
 from globaleaks.utils.utility import uuid4
+
+
+# The files of the keys of the reports opened by the sessions (see SessionsFactory.load_tip_keys)
+TIP_KEYS_PREFIX = 'tipkeys-'
+
+
+def tip_key_copy_hash(copy):
+    """
+    The hash binding a key of a report kept by a session to the copy it has
+    been opened from (see SessionsFactory.load_tip_keys)
+    """
+    return hashlib.sha256(copy.encode()).hexdigest()
+
+
+def _tip_keys_path(hashed_session_id):
+    # Named by the hashed id of the session alone, that the server keeps: the
+    # name tells nothing of the user. On the ramdisk, as the reset tokens: the
+    # keys of the reports are never written to the disk
+    if isinstance(hashed_session_id, bytes):
+        hashed_session_id = hashed_session_id.decode()
+
+    return os.path.join(Settings.ramdisk_path, TIP_KEYS_PREFIX + hashed_session_id)
+
+
+def _tip_keys_key(session_id):
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
+                info=b'GlobaLeaks: the keys of the reports of a session').derive(bytes.fromhex(session_id))
+
+
+def _remove_tip_keys(pattern):
+    for path in glob.glob(os.path.join(Settings.ramdisk_path, pattern)):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 class Session(dict):
@@ -100,6 +144,9 @@ class SessionsFactory(TempDict):
         # {(hashed) id of a session: (hashed) ids of the sessions opened from it}
         self.children = {}
 
+        # {user id: number of the removals of the keys of its reports} (see tip_keys_epoch)
+        self.tip_keys_epochs = {}
+
         # The sessions are opened and revoked by the reactor and by the
         # threads of the transactions (e.g. at the login, at the change of a
         # user): a session opened from another one while that one is being
@@ -123,6 +170,10 @@ class SessionsFactory(TempDict):
 
             TempDict.__delitem__(self, key)
 
+            # The keys of the reports opened by the session end with it
+            if value is not None:
+                _remove_tip_keys(os.path.basename(_tip_keys_path(key)) + '*')
+
             if value is not None and value.parent in self.children:
                 self.children[value.parent].discard(key)
                 if not self.children[value.parent]:
@@ -135,6 +186,7 @@ class SessionsFactory(TempDict):
         with self.lock:
             TempDict.clear(self)
             self.children.clear()
+            self.remove_all_tip_keys()
 
     def reset_timeout(self, value):
         # The files uploaded for a report still to be sent are kept as long
@@ -190,6 +242,116 @@ class SessionsFactory(TempDict):
 
         stored.cc = GCE.symmetric_encrypt(bytes.fromhex(session_id), cc)
         return True
+
+    def load_tip_keys(self, session_id):
+        """
+        Return the keys of the reports opened by a session, by report id,
+        as tuples (hash of the copy, key); an empty dictionary if missing or
+        unreadable
+
+        The key of a report is kept by each recipient in a copy encrypted for
+        its public key, opened with the hybrid KEM in about one millisecond:
+        the list of the reports, that opens the key of each of them, opens
+        them once per session and keeps them in a file of the temporary
+        directory, opening the following times only the ones it lacks.
+
+        The file is encrypted with a key derived from the id of the session,
+        held in clear only by its client, the server keeping it hashed: as the
+        private key of the user, that the session keeps encrypted with it, it
+        is opened only while serving a request of the session. It is removed
+        when the session ends and when the user loses the access to a report
+        (see remove_tip_keys); each key is bound to the copy it has been
+        opened from, and is not used once that changes (e.g. a key upgraded).
+
+        :param session_id: The id of the session in clear
+        """
+        try:
+            with open(_tip_keys_path(sha256(session_id)), 'rb') as f:
+                data = f.read()
+
+            entries = json.loads(GCE.symmetric_decrypt(_tip_keys_key(session_id), data))
+            return {itip_id: (h, base64.b64decode(k)) for itip_id, (h, k) in entries.items()}
+        except Exception:
+            return {}
+
+    def store_tip_keys(self, session_id, entries):
+        """
+        Keep the keys of the reports opened by a session, replacing the ones
+        kept before (see load_tip_keys)
+
+        The file is written aside and renamed: a request reading it at the
+        same time reads either version, two writing it keep one of them, the
+        keys missing from it being opened again.
+
+        :param session_id: The id of the session in clear
+        """
+        path = _tip_keys_path(sha256(session_id))
+        tmp = path + '.' + nacl_random(8).hex()
+
+        data = json.dumps({itip_id: [h, base64.b64encode(k).decode()] for itip_id, (h, k) in entries.items()})
+        data = GCE.symmetric_encrypt(_tip_keys_key(session_id), data.encode())
+
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'wb') as f:
+                f.write(data)
+
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+            raise
+
+    def remove_tip_keys(self, user_id):
+        """
+        Remove the keys of the reports kept by all the sessions of a user
+        (e.g. losing the access to a report)
+
+        Run in the thread of the reactor, that handles the sessions (see
+        TempDict.in_reactor)
+        """
+        self.in_reactor(self._remove_tip_keys_of_user, user_id)
+
+    def _remove_tip_keys_of_user(self, user_id):
+        self.tip_keys_epochs[user_id] = self.tip_keys_epochs.get(user_id, 0) + 1
+
+        for key, session in list(dict.items(self)):
+            if session.user_id == user_id:
+                _remove_tip_keys(os.path.basename(_tip_keys_path(key)) + '*')
+
+    def tip_keys_epoch(self, user_id):
+        """
+        The number of the removals of the keys of a user (see remove_tip_keys)
+
+        A request reads it before reading the database and checks it after
+        storing the keys it opened: a removal in between (e.g. a revocation)
+        would otherwise be undone by a request opening the keys of a report
+        before it
+        """
+        return self.tip_keys_epochs.get(user_id, 0)
+
+    def tip_keys_still_valid(self, session_id, user_id, epoch):
+        """
+        Return True if the keys stored by a request may be kept: its session
+        is still open and no removal of the keys of the user happened since
+        it read the epoch (see tip_keys_epoch); otherwise the file is removed
+        """
+        hashed_id = sha256(session_id)
+        if dict.get(self, hashed_id) is not None and self.tip_keys_epoch(user_id) == epoch:
+            return True
+
+        _remove_tip_keys(os.path.basename(_tip_keys_path(hashed_id)) + '*')
+        return False
+
+    def remove_all_tip_keys(self):
+        """
+        Remove the keys of the reports kept by all the sessions (e.g. of a
+        previous process, whose sessions are over)
+        """
+        _remove_tip_keys(TIP_KEYS_PREFIX + '*')
 
     def regenerate(self, session, dpop_jkt=None):
         with self.lock:

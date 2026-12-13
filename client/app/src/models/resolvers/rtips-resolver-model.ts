@@ -21,7 +21,6 @@ export interface rtipResolverModel {
   context_id: string;
   tor: boolean;
   questionnaire: any;
-  answers: Answers;
   score: number;
   status: string;
   substatus: string;
@@ -29,8 +28,3 @@ export interface rtipResolverModel {
   accessible: boolean;
   data: Data;
 }
-
-export type Answers = Record<string, {
-    required_status: boolean;
-    value: string;
-  }[]>;

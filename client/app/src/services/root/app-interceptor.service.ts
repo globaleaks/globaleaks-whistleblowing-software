@@ -15,6 +15,7 @@ import {AuthenticationService} from "@app/services/helper/authentication.service
 import {AppDataService} from "@app/app-data.service";
 import {RenderSchedulerService} from "@app/shared/services/render-scheduler.service";
 import {ErrorCodes} from "@app/models/app/error-code";
+import {BACKGROUND_REQUEST} from "@app/services/root/background-request";
 import {Router} from "@angular/router";
 import {of} from 'rxjs';
 import {timer} from 'rxjs';
@@ -170,7 +171,9 @@ export class ErrorCatchingInterceptor implements HttpInterceptor {
                 this.router.navigate([this.authenticationService.session.homepage]).then();
               }
             }
-            this.appDataService.errorCodes = new ErrorCodes(error.error["error_message"], error.error["error_code"], error.error["arguments"]);
+            if (!request.context.get(BACKGROUND_REQUEST)) {
+              this.appDataService.errorCodes = new ErrorCodes(error.error["error_message"], error.error["error_code"], error.error["arguments"]);
+            }
           }
           return throwError(() => error);
         })
@@ -186,7 +189,9 @@ export class CompletedInterceptor implements HttpInterceptor {
   count = 0;
 
   intercept(req: HttpRequest<any>, next: HttpHandler): Observable<HttpEvent<any>> {
-    if (!req.url.includes("api/auth/")) {
+    const counted = !req.url.includes("api/auth/") && !req.context.get(BACKGROUND_REQUEST);
+
+    if (counted) {
       this.count++;
       this.appDataService.updateShowLoadingPanel(true);
     }
@@ -205,7 +210,7 @@ export class CompletedInterceptor implements HttpInterceptor {
         error: () => this.renderScheduler.schedule()
       }),
       finalize(() => {
-        if (!req.url.includes("api/auth/")) {
+        if (counted) {
           if (this.count > 0) {
             this.count--;
 	  }

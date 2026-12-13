@@ -24,6 +24,11 @@ BYPASS_PATHS = {b"/api/auth/token", b"/api/auth/type", b"/api/report"}
 CSP_REPORTS_PER_MINUTE_PER_IP = 30
 CSP_REPORTS_PER_MINUTE_PER_SYSTEM = 1000
 
+# A search of the reports decrypts the answers of all the reports of the user
+# (about two seconds for ten thousand reports): the searches beyond this
+# threshold are delayed, and refused once the delay reaches the longest one
+SEARCHES_PER_MINUTE_PER_USER = 20
+
 # A session pending a mandatory step (reset-token password change, forced
 # password change, password-age expiry, or mandatory two-factor enrollment) is
 # confined to this minimal set of endpoints: read its own preferences, perform
@@ -272,6 +277,12 @@ def decorator_rate_limit(f):
                     State.RateLimit.check(b"reports_csp_per_minute_per_system",
                                           CSP_REPORTS_PER_MINUTE_PER_SYSTEM,
                                           60) > 0
+
+        elif path == b'/api/recipient/rtips/search' and self.session:
+            delay = State.RateLimit.check(b"searches_per_minute_per_user:" + self.session.user_id.encode(),
+                                          SEARCHES_PER_MINUTE_PER_USER,
+                                          60)
+            refuse = delay
 
         elif self.session:
             user_id = self.session.user_id.encode()

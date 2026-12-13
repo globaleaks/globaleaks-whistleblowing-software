@@ -514,3 +514,4 @@ Skip to content
 Toggle navigation
 Main navigation
 Copied to clipboard
+The search on the contents of the reports is not available.
