@@ -98,7 +98,14 @@ def content_disposition_attachment(filename):
 
 
 def decodeString(string):
-    string = Base64Encoder.decode(string)
+    try:
+        string = Base64Encoder.decode(string)
+    except ValueError:
+        raise errors.InvalidAuthentication
+
+    if len(string) % 2:
+        raise errors.InvalidAuthentication
+
     uint8_array = [c for c in string]
     uint16_array = []
     for i in range(len(uint8_array)):
@@ -608,8 +615,6 @@ class BaseHandler:
         """
         user_id = self.session.user_id
 
-        secret = decodeString(self.request.headers.get(b'x-confirmation', b''))
-
         from globaleaks.handlers.auth import legacy_calculate_key_and_hash
 
         # The confirmations of a session are verified one at a time: verified
@@ -626,6 +631,9 @@ class BaseHandler:
                 raise errors.InvalidAuthentication
 
             try:
+                # A malformed confirmation fails as a wrong one
+                secret = decodeString(self.request.headers.get(b'x-confirmation', b''))
+
                 # The derivation of a password of the previous kind takes the
                 # thread of the derivations, as the ones of the logins, and not
                 # one of the transactions
