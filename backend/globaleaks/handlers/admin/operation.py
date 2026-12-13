@@ -419,6 +419,15 @@ class AdminOperationHandler(OperationHandler):
         'set_user_password'
     ]
 
+    keep_cache = [
+        'disable_user_permission_file_upload',
+        'enable_user_permission_file_upload',
+        'send_password_reset_email',
+        'set_user_password',
+        'test_mail',
+        'toggle_user_escrow'
+    ]
+
     def enable_encryption(self, req_args, *args, **kwargs):
         return enable_encryption(self.request.tid, self.session.user_id)
 
