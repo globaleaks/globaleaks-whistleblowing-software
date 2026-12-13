@@ -12,6 +12,10 @@ class OperationHandler(BaseHandler):
     # the two factor authentication enabled
     require_password_confirmation = []
 
+    # The operations changing nothing of what is cached, after which the
+    # cache is kept in the handlers that invalidate it
+    keep_cache = []
+
     def operation_descriptors(self):
         raise NotImplementedError
 
@@ -22,6 +26,9 @@ class OperationHandler(BaseHandler):
             self.check_confirmation()
         elif request['operation'] in self.require_password_confirmation:
             self.check_confirmation(password=True)
+
+        if request['operation'] in self.keep_cache:
+            self.invalidate_cache = False
 
         func = self.operation_descriptors().get(request['operation'], None)
         if func:

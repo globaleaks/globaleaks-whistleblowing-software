@@ -162,7 +162,6 @@ class RTipsInsertion(BaseHandler):
     behalf of a reporting person was.
     """
     check_roles = 'receiver'
-    invalidate_cache = True
 
     def get(self):
         try:
