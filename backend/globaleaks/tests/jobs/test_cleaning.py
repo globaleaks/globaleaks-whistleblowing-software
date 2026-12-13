@@ -170,3 +170,27 @@ class TestCleaning(helpers.TestGLWithPopulatedDB):
             self.assertFalse(os.path.exists(path))
 
         self.assertEqual(compacted, [True])
+
+    def test_the_sockets_of_tor_are_not_deleted(self):
+        """
+        Tor binds its sockets in the temporary directory once at its start:
+        deleted after a day, the connections through Tor failed
+
+        The cleaning tells them by their path: files stand for the sockets,
+        that could not be bound on the paths of the directory of the tests,
+        longer than the ones allowed to a socket
+        """
+        paths = [Settings.tor_control, Settings.socks_socket]
+        other = os.path.join(Settings.tmp_path, 'other')
+
+        for path in paths + [other]:
+            open(path, 'w').close()
+            self.addCleanup(lambda path=path: os.path.exists(path) and os.remove(path))
+            os.utime(path, (0, 0))
+
+        cleaning.Cleaning().perform_secure_deletion_of_temporary_files()
+
+        for path in paths:
+            self.assertTrue(os.path.exists(path))
+
+        self.assertFalse(os.path.exists(other))
