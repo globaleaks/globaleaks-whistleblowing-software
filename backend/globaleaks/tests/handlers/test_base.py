@@ -29,6 +29,15 @@ class TestBaseHandler(helpers.TestHandlerWithPopulatedDB):
             b'file': [chunk],
         }
 
+    @inlineCallbacks
+    def test_check_confirmation_refuses_a_malformed_confirmation_as_a_wrong_one(self):
+        from globaleaks.rest.errors import InvalidAuthentication
+
+        for value in [b'YQ==', b'not base64!']:
+            handler = self.request(role='admin', handler_cls=BaseHandlerMock, headers={'x-confirmation': value})
+            yield self.assertFailure(BaseHandler.real_check_confirmation(handler), InvalidAuthentication)
+            self.assertEqual(handler.session.properties.get('confirmation_failures'), 1)
+
     def test_process_file_upload_rejects_size_above_limit(self):
         # A file just under (max + 1) MiB previously slipped through because the
         # size was floor-divided to whole MiB before comparison; it must now be
