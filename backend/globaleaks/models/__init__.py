@@ -226,7 +226,7 @@ class _AuditLog(Model):
     date = Column(DateTime, default=datetime_now, nullable=False)
     type = Column(UnicodeText(24), default='', nullable=False)
     user_id = Column(UnicodeText(36))
-    object_id = Column(UnicodeText(36))
+    object_id = Column(UnicodeText(36), index=True)
     data = Column(JSON)
 
 
