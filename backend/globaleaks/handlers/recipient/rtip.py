@@ -1171,21 +1171,24 @@ def set_receivertip_variable(session, tid, user_id, itip_id, key, value):
     setattr(rtip, key, value)
 
 
-def db_create_identityaccessrequest_notifications(session, itip, rtip, iar):
+def db_create_identityaccessrequest_notifications(session, itip, rtip, iar, custodians):
     """
     Transaction for the creation of notifications related to identity access requests
     :param session: An ORM session
     :param itip: A itip ID of the tip involved in the request
     :param rtip: A rtip ID of the rtip involved in the request
     :param iar: A identity access request model
+    :param custodians: The custodians the request is addressed to: the
+                       others could not find it, nor reply to it
     """
     notif = State.tenants[itip.tid].cache.notification
     if notif and not notif.enable_custodian_notification_emails:
         return
 
-    for user in session.query(models.User).filter(models.User.role == 'custodian',
-                                                  models.User.tid == itip.tid,
-                                                  models.User.notification.is_(True)):
+    for user in custodians:
+        if not user.notification:
+            continue
+
         context = session.query(models.Context).filter(models.Context.id == itip.context_id).one()
 
         data = {
@@ -1254,6 +1257,18 @@ def _create_identityaccessrequest(session, tid, user_id, itip_id, request, tip_k
 
     crypto_tip_prv_key = db_tip_key(tip_keys, rtip.crypto_tip_prv_key)
 
+    # The request is addressed to the custodians able to reply to it: the
+    # ones still to perform their first login have no key to which the key
+    # of the report could be given. With no one of them able to reply the
+    # request is refused, that with no custodian at all is instead authorized
+    custodians = session.query(models.User).filter(models.User.tid == tid, models.User.role == 'custodian', models.User.enabled.is_(True)).all()
+    if itip.crypto_tip_pub_key:
+        activated_custodians = [custodian for custodian in custodians if custodian.crypto_pub_key]
+        if custodians and not activated_custodians:
+            raise errors.ForbiddenOperation
+
+        custodians = activated_custodians
+
     iar = models.IdentityAccessRequest()
     iar.internaltip_id = itip.id
     iar.request_user_id = user.id
@@ -1263,14 +1278,12 @@ def _create_identityaccessrequest(session, tid, user_id, itip_id, request, tip_k
 
     db_log(session, tid=tid, type='request_identity_access', user_id=user_id, object_id=itip.id)
 
-    custodians = 0
-    for custodian in session.query(models.User).filter(models.User.tid == tid, models.User.role == 'custodian', models.User.enabled == True):
+    for custodian in custodians:
         iarc = models.IdentityAccessRequestCustodian()
         iarc.identityaccessrequest_id = iar.id
         iarc.custodian_id = custodian.id
         iarc.crypto_tip_prv_key = GCE.asymmetric_encrypt_b64(custodian.crypto_pub_key, crypto_tip_prv_key)
         session.add(iarc)
-        custodians += 1
 
     if not custodians:
         iar.reply_date = datetime_now()
@@ -1278,7 +1291,7 @@ def _create_identityaccessrequest(session, tid, user_id, itip_id, request, tip_k
         iar.reply = 'authorized'
         db_log(session, tid=tid, type='authorize_identity_access', user_id=user_id, object_id=itip.id)
 
-    db_create_identityaccessrequest_notifications(session, itip, rtip, iar)
+    db_create_identityaccessrequest_notifications(session, itip, rtip, iar, custodians)
 
     return serializers.serialize_identityaccessrequest(session, iar)
 
