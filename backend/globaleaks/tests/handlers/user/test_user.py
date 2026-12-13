@@ -1,4 +1,5 @@
 import base64
+import os
 import time
 
 from cryptography.hazmat.backends import default_backend
@@ -7,17 +8,18 @@ from cryptography.hazmat.primitives.hashes import SHA1
 
 from nacl.encoding import Base32Encoder, Base64Encoder
 
-from twisted.internet.defer import DeferredList, inlineCallbacks
+from twisted.internet.defer import DeferredList, inlineCallbacks, CancelledError, Deferred
 
 from globaleaks import models
 from globaleaks.handlers import user
+from globaleaks.handlers.user import operation
 from globaleaks.handlers.user.operation import UserOperationHandler
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.orm import tw
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.tests import helpers
-from globaleaks.utils.crypto import generateRandomPassword, GCE
+from globaleaks.utils.crypto import generateRandomPassword, GCE, sha256
 from globaleaks.utils.utility import datetime_null
 
 
@@ -293,6 +295,27 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
                                      errors.InputValidationError)
 
     @inlineCallbacks
+    def test_user_change_password_completed_after_the_client_disconnects(self):
+        # The client disconnecting cancels the handler and not the transaction:
+        # once committed, the change is followed by the session as well
+        committed, enqueued = Deferred(), []
+        self.patch(operation, 'change_password', lambda *args: committed)
+        self.patch(operation, 'enqueue_user', lambda *args, **kwargs: enqueued.append(args))
+
+        handler = self.request({'operation': 'change_password', 'args': {'new_password': helpers.VALID_KEY}},
+                               role='receiver', properties={'password_change_needed': True},
+                               uri=b'https://globaleaks.org/api/user/operations')
+        d = handler.put()
+        d.cancel()
+        yield self.assertFailure(d, CancelledError)
+
+        committed.callback(b'upgraded key')
+
+        self.assertEqual(handler.session.cc, b'upgraded key')
+        self.assertNotIn('password_change_needed', handler.session.properties)
+        self.assertEqual(enqueued, [(handler.session.user_tid, handler.session.user_id, b'upgraded key')])
+
+    @inlineCallbacks
     def test_user_change_password_forced_skips_confirmation(self):
         # When a password change is forced (first login or password reset) the
         # session is flagged and the current credential is not required, as the
@@ -360,6 +383,45 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
 
     def test_user_accepted_privacy_policy(self):
         return self._test_operation_handler('accepted_privacy_policy')
+
+    @inlineCallbacks
+    def test_reset_link_kept_when_the_password_change_fails(self):
+        # Consumed only once the change is committed: a change refused (e.g.
+        # reusing the current password) leaves the link to the user
+        reset_token = 'b' * 64
+        self.write_reset_token(reset_token, self.dummyReceiver_1['id'])
+        token_path = os.path.join(self.state.settings.ramdisk_path, sha256(reset_token).decode())
+
+        handler = self.request({'operation': 'change_password', 'args': {'new_password': helpers.VALID_KEY}},
+                               role='receiver', properties={'reset_token': reset_token},
+                               uri=b'https://globaleaks.org/api/user/operations')
+        yield self.assertFailure(handler.put(), errors.PasswordReuseError)
+
+        self.assertEqual(handler.session.properties.get('reset_token'), reset_token)
+        self.assertTrue(os.path.exists(token_path))
+
+    @inlineCallbacks
+    def test_reset_link_kept_when_the_transaction_fails(self):
+        # The change passes every check and fails at its end (the record of the
+        # change): the transaction is rolled back and the link is left to the
+        # user, to set the password again
+        reset_token = 'c' * 64
+        self.write_reset_token(reset_token, self.dummyReceiver_1['id'])
+        token_path = os.path.join(self.state.settings.ramdisk_path, sha256(reset_token).decode())
+
+        def fail(*args, **kwargs):
+            raise RuntimeError('the change is not committed')
+
+        self.patch(operation, 'db_log', fail)
+
+        new_key = GCE.derive_key(generateRandomPassword(20), helpers.VALID_SALT)
+        handler = self.request({'operation': 'change_password', 'args': {'new_password': new_key}},
+                               role='receiver', properties={'reset_token': reset_token},
+                               uri=b'https://globaleaks.org/api/user/operations')
+        yield self.assertFailure(handler.put(), RuntimeError)
+
+        self.assertEqual(handler.session.properties.get('reset_token'), reset_token)
+        self.assertTrue(os.path.exists(token_path))
 
     @inlineCallbacks
     def test_reset_token_session_restricted_to_change_password(self):

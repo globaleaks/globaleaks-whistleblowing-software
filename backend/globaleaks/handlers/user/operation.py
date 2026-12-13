@@ -2,6 +2,7 @@
 import os
 from nacl.encoding import Base32Encoder, Base64Encoder
 from twisted.internet.defer import inlineCallbacks
+from twisted.internet.threads import deferToThread
 
 from globaleaks import models
 from globaleaks.handlers.operation import OperationHandler
@@ -13,7 +14,7 @@ from globaleaks.state import State
 from globaleaks.transactions import db_get_user
 from globaleaks.utils.crypto import GCE, sha256
 from globaleaks.utils.fs import directory_traversal_check, srm
-from globaleaks.utils.utility import datetime_now
+from globaleaks.utils.utility import datetime_now, shield
 
 
 def decode_password_key(password):
@@ -106,17 +107,6 @@ def change_password(session, tid, user_session, new_password, current_password):
             crypto_escrow_pub_key_tenant_n = config.get_val('crypto_escrow_pub_key')
             if crypto_escrow_pub_key_tenant_n:
                 user.crypto_escrow_bkp2_key = GCE.asymmetric_encrypt_b64(crypto_escrow_pub_key_tenant_n, cc)
-
-    reset_token = user_session.properties.get('reset_token')
-    if reset_token:
-        filepath = os.path.abspath(os.path.join(State.settings.ramdisk_path, sha256(reset_token).decode()))
-        directory_traversal_check(State.settings.ramdisk_path, filepath)
-        srm(filepath)
-        del user_session.properties['reset_token']
-
-    # Once the forced/reset change is performed the session is no longer exempt
-    # from confirmation: a subsequent voluntary change must prove the credential.
-    user_session.properties.pop('password_change_needed', None)
 
     db_log(session, tid=tid, type='change_password', user_id=user.id, object_id=user.id)
 
@@ -266,20 +256,48 @@ class UserOperationHandler(OperationHandler):
         if not isinstance(new_password, str) or not isinstance(current_password, str):
             raise errors.InputValidationError
 
-        cc = yield change_password(self.session.user_tid,
-                                   self.session,
-                                   new_password,
-                                   current_password)
+        session = self.session
+        session_id_cleartext = self.session_id_cleartext
 
-        if cc != self.session.cc:
+        def update_key(cc):
+            if cc == session.cc:
+                return
+
             # The user key has been upgraded
-            self.session.cc = cc
+            session.cc = cc
 
             # A session presented through a token, without its id in clear,
             # cannot store the upgraded key: it is closed
-            if not self.session_id_cleartext or not Sessions.update_cc(self.session_id_cleartext, cc):
-                del Sessions[self.session.id]
-            yield enqueue_user(self.session.user_tid, self.session.user_id, self.session.cc, escrow=bool(self.session.ek))
+            if not session_id_cleartext or not Sessions.update_cc(session_id_cleartext, cc):
+                del Sessions[session.id]
+
+            return enqueue_user(session.user_tid, session.user_id, cc, escrow=bool(session.ek))
+
+        def consume(cc):
+            # The reset link and the exemption of the session are consumed only
+            # once the change is committed: a transaction that fails, or that is
+            # run again, would otherwise leave the user without the new password
+            # and without the means to set it
+            reset_token = session.properties.pop('reset_token', None)
+
+            # Once the forced/reset change is performed the session is no longer exempt
+            # from confirmation: a subsequent voluntary change must prove the credential.
+            session.properties.pop('password_change_needed', None)
+
+            if not reset_token:
+                return update_key(cc)
+
+            filepath = os.path.abspath(os.path.join(State.settings.ramdisk_path, sha256(reset_token).decode()))
+            directory_traversal_check(State.settings.ramdisk_path, filepath)
+            return deferToThread(srm, filepath).addCallback(lambda _: update_key(cc))
+
+        # They are consumed, and the key of the session updated, also when the
+        # client disconnects while the change is being committed, that cancels
+        # the handler and not the transaction
+        yield shield(change_password(self.session.user_tid,
+                                     self.session,
+                                     new_password,
+                                     current_password).addCallback(consume))
 
     def get_users_names(self, req_args, *args, **kwargs):
         return get_users_names(self.session.user_tid)
