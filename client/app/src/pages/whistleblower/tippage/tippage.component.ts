@@ -219,8 +219,8 @@ export class TippageComponent implements OnInit {
             this.reload();
           },
           error: () => {
+            // The page is not reloaded, preserving the answers given
             this.sendingIdentity = false;
-            this.reload();
           }
         }
       );
