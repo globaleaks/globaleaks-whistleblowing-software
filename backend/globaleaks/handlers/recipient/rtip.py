@@ -1305,7 +1305,13 @@ def _create_identityaccessrequest(session, tid, user_id, itip_id, request, tip_k
     iar = models.IdentityAccessRequest()
     iar.internaltip_id = itip.id
     iar.request_user_id = user.id
-    iar.request_motivation = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, request['request_motivation'], crypto_tip_prv_key)
+    # A report without a key, created with the encryption disabled, keeps
+    # the motivation in clear as its comments, and gives no key to the
+    # custodians
+    iar.request_motivation = request['request_motivation']
+    if itip.crypto_tip_pub_key:
+        iar.request_motivation = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, iar.request_motivation, crypto_tip_prv_key)
+
     session.add(iar)
     session.flush()
 
@@ -1315,7 +1321,8 @@ def _create_identityaccessrequest(session, tid, user_id, itip_id, request, tip_k
         iarc = models.IdentityAccessRequestCustodian()
         iarc.identityaccessrequest_id = iar.id
         iarc.custodian_id = custodian.id
-        iarc.crypto_tip_prv_key = GCE.asymmetric_encrypt_b64(custodian.crypto_pub_key, crypto_tip_prv_key)
+        if itip.crypto_tip_pub_key:
+            iarc.crypto_tip_prv_key = GCE.asymmetric_encrypt_b64(custodian.crypto_pub_key, crypto_tip_prv_key)
         session.add(iarc)
 
     if not custodians:
