@@ -598,13 +598,24 @@ class APIResourceWrapper(Resource):
 
             request.finish()
 
-        d = defer.maybeDeferred(f, h, *groups).addCallbacks(concludeHandlerSuccess, concludeHandlerFailure)
+        d = defer.maybeDeferred(f, h, *groups)
+
+        if h.uploaded_file is not None:
+            d.addBoth(h.conclude_file_upload)
+
+        d.addCallbacks(concludeHandlerSuccess, concludeHandlerFailure)
 
         def _finish(_ret):
             request.finished = True
 
         request.notifyFinish().addBoth(_finish)
-        request.notifyFinish().addErrback(lambda _: d.cancel())
+
+        # The handling of an uploaded file is carried on when the client
+        # disconnects: cancelled, the file could be left registered and not
+        # written, and its outcome, on which the re-send of its last chunk
+        # depends (see BaseHandler.process_file_upload), would not be known
+        if h.uploaded_file is None:
+            request.notifyFinish().addErrback(lambda _: d.cancel())
 
         return NOT_DONE_YET
 

@@ -4,7 +4,10 @@ from twisted.internet.defer import inlineCallbacks
 from globaleaks.db import refresh_tenant_cache
 from globaleaks.handlers.admin.node import db_update_enabled_languages
 from globaleaks.orm import tw
-from globaleaks.rest import api
+from globaleaks.handlers.base import BaseHandler
+from globaleaks.rest import api, decorators
+from globaleaks.sessions import Sessions
+from globaleaks.state import State
 from globaleaks.tests.helpers import TestGL, forge_request
 
 
@@ -87,6 +90,38 @@ class TestAPI(TestGL):
             request = forge_request(uri=b'https://globaleaks.org/api/public', headers=headers)
             self.api.render(request)
             self.assertEqual(request.responseCode, 200)
+
+    def test_the_outcome_of_an_uploaded_file_is_recorded(self):
+        # The outcome of the handling of the last chunk, on which its re-send
+        # depends (see BaseHandler.process_file_upload), is recorded when the
+        # handler ends, failed or not
+        for check in ('session_or_token', 'authentication', 'dpop'):
+            self.patch(decorators, 'check_' + check, lambda *args: None)
+
+        session = Sessions.new(1, 'user', 1, 'receiver')
+
+        for fails, finalization, uploaded_files in ((True, None, set()), (False, 'done', {'file'})):
+            class Upload(BaseHandler):
+                upload_handler = True
+
+                def __init__(self, state, request):
+                    BaseHandler.__init__(self, state, request)
+                    self.session = session
+
+                def post(self):
+                    if fails:
+                        raise Exception()
+
+            self.patch(self.api, 'resolve_handler', lambda path: (api.re.match('', ''), Upload))
+
+            request = forge_request(uri=b'https://globaleaks.org/api/upload', method=b'POST',
+                                    args={b'flowFilename': [b'a.txt'], b'flowTotalSize': [b'1'],
+                                          b'flowIdentifier': [b'file'], b'flowChunkNumber': [b'1'],
+                                          b'flowTotalChunks': [b'1'], b'file': [b'a']})
+            self.api.render(request)
+
+            self.assertEqual(State.TempUploadFiles.pop('file').finalization, finalization)
+            self.assertEqual(session.uploaded_files, uploaded_files)
 
     def test_status_codes_and_headers(self):
         test_cases = [
