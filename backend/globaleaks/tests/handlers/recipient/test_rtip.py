@@ -1523,6 +1523,45 @@ class TestIdentityAccessRequestsCollection(helpers.TestHandlerWithPopulatedDB):
             handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
             yield handler.post(rtip_desc['id'])
 
+    @transact
+    def remove_user_key(self, session, user_id):
+        session.query(models.User).filter(models.User.id == user_id).update({'crypto_pub_key': ''}, synchronize_session=False)
+
+    @inlineCallbacks
+    def test_request_is_addressed_to_the_custodians_having_a_key(self):
+        # A custodian still to perform the first login has no key: the
+        # request is addressed to the others, and refused when there is no other
+        body = {
+            'request_motivation': ''
+        }
+
+        rtip_desc = (yield self.get_rtips())[0]
+
+        custodian2 = yield helpers.create_user(1, None, self.get_dummy_user('custodian', 'custodian2'), 'en')
+        yield self.remove_user_key(custodian2['id'])
+
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        iar = yield handler.post(rtip_desc['id'])
+        self.assertEqual(iar['reply'], 'pending')
+
+        # Only the custodians it is addressed to are told of it: the others
+        # would not find it
+        @transact
+        def notified(session, user_id):
+            address = session.query(models.User.mail_address).filter(models.User.id == user_id).one()[0]
+            return session.query(models.Mail).filter(models.Mail.address == address).count()
+
+        self.assertTrue((yield notified(self.dummyCustodian['id'])))
+        self.assertFalse((yield notified(custodian2['id'])))
+
+        yield custodian.update_identityaccessrequest(1, self.dummyCustodian['id'], iar['id'],
+                                                     {'reply': 'denied', 'reply_motivation': ''})
+
+        yield self.remove_user_key(self.dummyCustodian['id'])
+
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield self.assertFailure(handler.post(rtip_desc['id']), errors.ForbiddenOperation)
+
     @inlineCallbacks
     def test_request_is_refused_while_a_pending_one_can_still_be_replied(self):
         # A recipient could otherwise issue requests over and over on the
