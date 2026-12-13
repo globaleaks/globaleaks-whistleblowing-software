@@ -2,7 +2,7 @@
 import os
 from datetime import datetime, timedelta
 
-from sqlalchemy import not_
+from sqlalchemy import not_, or_
 
 from twisted.internet.defer import inlineCallbacks
 from twisted.internet.threads import deferToThread
@@ -46,8 +46,8 @@ class Cleaning(DailyJob):
         db_del(session, models.Mail, models.Mail.creation_date < datetime_now() - timedelta(14))
 
         # delete archived questionnaire schemas not used by any existing submission
-        hashes = [h for (h,) in session.query(models.InternalTipAnswers.questionnaire_hash).all()]
-        db_del(session, models.ArchivedSchema, not_(models.ArchivedSchema.hash.in_(hashes)))
+        db_del(session, models.ArchivedSchema,
+               not_(models.ArchivedSchema.hash.in_(session.query(models.InternalTipAnswers.questionnaire_hash))))
 
         # delete the tenants created via signup that has not been completed in 24h
         tids = [tid for (tid,) in session.query(models.Subscriber.tid).filter(
@@ -58,10 +58,11 @@ class Cleaning(DailyJob):
         db_del(session, models.Tenant, models.Tenant.id.in_(tids))
 
         # delete expired audit logs older than 5 years and not pertaining any report
-        itip_ids = [itip_id for (itip_id,) in session.query(models.InternalTip.id).all()]
         db_del(session, models.AuditLog, (
             models.AuditLog.date <= datetime_now() - timedelta(days=5 * 365),
-            not_(models.AuditLog.object_id.in_(itip_ids))
+            # the logs pertaining no object (e.g. the logins) are compared
+            # with no report: NULL NOT IN (...) is never true
+            or_(models.AuditLog.object_id.is_(None), not_(models.AuditLog.object_id.in_(session.query(models.InternalTip.id))))
         ))
 
         # delete expired change email tokens

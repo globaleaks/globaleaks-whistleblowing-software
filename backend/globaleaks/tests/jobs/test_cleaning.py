@@ -1,13 +1,16 @@
 import os
 import threading
 
+from datetime import timedelta
+
 from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
 from globaleaks.jobs import cleaning, delivery
-from globaleaks.orm import transact
+from globaleaks.orm import db_log, transact
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
+from globaleaks.utils.utility import datetime_now
 
 
 class TestCleaning(helpers.TestGLWithPopulatedDB):
@@ -73,6 +76,45 @@ class TestCleaning(helpers.TestGLWithPopulatedDB):
 
         # verify cascade deletion when tips expire
         yield self.check2()
+
+    @inlineCallbacks
+    def test_the_audit_logs_older_than_five_years_are_deleted(self):
+        @transact
+        def add_logs(session):
+            for days in (6 * 365, 1):
+                db_log(session, tid=1, type='test', date=datetime_now() - timedelta(days))
+
+        @transact
+        def get_logs(session):
+            return [x.date < datetime_now() - timedelta(365) for x in session.query(models.AuditLog).filter(models.AuditLog.type == 'test')]
+
+        # Also while a report exists, that the logs pertaining it keep
+        yield self.perform_minimal_submission_actions()
+        yield add_logs()
+        yield cleaning.Cleaning().run()
+
+        self.assertEqual((yield get_logs()), [False])
+
+    @inlineCallbacks
+    def test_the_audit_logs_of_the_existing_reports_are_kept(self):
+        yield self.perform_minimal_submission_actions()
+
+        @transact
+        def add_logs(session):
+            itip_id = session.query(models.InternalTip.id).first()[0]
+            for object_id in (itip_id, 'deleted'):
+                db_log(session, tid=1, type='test', object_id=object_id, date=datetime_now() - timedelta(6 * 365))
+
+            return itip_id
+
+        @transact
+        def get_logs(session):
+            return [x.object_id for x in session.query(models.AuditLog).filter(models.AuditLog.type == 'test')]
+
+        itip_id = yield add_logs()
+        yield cleaning.Cleaning().run()
+
+        self.assertEqual((yield get_logs()), [itip_id])
 
     @inlineCallbacks
     def test_the_files_are_deleted_and_the_database_compacted_outside_of_the_reactor(self):
