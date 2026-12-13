@@ -96,9 +96,14 @@ class Cleaning(DailyJob):
             self.perform_secure_deletion_of_file(os.path.join(path, f), 1)
 
     def perform_secure_deletion_of_temporary_files(self):
+        # The sockets of Tor live in the temporary directory as long as it runs
+        keep = {self.state.settings.tor_control, self.state.settings.socks_socket}
+
         # Delete the outdated temp files if older than 1 day
         for f in os.listdir(self.state.settings.tmp_path):
-            self.perform_secure_deletion_of_file(os.path.join(self.state.settings.tmp_path, f), 1)
+            path = os.path.join(self.state.settings.tmp_path, f)
+            if path not in keep:
+                self.perform_secure_deletion_of_file(path, 1)
 
         # Delete the outdated ramdisk tokens older than 1 week
         for f in os.listdir(self.state.settings.ramdisk_path):
