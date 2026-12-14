@@ -75,6 +75,15 @@ except ImportError:
     REPORTPDF = None
 
 
+try:
+    import arabic_reshaper
+
+    # The marks of the vowels are kept: the text is written as it was sent
+    ARABIC_RESHAPER = arabic_reshaper.ArabicReshaper(configuration={'delete_harakat': False})
+except ImportError:
+    ARABIC_RESHAPER = None
+
+
 def serialize_rtip_export(session, user, itip, rtip, context, language):
     rtip_dict = serializers.serialize_rtip(session, itip, rtip, language)
 
@@ -144,6 +153,11 @@ def create_pdf_report(input_text, data):
         # wrapped, and each of its rows is put in the order it is displayed
         # in (Unicode bidirectional algorithm)
         if any(unicodedata.bidirectional(char) in ('R', 'AL') for char in content):
+            # The letters of the Arabic script take the form joining them to
+            # the ones nearby, as the shaping engine would give them
+            if ARABIC_RESHAPER is not None:
+                content = ARABIC_RESHAPER.reshape(content)
+
             paragraph = BidiParagraph(content)
             rtl = paragraph.base_embedding_level == 1
             width = pdf.epw - indentation

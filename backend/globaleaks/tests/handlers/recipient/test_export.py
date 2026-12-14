@@ -79,6 +79,12 @@ class TestPDFReport(helpers.TestGL):
         for text in self.texts.values():
             self.create_pdf(text)
 
+    def test_the_text_is_written_without_the_package_of_the_arabic_script(self):
+        self.patch(export, 'ARABIC_RESHAPER', None)
+
+        for text in self.texts.values():
+            self.create_pdf(text)
+
 
 class TestExportOfFilesOfTheSameName(helpers.TestHandlerWithPopulatedDB):
     _handler = export.ExportHandler
