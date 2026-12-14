@@ -195,28 +195,34 @@ def prepare_tip_export(user_session, tip_export):
     # so that masked content is never exported, regardless of encryption.
     tip_export['tip'] = yield redact_report(user_session.user_id, tip_export['tip'])
 
-    if tip_export['crypto_tip_prv_key']:
-        if tip_export['deprecated_crypto_files_prv_key'] and tip_export['tip']['wbfiles']:
-            files_prv_key = GCE.asymmetric_decrypt(user_session.cc, tip_export['deprecated_crypto_files_prv_key'])
-        else:
-            files_prv_key = tip_prv_key
+    # The files of the reports of the previous encryption models are
+    # encrypted for the key of their files, the ones delivered afterwards
+    # for the key of the report: both are tried, as at their download
+    fallback_keys = []
+    if tip_export['crypto_tip_prv_key'] and tip_export['deprecated_crypto_files_prv_key'] and tip_export['tip']['wbfiles']:
+        fallback_keys.append(GCE.asymmetric_decrypt(user_session.cc, tip_export['deprecated_crypto_files_prv_key']))
 
-        for file_dict in tip_export['tip']['wbfiles']:
-            filelocation = os.path.join(Settings.attachments_path, file_dict['id'])
-            if not os.path.exists(filelocation):
-                filelocation = os.path.join(Settings.attachments_path, file_dict['ifile_id'])
+    # The files of a report without a key are stored in clear and read
+    # without one, that would otherwise be left out of the archive
+    for file_dict in tip_export['tip']['wbfiles']:
+        filelocation = os.path.join(Settings.attachments_path, file_dict['id'])
+        if not os.path.exists(filelocation):
+            filelocation = os.path.join(Settings.attachments_path, file_dict['ifile_id'])
 
-            directory_traversal_check(Settings.attachments_path, filelocation)
-            file_dict['key'] = files_prv_key
-            file_dict['path'] = filelocation
-            del filelocation
-
-        for file_dict in tip_export['tip']['rfiles']:
-            filelocation = os.path.join(Settings.attachments_path, file_dict['id'])
-            directory_traversal_check(Settings.attachments_path, filelocation)
+        directory_traversal_check(Settings.attachments_path, filelocation)
+        if tip_prv_key:
             file_dict['key'] = tip_prv_key
-            file_dict['path'] = filelocation
-            del filelocation
+            file_dict['fallback_keys'] = fallback_keys
+        file_dict['path'] = filelocation
+        del filelocation
+
+    for file_dict in tip_export['tip']['rfiles']:
+        filelocation = os.path.join(Settings.attachments_path, file_dict['id'])
+        directory_traversal_check(Settings.attachments_path, filelocation)
+        if tip_prv_key:
+            file_dict['key'] = tip_prv_key
+        file_dict['path'] = filelocation
+        del filelocation
 
     # Masked files are listed in the report but their content is never exported.
     files = [f for f in tip_export['tip']['wbfiles'] + tip_export['tip']['rfiles']
