@@ -327,11 +327,12 @@ def db_update_temporary_redaction(session, tid, user_id, redaction, redaction_da
     new_temporary_redaction = get_new_temporary_redaction(redaction_data['temporary_redaction'], redaction.permanent_redaction)
 
     log_data = {
+        'redaction_id': redaction.id,
         'old_temporary_redaction': redaction.temporary_redaction,
         'new_temporary_redaction': new_temporary_redaction
     }
 
-    db_log(session, tid=tid, type='update_redaction', user_id=user_id, object_id=redaction.id, data=log_data)
+    db_log(session, tid=tid, type='update_redaction', user_id=user_id, object_id=redaction.internaltip_id, data=log_data)
 
     if len(new_temporary_redaction) == 0 and (not redaction.permanent_redaction or len(redaction.permanent_redaction) == 0):
         session.delete(redaction)
@@ -396,13 +397,14 @@ def db_redact_data(session, tid, user_id, redaction, temporary_redaction, perman
     :param redaction_data: redaction request
     """
     log_data = {
+        'redaction_id': redaction.id,
         'old_temporary_redaction': redaction.temporary_redaction,
         'new_temporary_redaction': temporary_redaction,
         'old_permanent_redaction': redaction.permanent_redaction,
         'new_permanent_redaction': permanent_redaction,
     }
 
-    db_log(session, tid=tid, type='update_redaction', user_id=user_id, object_id=redaction.id, data=log_data)
+    db_log(session, tid=tid, type='update_redaction', user_id=user_id, object_id=redaction.internaltip_id, data=log_data)
 
     redaction.temporary_redaction = temporary_redaction
     redaction.permanent_redaction = permanent_redaction
@@ -816,7 +818,7 @@ def _register_rfile_on_db(session, tid, user_id, itip_id, uploaded_file, tip_key
 
     session.add(new_file)
 
-    db_log(session, tid=tid, type='upload_file', user_id=user_id, object_id=new_file.id, data={'internaltip_id': itip.id})
+    db_log(session, tid=tid, type='upload_file', user_id=user_id, object_id=itip.id, data={'file_id': new_file.id})
 
     return serializers.serialize_rfile(session, new_file), itip.crypto_tip_pub_key
 
@@ -1566,13 +1568,14 @@ def create_redaction(session, tid, user_id, data):
     session.flush()
 
     log_data = {
+        'redaction_id': redaction.id,
         'old_temporary_redaction': [],
         'new_temporary_redaction': redaction.temporary_redaction,
         'old_permanent_redaction': [],
         'new_permanent_redaction': redaction.permanent_redaction,
     }
 
-    db_log(session, tid=tid, type='update_redaction', user_id=user_id, object_id=redaction.id, data=log_data)
+    db_log(session, tid=tid, type='update_redaction', user_id=user_id, object_id=redaction.internaltip_id, data=log_data)
 
     return serializers.serialize_redaction(session, redaction)
 
@@ -1644,13 +1647,14 @@ def _update_redaction(session, tid, user_id, redaction_id, redaction_data, tip_d
                     redaction.temporary_redaction[0].get('start', False) == '-inf' and \
                     redaction.temporary_redaction[0].get('end', False) == 'inf':
                 log_data = {
+                    'redaction_id': redaction.id,
                     'old_temporary_redaction': redaction.temporary_redaction,
                     'new_temporary_redaction': [],
                     'old_permanent_redaction': redaction.permanent_redaction,
                     'new_permanent_redaction': [],
                 }
 
-                db_log(session, tid=tid, type='update_redaction', user_id=user_id, object_id=redaction.id, data=log_data)
+                db_log(session, tid=tid, type='update_redaction', user_id=user_id, object_id=redaction.internaltip_id, data=log_data)
 
                 if session.query(models.ReceiverFile) \
                           .filter(models.ReceiverFile.id == redaction.reference_id).count():
@@ -1888,7 +1892,7 @@ class WhistleblowerFileDownload(BaseHandler):
         if wbfile.access_date == datetime_null():
             wbfile.access_date = datetime_now()
 
-        db_log(session, tid=tid, type='access_file', user_id=user_id, object_id=wbfile.id, data={'internaltip_id': ifile.internaltip_id})
+        db_log(session, tid=tid, type='access_file', user_id=user_id, object_id=ifile.internaltip_id, data={'file_id': wbfile.id})
 
         return ifile.name, ifile.id, wbfile.id, rtip.crypto_tip_prv_key, rtip.deprecated_crypto_files_prv_key
 
@@ -2012,7 +2016,7 @@ class ReceiverFileDownload(BaseHandler):
                 not user.can_redact_information:
             raise errors.ForbiddenOperation
 
-        db_log(session, tid=tid, type='access_file', user_id=user_id, object_id=rfile.id, data={'internaltip_id': rfile.internaltip_id})
+        db_log(session, tid=tid, type='access_file', user_id=user_id, object_id=rfile.internaltip_id, data={'file_id': rfile.id})
 
         return rfile.name, rfile.id, rtip.crypto_tip_prv_key
 
