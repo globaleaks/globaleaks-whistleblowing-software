@@ -117,6 +117,11 @@ def db_create_user(session, tid, user_session, request, language):
 
 
 def db_delete_user(session, tid, user_session, user_id):
+    # The sessions of the user are revoked under the lock: a login holding
+    # it gives its session before the deletion can write, and the revocation
+    # done before would leave it
+    db_write_lock(session)
+
     db_get(session, models.User, models.User.id == user_session.user_id)
 
     user_to_be_deleted = db_get(session, models.User, (models.User.tid == tid, models.User.id == user_id))
@@ -170,6 +175,11 @@ def db_admin_update_user(session, tid, user_session, user_id, request, language)
     :return: The serialized descriptor of the updated object
     """
     fill_localized_keys(request, models.User.localized_keys, language)
+
+    # The sessions of the user are revoked under the lock: a login holding
+    # it gives its session before the update can write, and the revocation
+    # done before would leave it
+    db_write_lock(session)
 
     protected_users = db_get_protected_users(session, tid)
     if user_id in protected_users and user_session.user_id not in protected_users:

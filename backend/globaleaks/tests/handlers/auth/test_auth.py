@@ -1,3 +1,4 @@
+import sqlite3
 import threading
 
 from unittest import mock
@@ -6,6 +7,7 @@ from twisted.internet.defer import CancelledError, inlineCallbacks
 
 from globaleaks import db, models
 from globaleaks.handlers import auth
+from globaleaks.settings import Settings
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.user import UserInstance
 from globaleaks.handlers.whistleblower.wbtip import WBTipInstance
@@ -227,6 +229,32 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
                 child_id = (yield handler.get(2))['redirect'].split('token=')[1]
 
         self.assertIsNone(Sessions.get(parent_id))
+
+    @inlineCallbacks
+    def test_login_reads_the_user_committed_meanwhile(self):
+        # A user disabled while its login is running (its sessions revoked
+        # before the commit) is not given a session read before it
+        db_write_lock = auth.db_write_lock
+
+        def disable_meanwhile(session):
+            conn = sqlite3.connect(Settings.db_file_path)
+            try:
+                conn.execute("UPDATE user SET enabled = 0 WHERE username = 'admin' AND tid = 1")
+                conn.commit()
+            finally:
+                conn.close()
+
+            self.patch(auth, 'db_write_lock', db_write_lock)
+            db_write_lock(session)
+
+        self.patch(auth, 'db_write_lock', disable_meanwhile)
+
+        handler = self.request({
+            'username': 'admin',
+            'password': helpers.VALID_KEY,
+            'authcode': ''
+        })
+        yield self.assertFailure(handler.post(), errors.InvalidAuthentication)
 
     @inlineCallbacks
     def test_switch_to_the_root_tenant_refused(self):
