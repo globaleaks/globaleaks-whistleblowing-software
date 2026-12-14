@@ -928,6 +928,12 @@ def db_user_can_bypass_masking(session, user_id):
 
 @transact
 def redact_report(session, user_id, report):
+    # The answers of a report without a key are not indexed at their reading,
+    # as the ones decrypted are (see decrypt_tip): every reader needs the index,
+    # also the ones holding the permission to redact, to refer to an answer
+    for q in report['questionnaires']:
+        index_answers(q['answers'])
+
     redactions = session.query(models.Redaction).filter(models.Redaction.internaltip_id == report['id']).all()
 
     if not len(redactions):
