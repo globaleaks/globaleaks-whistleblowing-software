@@ -26,6 +26,7 @@ Depends:
   apparmor-utils,
   iptables,
   python3-acme,
+  python3-arabic-reshaper,
   python3-brotli,
   python3-cryptography,
   python3-fpdf,
