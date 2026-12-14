@@ -1,3 +1,5 @@
+import sys
+import threading
 import time
 
 from twisted.trial import unittest
@@ -98,3 +100,27 @@ class RateLimitTests(unittest.TestCase):
         # The exhausted counters are not born again
         for key in shared_keys:
             self.assertEqual(rate_limit.check(key, 1, 3600), 2)
+
+
+class TestRateLimitFromThreads(unittest.TestCase):
+    def test_checks_at_once_are_all_counted(self):
+        # A check interrupted between reading and writing its counter by
+        # another one, of another thread, was counted once for both
+        rate_limit = RateLimit(100)
+        key = b'password_reset_failures_per_token:x'
+        threads = [threading.Thread(target=lambda: [rate_limit.check(key, 1, 3600) for _ in range(200)])
+                   for _ in range(4)]
+
+        switch = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            sys.setswitchinterval(switch)
+
+        # The 800 checks, beyond the one allowed
+        _, _, count = TOKENSTATE_STRUCT.unpack(rate_limit[sha256(rate_limit.seed + key)[:16]])
+        self.assertEqual(count, 799)
