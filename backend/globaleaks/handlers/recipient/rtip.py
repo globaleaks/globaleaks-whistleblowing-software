@@ -17,7 +17,7 @@ from globaleaks.handlers.admin.node import db_admin_serialize_node
 from globaleaks.handlers.admin.notification import db_get_notification
 from globaleaks.handlers.base import BaseHandler, db_tip_key, open_tip_file, with_tip_key
 from globaleaks.handlers.operation import OperationHandler
-from globaleaks.handlers.whistleblower.submission import db_create_receivertip, decrypt_tip, MAX_ANSWERS_DEPTH
+from globaleaks.handlers.whistleblower.submission import db_create_receivertip, decrypt_tip, index_answers, MAX_ANSWERS_DEPTH
 from globaleaks.handlers.whistleblower.wbtip import db_file_is_masked, db_notify_report_update
 from globaleaks.handlers.user import user_serialize_user
 from globaleaks.models import serializers
@@ -476,18 +476,35 @@ def get_new_temporary_redaction(current_mask, new_mask):
     return merge_and_sort_ranges(result, [])
 
 
+def db_stored_redaction(redaction):
+    """
+    The ranges of a redaction as stored, read by the transaction changing them
+
+    The report read by the request before the transaction is not considered:
+    another redaction may have been applied meanwhile, and the content and
+    the ranges of that copy written back would undo it.
+    """
+    return {
+        'temporary_redaction': copy.deepcopy(redaction.temporary_redaction or []),
+        'permanent_redaction': copy.deepcopy(redaction.permanent_redaction or [])
+    }
+
+
+def db_stored_content(itip, content, tip_prv_key, parse=False):
+    """
+    A content of a report as stored, read by the transaction redacting it (see db_stored_redaction)
+    """
+    if itip.crypto_tip_pub_key:
+        content = GCE.content_decrypt_b64(tip_prv_key, content).decode()
+        return json.loads(content) if parse else content
+
+    return copy.deepcopy(content)
+
+
 def db_redact_comment(session, tid, user_id, itip_id, redaction, redaction_data, tip_data, tip_prv_key=None):
-    # The redaction is the one loaded by its id: the ones sent are not considered
-    currentMaskedData = next((masked_content for masked_content in tip_data['redactions'] if
-                              masked_content['id'] == redaction.id), None)
+    currentMaskedData = db_stored_redaction(redaction)
 
-    if not currentMaskedData or not validate_ranges(currentMaskedData['temporary_redaction'], redaction_data['permanent_redaction']):
-        return
-
-    currentMaskedContent = next((masked_content for masked_content in tip_data.get('comments', []) if
-                                 masked_content['id'] == redaction.reference_id), None)
-
-    if not currentMaskedContent:
+    if not validate_ranges(currentMaskedData['temporary_redaction'], redaction_data['permanent_redaction']):
         return
 
     new_temporary_redaction = get_new_temporary_redaction(currentMaskedData['temporary_redaction'],
@@ -502,7 +519,7 @@ def db_redact_comment(session, tid, user_id, itip_id, redaction, redaction_data,
 
     db_redact_data(session, tid, user_id, redaction, new_temporary_redaction, new_permanent_redaction)
 
-    content = redact_content(currentMaskedContent.get('content'), new_permanent_redaction)
+    content = redact_content(db_stored_content(itip_id, comment.content, tip_prv_key), new_permanent_redaction)
 
     comment.content = GCE.content_encrypt_b64(itip_id.crypto_tip_pub_key, content, tip_prv_key)
 
@@ -570,11 +587,9 @@ def db_redact_whistleblower_identities(whistleblower_identities, redaction, rang
 
 
 def db_redact_answers_recursively(session, tid, user_id, itip_id, redaction, redaction_data, tip_data, tip_prv_key=None):
-    # The redaction is the one loaded by its id: the ones sent are not considered
-    currentMaskedData = next((masked_content for masked_content in tip_data['redactions'] if
-                              masked_content['id'] == redaction.id), None)
+    currentMaskedData = db_stored_redaction(redaction)
 
-    if not currentMaskedData or not validate_ranges(currentMaskedData['temporary_redaction'], redaction_data['permanent_redaction']):
+    if not validate_ranges(currentMaskedData['temporary_redaction'], redaction_data['permanent_redaction']):
         return
 
     index = next((i for i, q in enumerate(tip_data['questionnaires'])
@@ -588,7 +603,16 @@ def db_redact_answers_recursively(session, tid, user_id, itip_id, redaction, red
     new_permanent_redaction = merge_and_sort_ranges(currentMaskedData['permanent_redaction'],
                                                     redaction_data['permanent_redaction'])
 
-    answers = tip_data['questionnaires'][index]['answers']
+    itip_answers = session.query(models.InternalTipAnswers) \
+                          .filter_by(internaltip_id=itip_id.id) \
+                          .order_by(models.InternalTipAnswers.creation_date.asc()) \
+                          .offset(index).limit(1).one_or_none()
+
+    if itip_answers is None:
+        return
+
+    answers = db_stored_content(itip_id, itip_answers.answers, tip_prv_key, True)
+    index_answers(answers)
 
     # The ranges become permanent only if the content has been redacted: a
     # mask turned into a deletion that never happened would show the content
@@ -602,25 +626,31 @@ def db_redact_answers_recursively(session, tid, user_id, itip_id, redaction, red
     if itip_id.crypto_tip_pub_key:
         _content = GCE.content_encrypt_b64(itip_id.crypto_tip_pub_key, json.dumps(_content, cls=JSONEncoder).encode(), tip_prv_key)
 
-    itip_answers = session.query(models.InternalTipAnswers) \
-                          .filter_by(internaltip_id=itip_id.id) \
-                          .order_by(models.InternalTipAnswers.creation_date.asc()) \
-                          .offset(index).limit(1).one_or_none()
-
-    if itip_answers:
-        itip_answers.answers = _content
+    itip_answers.answers = _content
 
 
 def db_redact_whistleblower_identity(session, tid, user_id, itip_id, redaction, redaction_data, tip_data, tip_prv_key=None):
-    # The redaction is the one loaded by its id: the ones sent are not considered
-    currentMaskedData = next((masked_content for masked_content in tip_data['redactions'] if
-                              masked_content['id'] == redaction.id), None)
+    currentMaskedData = db_stored_redaction(redaction)
 
-    if not currentMaskedData or not validate_ranges(currentMaskedData['temporary_redaction'], redaction_data['permanent_redaction']):
+    if not validate_ranges(currentMaskedData['temporary_redaction'], redaction_data['permanent_redaction']):
         return
 
     # The identity may be missing, or not disclosed to the recipients
-    whistleblower_identity = tip_data['data'].get('whistleblower_identity')
+    if not isinstance(tip_data['data'].get('whistleblower_identity'), dict):
+        return
+
+    itip_whistleblower_identity = session.query(models.InternalTipData) \
+                        .filter_by(internaltip_id=itip_id.id,
+                                   key='whistleblower_identity').first()
+    if itip_whistleblower_identity is None:
+        return
+
+    whistleblower_identity = db_stored_content(itip_id, itip_whistleblower_identity.value, tip_prv_key, True)
+
+    # As at its reading (see decrypt_tip, issue #2612)
+    if isinstance(whistleblower_identity, list):
+        whistleblower_identity = whistleblower_identity[0]
+
     if not isinstance(whistleblower_identity, dict):
         return
 
@@ -640,11 +670,7 @@ def db_redact_whistleblower_identity(session, tid, user_id, itip_id, redaction, 
     if itip_id.crypto_tip_pub_key:
         _content = GCE.content_encrypt_b64(itip_id.crypto_tip_pub_key, json.dumps(_content, cls=JSONEncoder).encode(), tip_prv_key)
 
-    itip_whistleblower_identity = session.query(models.InternalTipData) \
-                        .filter_by(internaltip_id=itip_id.id,
-                                   key='whistleblower_identity').first()
-    if itip_whistleblower_identity:
-        itip_whistleblower_identity.value = _content
+    itip_whistleblower_identity.value = _content
 
 
 @transact

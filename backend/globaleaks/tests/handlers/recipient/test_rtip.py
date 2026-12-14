@@ -1099,6 +1099,58 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
         self.assertEqual(contents[masked['id']], chr(0x2588) * 6 + ' comment')
 
     @inlineCallbacks
+    def test_redact_applies_to_the_content_as_stored(self):
+        # Two redactions of the same content both starting from the report as
+        # read before the first one: the second does not write back the text
+        # that the first has deleted, on a comment as on an answer
+        rtip_desc = (yield self.get_rtips())[0]
+        field_id = yield self.get_answered_field_id(rtip_desc)
+
+        comment = yield rtip.create_comment(1, rtip_desc['receiver_id'], rtip_desc['id'],
+                                            'masked comment', user_cc=helpers.USER_PRV_KEY)
+
+        tip = yield self.read_rtip(rtip_desc)
+        answer = tip['questionnaires'][0]['answers'][field_id][0]['value']
+        self.assertGreaterEqual(len(answer), 4)
+
+        def read_comment(tip):
+            return {c['id']: c['content'] for c in tip['comments']}[comment['id']]
+
+        def read_answer(tip):
+            return tip['questionnaires'][0]['answers'][field_id][0]['value']
+
+        for content_type, reference_id, read, first, second in [
+                ('comment', comment['id'], read_comment, {'start': 0, 'end': 5}, {'start': 7, 'end': 13}),
+                ('answer', field_id, read_answer, {'start': 0, 'end': 0}, {'start': 2, 'end': 2})]:
+            yield self.post_redaction(rtip_desc, reference_id, [first, second])
+
+            rtip_desc = (yield self.get_rtips())[0]
+            redaction_id = [r['id'] for r in rtip_desc['redactions'] if r['reference_id'] == reference_id][0]
+
+            # The same copy of the report, read before any of the redactions
+            stale_tip = yield self.read_rtip(rtip_desc)
+            expected = list(read(stale_tip))
+
+            for permanent_redaction in ([first], [second]):
+                body = {
+                    'id': redaction_id,
+                    'operation': 'redact',
+                    'content_type': content_type,
+                    'internaltip_id': rtip_desc['id'],
+                    'reference_id': reference_id,
+                    'entry': '0',
+                    'permanent_redaction': permanent_redaction,
+                    'temporary_redaction': []
+                }
+
+                yield rtip.update_redaction(1, rtip_desc['receiver_id'], redaction_id, body, stale_tip, helpers.USER_PRV_KEY)
+
+                r = permanent_redaction[0]
+                expected[r['start']:r['end'] + 1] = chr(0x2588) * (r['end'] - r['start'] + 1)
+
+            self.assertEqual(read((yield self.read_rtip(rtip_desc))), ''.join(expected))
+
+    @inlineCallbacks
     def get_answered_field_id(self, rtip_desc):
         # A field of the questionnaire that the report has an answer for
         tip = yield self.read_rtip(rtip_desc)
