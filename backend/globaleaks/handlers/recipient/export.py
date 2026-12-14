@@ -144,8 +144,21 @@ def create_pdf_report(input_text, data):
                 pdf.report_direction = 'ltr'
                 pdf.set_text_shaping(use_shaping_engine=False, direction=pdf.report_direction)
 
-        pdf.multi_cell(0, pdf.report_line_height, line.strip(), align='L',
-                       new_x=fpdf.XPos.LMARGIN, new_y=fpdf.YPos.NEXT)
+        # The nesting of the questions, of the answers and of the comments is
+        # written in the text by two spaces for each level: it is kept as an
+        # indentation, from the right for the lines written from right to left
+        line = line.rstrip()
+        content = line.lstrip(' ')
+        indentation = min(pdf.get_string_width(line[:len(line) - len(content)]), pdf.epw / 2)
+
+        if pdf.report_direction == 'rtl':
+            pdf.set_x(pdf.l_margin)
+            pdf.multi_cell(pdf.epw - indentation, pdf.report_line_height, content, align='R',
+                           new_x=fpdf.XPos.LMARGIN, new_y=fpdf.YPos.NEXT)
+        else:
+            pdf.set_x(pdf.l_margin + indentation)
+            pdf.multi_cell(0, pdf.report_line_height, content, align='L',
+                           new_x=fpdf.XPos.LMARGIN, new_y=fpdf.YPos.NEXT)
 
     return BytesIO(pdf.output())
 
