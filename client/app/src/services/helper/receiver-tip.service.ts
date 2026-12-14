@@ -4,8 +4,8 @@ import {AppDataService} from "@app/app-data.service";
 import {RecieverTipData} from "@app/models/receiver/receiver-tip-data";
 import {UtilsService} from "@app/shared/services/utils.service";
 import {RedactionData} from "@app/models/component-model/redaction";
-import {switchMap, tap} from 'rxjs/operators';
-import {of} from 'rxjs';
+import {tap} from 'rxjs/operators';
+import {Observable} from 'rxjs';
 
 @Injectable({
   providedIn: "root"
@@ -46,36 +46,31 @@ export class ReceiverTipService {
     return this.httpService.rTipsRequestNewComment(param, this.tip.id);
   }
 
+  // The redactions are returned to subscribe to, not subscribed here: the
+  // modal of the redaction is closed only once they are saved
   newRedaction(content: RedactionData, tip_id?: string) {
-    return this.httpService.requestCreateRedaction(content).pipe(
-      switchMap(() => {
-        if (tip_id) {
-          return this.httpService.receiverTip(tip_id).pipe(
-            tap((res: any) => {
-              this.tip = {...this.tip, wbfiles: [...res.wbfiles], rfiles: [...res.rfiles], redactions: [...res.redactions]};
-            })
-          );
-        }
-        this.utils.reloadComponent();
-        return of(null);
-      })
-    ).subscribe();
+    return this.refreshAfterRedaction(this.httpService.requestCreateRedaction(content), tip_id);
   }
 
   updateRedaction(content: RedactionData, tip_id?: string) {
-    return this.httpService.requestUpdateRedaction(content).pipe(
-      switchMap(() => {
+    return this.refreshAfterRedaction(this.httpService.requestUpdateRedaction(content), tip_id);
+  }
+
+  // The report is read again once the redaction is saved, out of what is
+  // returned: a failed reading would leave the modal open on a redaction
+  // already saved, and saving it again would send it twice
+  private refreshAfterRedaction(request: Observable<RedactionData>, tip_id?: string) {
+    return request.pipe(
+      tap(() => {
         if (tip_id) {
-          return this.httpService.receiverTip(tip_id).pipe(
-            tap((res: any) => {
-              this.tip = {...this.tip, wbfiles: [...res.wbfiles], rfiles: [...res.rfiles], redactions: [...res.redactions]};
-            })
-          );
+          this.httpService.receiverTip(tip_id).subscribe((res: any) => {
+            this.tip = {...this.tip, wbfiles: [...res.wbfiles], rfiles: [...res.rfiles], redactions: [...res.redactions]};
+          });
+        } else {
+          this.utils.reloadComponent();
         }
-        this.utils.reloadComponent();
-        return of(null);
       })
-    ).subscribe();;
+    );
   }
 
   private getMsgReceiversSelector() {
