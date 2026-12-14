@@ -1,5 +1,6 @@
 # API handling export of submissions
 import os
+import unicodedata
 from io import BytesIO
 from nacl.encoding import Base64Encoder
 from twisted.internet.defer import inlineCallbacks
@@ -29,11 +30,12 @@ from globaleaks.utils.zipstream import ZipInfo, ZipStream, ZipStreamProducer
 try:
 
     import fpdf
+    from fpdf.bidi import BidiParagraph
+    from fpdf.enums import MethodReturnValue
 
     class REPORTPDF(fpdf.FPDF):
         report_default_font = "Inter-Regular.ttf"
         report_fallback_fonts = ["GoNotoKurrent-Regular.ttf"]
-        report_direction = 'ltr'
         report_line_height = 5
         report_margin = 10
 
@@ -56,23 +58,17 @@ try:
             self.set_right_margin(self.report_margin)
             self.set_left_margin(self.report_margin)
 
-            self.set_text_shaping(use_shaping_engine=False, direction="ltr")
-
         def header(self):
             self.cell(80)
             self.set_font("courier", "", 9)
-            self.set_text_shaping(use_shaping_engine=False, direction="ltr")
             self.cell(30, 10, self.title, align="C")
-            self.set_text_shaping(use_shaping_engine=False, direction=self.report_direction)
             self.set_font(self.report_default_font, "", 11)
             self.ln(20)
 
         def footer(self):
             self.set_y(-15)
             self.set_font("courier", "", 9)
-            self.set_text_shaping(use_shaping_engine=False, direction="ltr")
             self.cell(0, 10, f"{self.page_no()}/{{nb}}", align="C")
-            self.set_text_shaping(use_shaping_engine=False, direction=self.report_direction)
             self.set_font(self.report_default_font, "", 11)
 
 except ImportError:
@@ -135,15 +131,6 @@ def create_pdf_report(input_text, data):
 
     # Process each line
     for line in input_text.split('\n'):
-        if any('\u0590' <= char <= '\u06FF' for char in line):  # Check for characters in Hebrew or Arabic blocks
-            if pdf.report_direction == 'ltr':
-                pdf.report_direction = 'rtl'
-                pdf.set_text_shaping(use_shaping_engine=False, direction=pdf.report_direction)
-        else:
-            if pdf.report_direction == 'rtl':
-                pdf.report_direction = 'ltr'
-                pdf.set_text_shaping(use_shaping_engine=False, direction=pdf.report_direction)
-
         # The nesting of the questions, of the answers and of the comments is
         # written in the text by two spaces for each level: it is kept as an
         # indentation, from the right for the lines written from right to left
@@ -151,10 +138,23 @@ def create_pdf_report(input_text, data):
         content = line.lstrip(' ')
         indentation = min(pdf.get_string_width(line[:len(line) - len(content)]), pdf.epw / 2)
 
-        if pdf.report_direction == 'rtl':
-            pdf.set_x(pdf.l_margin)
-            pdf.multi_cell(pdf.epw - indentation, pdf.report_line_height, content, align='R',
-                           new_x=fpdf.XPos.LMARGIN, new_y=fpdf.YPos.NEXT)
+        # Without the shaping engine of fpdf2 (uharfbuzz, not packaged) the
+        # characters are written in the order they are stored, the one they
+        # are read in: a line with characters written from right to left is
+        # wrapped, and each of its rows is put in the order it is displayed
+        # in (Unicode bidirectional algorithm)
+        if any(unicodedata.bidirectional(char) in ('R', 'AL') for char in content):
+            paragraph = BidiParagraph(content)
+            rtl = paragraph.base_embedding_level == 1
+            width = pdf.epw - indentation
+
+            for row in pdf.multi_cell(width, pdf.report_line_height, content,
+                                      dry_run=True, output=MethodReturnValue.LINES):
+                pdf.set_x(pdf.l_margin if rtl else pdf.l_margin + indentation)
+                pdf.cell(width, pdf.report_line_height,
+                         BidiParagraph(row, paragraph.base_direction).get_reordered_string(),
+                         align='R' if rtl else 'L',
+                         new_x=fpdf.XPos.LMARGIN, new_y=fpdf.YPos.NEXT)
         else:
             pdf.set_x(pdf.l_margin + indentation)
             pdf.multi_cell(0, pdf.report_line_height, content, align='L',
