@@ -15,7 +15,7 @@ import globaleaks.handlers.auth.token
 from globaleaks.handlers.base import connection_check, BaseHandler
 from globaleaks.models import InternalTip, User
 from globaleaks.models.config import ConfigFactory
-from globaleaks.orm import db_log, transact, tw
+from globaleaks.orm import db_log, db_write_lock, transact, tw
 from globaleaks.rekeying import db_pq_user_key, db_rekey_user, db_rekey_whistleblower, \
     enqueue_user, enqueue_whistleblower
 from globaleaks.rest import errors, requests
@@ -362,6 +362,12 @@ def login(session, tid, username, password, authcode, client_using_tor, client_i
     :param derived: The key derived before the transaction (see legacy_calculate_key_and_hash)
     :return: Returns a user session in case of success
     """
+    # The user is read under the lock: a change of the user committed
+    # meanwhile (e.g. disabling it, setting its password) revokes its
+    # sessions before its commit, and the session opened here from what was
+    # read before it would remain
+    db_write_lock(session)
+
     user = db_get_login_user(session, tid, username)
 
     if not user:

@@ -49,6 +49,32 @@ class TestSessionRevocationOnUpdate(helpers.TestInstanceHandler):
         self.assertFalse(any(s.user_id == data['id'] for s in Sessions.values()))
 
     @inlineCallbacks
+    def test_update_revokes_the_session_of_a_login_holding_the_lock(self):
+        # A login holding the lock gives its session before the update can
+        # write: the update waits for it and revokes the session after
+        data = self.get_dummy_request()
+        data = yield self._test_desc['create'](1, self.session, data, 'en')
+
+        for k, v in self._test_desc['data'].items():
+            data[k] = v
+
+        db_write_lock = user.db_write_lock
+        logins = []
+
+        def login_meanwhile(session):
+            Sessions.new(1, data['id'], 1, 'receiver')
+            logins.append(data['id'])
+            db_write_lock(session)
+
+        self.patch(user, 'db_write_lock', login_meanwhile)
+
+        handler = self.request(data, role='admin')
+        yield handler.put(data['id'])
+
+        self.assertEqual(logins, [data['id']])
+        self.assertFalse(any(s.user_id == data['id'] for s in Sessions.values()))
+
+    @inlineCallbacks
     def test_update_preserves_operator_own_session(self):
         data = self.get_dummy_request()
         data = yield self._test_desc['create'](1, self.session, data, 'en')
