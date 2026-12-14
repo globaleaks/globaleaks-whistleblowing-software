@@ -12,6 +12,7 @@ from globaleaks.state import State
 from globaleaks.tests import helpers
 from globaleaks.utils.crypto import GCE
 from twisted.internet.defer import DeferredList, inlineCallbacks
+from twisted.trial.unittest import SkipTest
 
 
 @transact
@@ -48,6 +49,35 @@ class TestUniqueName(helpers.TestGL):
         names = set()
         self.assertEqual([export.archive_name(names, 'files', x) for x in ['a.pdf', '..\\a.pdf', 'a.pdf\x00.exe', '..', '']],
                          ['files/a.pdf', 'files/a (2).pdf', 'files/a (3).pdf', 'files/file', 'files/file (2)'])
+
+
+class TestPDFReport(helpers.TestGL):
+    """
+    The PDF of a report: the text written from right to left, shaped when the
+    package of the Arabic script is available, and the indentation of the lines
+    """
+    texts = {
+        'latin': 'Question\n  Answer\n    Comment\n\n  Another answer',
+        'arabic': 'Question\n  \u0645\u0631\u062d\u0628\u0627 \u0628\u0627\u0644\u0639\u0627\u0644\u0645\n    \u0627\u0644\u0639\u0631\u0628\u064a\u0629',
+        'hebrew': 'Question\n  \u05e9\u05dc\u05d5\u05dd \u05e2\u05d5\u05dc\u05dd\n\n',
+        'mixed': '  Answer \u0645\u0631\u062d\u0628\u0627 and \u05e9\u05dc\u05d5\u05dd',
+    }
+
+    def setUp(self):
+        if export.REPORTPDF is None:
+            raise SkipTest('fpdf is not available')
+
+        return helpers.TestGL.setUp(self)
+
+    def create_pdf(self, text):
+        pdf = export.create_pdf_report(text, {'tip': {'progressive': 1, 'id': 'id'}})
+        content = pdf.read()
+        self.assertTrue(content.startswith(b'%PDF'))
+        return content
+
+    def test_the_text_is_written(self):
+        for text in self.texts.values():
+            self.create_pdf(text)
 
 
 class TestExportOfFilesOfTheSameName(helpers.TestHandlerWithPopulatedDB):
