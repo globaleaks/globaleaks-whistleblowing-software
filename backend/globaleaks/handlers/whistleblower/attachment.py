@@ -52,7 +52,7 @@ def _register_ifile_on_db(session, tid, internaltip_id, uploaded_file, tip_keys=
 
     session.add(new_file)
 
-    db_log(session, tid=tid, type='whistleblower_upload_file', user_id=internaltip_id, object_id=new_file.id, data={'internaltip_id': internaltip_id})
+    db_log(session, tid=tid, type='whistleblower_upload_file', user_id=internaltip_id, object_id=internaltip_id, data={'file_id': new_file.id})
 
     return serializers.serialize_ifile(session, new_file)
 

@@ -342,7 +342,7 @@ class WhistleblowerFileDownload(BaseHandler):
         if db_file_is_masked(session, ifile.internaltip_id, ifile.id):
             raise errors.ForbiddenOperation
 
-        db_log(session, tid=tid, type='whistleblower_access_file', user_id=user_id, object_id=ifile.id, data={'internaltip_id': ifile.internaltip_id})
+        db_log(session, tid=tid, type='whistleblower_access_file', user_id=user_id, object_id=ifile.internaltip_id, data={'file_id': ifile.id})
 
         return ifile.name, ifile.id, itip.crypto_tip_prv_key
 
@@ -397,7 +397,7 @@ class ReceiverFileDownload(BaseHandler):
         if rfile.access_date == datetime_null():
             rfile.access_date = datetime_now()
 
-        db_log(session, tid=tid, type='whistleblower_access_file', user_id=self.session.user_id, object_id=rfile.id, data={'internaltip_id': rfile.internaltip_id})
+        db_log(session, tid=tid, type='whistleblower_access_file', user_id=self.session.user_id, object_id=rfile.internaltip_id, data={'file_id': rfile.id})
 
         return rfile.name, rfile.id, wbtip.crypto_tip_prv_key
 
