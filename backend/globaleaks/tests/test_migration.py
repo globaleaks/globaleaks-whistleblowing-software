@@ -74,7 +74,31 @@ class TestMigrationRoutines(unittest.TestCase):
         self._execute("UPDATE user SET crypto_escrow_bkp2_key = 'key' WHERE tid = 1")
         self.assertTrue(self._execute("SELECT count(*) FROM user WHERE tid = 1 AND crypto_escrow_bkp2_key = 'key'")[0][0])
 
+        # Entries about a file and a comment of a report, as written by the previous versions: under
+        # the file or the comment, naming the report in the data or, the oldest, not at all
+        wbfile_id, file_itip_id = self._execute("SELECT wf.id, f.internaltip_id FROM whistleblowerfile wf "
+                                                "JOIN internalfile f ON wf.internalfile_id = f.id LIMIT 1")[0]
+        ifile_id = self._execute("SELECT id FROM internalfile WHERE internaltip_id = '%s' LIMIT 1" % file_itip_id)[0][0]
+        comment_id, comment_itip_id = self._execute("SELECT id, internaltip_id FROM comment LIMIT 1")[0]
+
+        self.report_logs = {
+            'access_file': (wbfile_id, json.dumps({'internaltip_id': file_itip_id}), file_itip_id, 'file_id'),
+            'whistleblower_upload_file': (ifile_id, None, file_itip_id, 'file_id'),
+            'add_comment': (comment_id, json.dumps({'internaltip_id': comment_itip_id}), comment_itip_id, 'comment_id')
+        }
+
+        for log_type, (object_id, data, _, _) in self.report_logs.items():
+            connection = sqlite3.connect(os.path.join(Settings.working_path, 'globaleaks.db'))
+            connection.execute("INSERT INTO auditlog (tid, date, type, user_id, object_id, data) "
+                               "VALUES (1, '2026-01-01 00:00:00', ?, 'user', ?, ?)", (log_type, object_id, data))
+            connection.commit()
+            connection.close()
+
     def postconditions_68(self):
+        # The site with no name takes the one of its organization, the others keep theirs
+        names = dict(self._execute("SELECT tid, value FROM config WHERE var_name = 'name' AND tid IN (2, 3)"))
+        self.assertEqual(names, {2: '"Platform A"', 3: '"Comune di Esempio"'})
+
         dbpath = os.path.join(Settings.working_path, 'globaleaks.db')
         with sqlite3.connect(dbpath) as conn:
             keys = dict(conn.execute("SELECT id, crypto_global_stat_prv_key FROM user WHERE id IN "
@@ -107,6 +131,16 @@ class TestMigrationRoutines(unittest.TestCase):
         self.assertNotIn('old_remporary_redaction', data)
 
         self.assertFalse(self._execute("SELECT count(*) FROM user WHERE tid = 1 AND crypto_escrow_bkp2_key != ''")[0][0])
+
+        # The entries about a file and a comment of a report name the report, and are encrypted with
+        # its key; what they are about is named in their data
+        for log_type, (object_id, _, itip_id, key) in self.report_logs.items():
+            entries = self._execute("SELECT object_id, crypto_key, data FROM auditlog WHERE type = '%s'" % log_type)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0][0], itip_id)
+            self.assertNotEqual(entries[0][1], 'log')
+            if not entries[0][1]:
+                self.assertEqual(json.loads(entries[0][2])[key], object_id)
 
 
     def preconditions_69(self):

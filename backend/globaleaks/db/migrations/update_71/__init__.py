@@ -573,6 +573,44 @@ class MigrationScript(MigrationBase):
                 data['old_temporary_redaction'] = data.pop('old_remporary_redaction')
                 entry.data = data
 
+    # The entries of the audit log about a file, a comment or a redaction of a report, and the key
+    # their data names it by
+    REPORT_LOG_OBJECTS = {
+        'upload_file': 'file_id',
+        'access_file': 'file_id',
+        'whistleblower_upload_file': 'file_id',
+        'whistleblower_access_file': 'file_id',
+        'add_comment': 'comment_id',
+        'whistleblower_add_comment': 'comment_id',
+        'update_redaction': 'redaction_id'
+    }
+
+    def migrate_report_logs(self):
+        """
+        Name the report as the object of the entries of the audit log about a file, a comment or a
+        redaction of it, and these in their data, that the entries of a report are found, and kept
+        by the cleaning, by its id; the entries of a redaction since deleted name no report and stay
+        """
+        m = self.model_to
+
+        reports = {}
+        for model in ('InternalFile', 'ReceiverFile', 'Comment', 'Redaction'):
+            reports.update(self.session_new.query(m[model].id, m[model].internaltip_id))
+
+        reports.update(self.session_new.query(m['WhistleblowerFile'].id, m['InternalFile'].internaltip_id)
+                                       .filter(m['WhistleblowerFile'].internalfile_id == m['InternalFile'].id))
+
+        audit_log = m['AuditLog']
+        for entry in self.session_new.query(audit_log).filter(audit_log.type.in_(list(self.REPORT_LOG_OBJECTS))):
+            data = dict(entry.data) if isinstance(entry.data, dict) else {}
+            itip_id = data.pop('internaltip_id', None) or reports.get(entry.object_id)
+            if not entry.object_id or not itip_id or itip_id == entry.object_id:
+                continue
+
+            data[self.REPORT_LOG_OBJECTS[entry.type]] = entry.object_id
+            entry.object_id = itip_id
+            entry.data = data
+
     def migrate_statistical_keys(self):
         """
         A site whose statistical key no analyst holds and the escrow does not keep forgets it: its
@@ -625,6 +663,9 @@ class MigrationScript(MigrationBase):
         self.migrate_additional_questionnaires()
 
         self.migrate_redaction_logs()
+
+        # Before the encryption of the entries, that takes the key of the report they name
+        self.migrate_report_logs()
 
         self.migrate_statistical_keys()
 

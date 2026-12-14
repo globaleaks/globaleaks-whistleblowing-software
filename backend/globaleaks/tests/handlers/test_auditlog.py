@@ -393,7 +393,8 @@ class TestLogKey(helpers.TestHandlerWithPopulatedDB):
 
         uploads = [e for e in logs if e['type'] == 'whistleblower_upload_file']
         self.assertTrue(uploads)
-        self.assertEqual({e['data']['internaltip_id'] for e in uploads}, {rtip_desc['id']})
+        self.assertEqual({e['object_id'] for e in uploads}, {rtip_desc['id']})
+        self.assertTrue(all('file_id' in e['data'] for e in uploads))
         self.assertFalse(any('encrypted_data' in e for e in logs))
 
     @inlineCallbacks

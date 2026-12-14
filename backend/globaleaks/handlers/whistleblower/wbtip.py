@@ -135,7 +135,7 @@ def _create_comment(session, tid, user_id, content, tip_keys=None):
 
     # The whistleblower is identified by the report it holds the session of,
     # as for any other action it performs on it
-    db_log(session, tid=tid, type='whistleblower_add_comment', user_id=itip.id, object_id=comment.id, data={'internaltip_id': itip.id})
+    db_log(session, tid=tid, type='whistleblower_add_comment', user_id=itip.id, object_id=itip.id, data={'comment_id': comment.id})
 
     ret = serializers.serialize_comment(session, comment)
     ret['content'] = content

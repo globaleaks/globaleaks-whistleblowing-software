@@ -11,7 +11,6 @@ import os
 
 from nacl.encoding import Base64Encoder
 from nacl.exceptions import CryptoError
-from sqlalchemy import or_
 from sqlalchemy.sql.expression import distinct, func
 
 from globaleaks import models
@@ -194,22 +193,14 @@ def db_check_log_key(session, tid):
 
 def db_get_log_internaltip(session, tid, entry):
     """
-    Return the report an entry pertains to, if any: the one its data names, or the one its object
-    is, or belongs to as a redaction
+    Return the report an entry pertains to, if any: the entries of a report name it as their
+    object, and what of it they are about (a file, a comment, a redaction) in their data
 
     :param session: An ORM session
     :param tid: A tenant ID
     :param entry: The entry
     """
-    itip_id = entry.data.get('internaltip_id') if isinstance(entry.data, dict) else None
-
-    if not itip_id and entry.object_id:
-        itip_id = entry.object_id
-        redaction = session.query(models.Redaction.internaltip_id) \
-                           .filter(models.Redaction.id == entry.object_id).one_or_none()
-        if redaction is not None:
-            itip_id = redaction[0]
-
+    itip_id = entry.object_id
     if not itip_id:
         return None
 
@@ -344,28 +335,10 @@ def db_get_report_audit_log(session, tid, itip_id):
     :param itip_id: The ID of the report
     :return: The serialized entries, most recent first
     """
-    internalfiles = session.query(models.InternalFile.id) \
-                           .filter(models.InternalFile.internaltip_id == itip_id)
-
-    objects = [
-        # An entry naming the report itself: how a deletion stays in the log once its object is gone
-        models.AuditLog.object_id == itip_id,
-        models.AuditLog.object_id.in_(internalfiles),
-        models.AuditLog.object_id.in_(
-            session.query(models.Comment.id)
-                   .filter(models.Comment.internaltip_id == itip_id)),
-        models.AuditLog.object_id.in_(
-            session.query(models.ReceiverFile.id)
-                   .filter(models.ReceiverFile.internaltip_id == itip_id)),
-        # A file of the report is delivered to each recipient through a row of
-        # its own, that the access to the file names
-        models.AuditLog.object_id.in_(
-            session.query(models.WhistleblowerFile.id)
-                   .filter(models.WhistleblowerFile.internalfile_id.in_(internalfiles)))
-    ]
-
+    # Every entry of a report names it as its object, also the ones about a
+    # file, a comment or a redaction of it: they stay once these are gone
     logs = session.query(models.AuditLog) \
-                  .filter(models.AuditLog.tid == tid, or_(*objects)) \
+                  .filter(models.AuditLog.tid == tid, models.AuditLog.object_id == itip_id) \
                   .order_by(models.AuditLog.date.desc())
 
     ret = []

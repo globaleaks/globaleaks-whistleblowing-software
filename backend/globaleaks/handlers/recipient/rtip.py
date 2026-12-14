@@ -1769,7 +1769,7 @@ def _create_comment(session, tid, user_id, itip_id, content, visibility='public'
     session.add(comment)
     session.flush()
 
-    db_log(session, tid=tid, type='add_comment', user_id=user_id, object_id=comment.id, data={'internaltip_id': itip.id})
+    db_log(session, tid=tid, type='add_comment', user_id=user_id, object_id=itip.id, data={'comment_id': comment.id})
 
     ret = serializers.serialize_comment(session, comment)
     ret['content'] = content

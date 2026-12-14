@@ -1083,7 +1083,7 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
 
         # A file attached to the report is tracked as one attached later on:
         # the log of the report names every file it is made of
-        db_log(session, tid=tid, type='whistleblower_upload_file', user_id=itip.id, object_id=new_file.id, data={'internaltip_id': itip.id})
+        db_log(session, tid=tid, type='whistleblower_upload_file', user_id=itip.id, object_id=itip.id, data={'file_id': new_file.id})
 
     for user in receivers:
         rtip = db_create_receivertip(session, user, itip, tip_keys.get(user.id, b''))
