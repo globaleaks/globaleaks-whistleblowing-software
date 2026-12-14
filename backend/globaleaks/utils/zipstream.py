@@ -309,7 +309,7 @@ class ZipStream:
             # rather than aborting the whole archive download.
             try:
                 if 'key' in f:
-                    with GCE.streaming_encryption_open('DECRYPT', f['key'], f['path']) as fo:
+                    with open_with_keys([f['key']] + f.get('fallback_keys', []), f['path']) as fo:
                         for data in self.zip_fo(fo, f['name']):
                             yield data
                 elif 'fo' in f:
@@ -325,6 +325,20 @@ class ZipStream:
                 log.err("Unable to add the file %s to the archive: %s", f.get('id', ''), e)
 
         yield self.archive_footer()
+
+
+def open_with_keys(keys, path):
+    """
+    Open for decryption a file encrypted for one of the keys given, tried in
+    order (e.g. the key of a report, then the key of the files of the
+    previous encryption models, see handlers.base.open_tip_file)
+    """
+    for i, key in enumerate(keys):
+        try:
+            return GCE.streaming_encryption_open('DECRYPT', key, path)
+        except Exception:
+            if i == len(keys) - 1:
+                raise
 
 
 class ZipStreamProducer:
