@@ -760,7 +760,23 @@ class BaseHandler:
         if self.session and file_id in self.session.uploaded_files:
             return
 
-        if file_id not in self.state.TempUploadFiles:
+        # The upload belongs to the session, and to the tenant, that started
+        # it: the identifier is chosen by the client, and the chunks of
+        # another session would be added to its file or attach it elsewhere
+        owner = (self.request.tid, self.session.id if self.session else None)
+
+        # (read without renewing its expiration, for a chunk to be refused)
+        f = dict.get(self.state.TempUploadFiles, file_id)
+        if f is not None and getattr(f, 'owner', None) != owner:
+            raise errors.ResourceNotFound
+
+        if f is None:
+            # An upload starts from its first chunk: any other one belongs to
+            # an upload whose file has expired, and acknowledged would let the
+            # client complete an upload of which nothing is kept
+            if chunk_number != 1:
+                raise errors.ResourceNotFound
+
             if self.session and self.session.role == 'whistleblower':
                 user_id = self.session.user_id.encode()
                 block = State.RateLimit.check(b"attachments_per_hour_per_report:" + user_id,
@@ -769,15 +785,9 @@ class BaseHandler:
                 if block:
                     raise errors.ForbiddenOperation()
 
-            # An upload starts from its first chunk: any other one belongs to
-            # an upload whose file has expired, and acknowledged would let the
-            # client complete an upload of which nothing is kept
-            if chunk_number != 1:
-                raise errors.ResourceNotFound
-
-            self.state.TempUploadFiles[file_id] = SecureTemporaryFile(Settings.tmp_path)
-
-        f = self.state.TempUploadFiles[file_id]
+            f = SecureTemporaryFile(Settings.tmp_path)
+            f.owner = owner
+            self.state.TempUploadFiles[file_id] = f
 
         # The file expires when no chunk is received for the timeout, however long the upload lasts
         self.state.TempUploadFiles.reset_timeout(f)

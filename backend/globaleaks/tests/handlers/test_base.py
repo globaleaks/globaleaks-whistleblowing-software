@@ -65,6 +65,25 @@ class TestBaseHandler(helpers.TestHandlerWithPopulatedDB):
         self.assertRaises(ResourceNotFound, handler.process_file_upload)
         self.assertNotIn('expired', self.state.TempUploadFiles)
 
+    def test_process_file_upload_refuses_the_chunks_of_another_session_or_tenant(self):
+        handler = self.request(role='whistleblower', handler_cls=BaseHandlerMock)
+        handler.request.args = self._upload_args(total_size=3, identifier=b'owned', total_chunks=b'3')
+        handler.process_file_upload()
+
+        f = self.state.TempUploadFiles['owned']
+
+        for role, tid in [('whistleblower', 1), (None, 1), (None, 2)]:
+            other = self.request(role=role, handler_cls=BaseHandlerMock)
+            other.request.tid = tid
+            other.request.args = self._upload_args(total_size=3, identifier=b'owned', chunk_number=b'2', total_chunks=b'3')
+            self.assertRaises(ResourceNotFound, other.process_file_upload)
+
+        self.assertEqual(f.written_chunks, 1)
+
+        handler.request.args = self._upload_args(total_size=3, identifier=b'owned', chunk_number=b'2', total_chunks=b'3')
+        handler.process_file_upload()
+        self.assertEqual(f.written_chunks, 2)
+
     def test_process_file_upload_renews_the_expiration_at_every_chunk(self):
         handler = self.request(handler_cls=BaseHandlerMock)
         handler.request.args = self._upload_args(total_size=2, identifier=b'renewed')
