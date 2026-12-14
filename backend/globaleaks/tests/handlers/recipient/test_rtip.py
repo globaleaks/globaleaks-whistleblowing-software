@@ -991,6 +991,30 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
             yield handler.post()
 
     @inlineCallbacks
+    def test_personal_comment_redacted_only_by_its_author(self):
+        # The redaction of a personal comment is listed to every recipient of
+        # the report: another one, who cannot read the comment, cannot change it
+        itip_id = (yield self.get_rtips())[0]['id']
+        author, other = self.dummyReceiver_1['id'], self.dummyReceiver_2['id']
+
+        comment = yield rtip.create_comment(1, author, itip_id, 'personal note', 'personal', helpers.USER_PRV_KEY)
+
+        body = {'internaltip_id': itip_id, 'reference_id': comment['id'], 'entry': '0',
+                'permanent_redaction': [], 'temporary_redaction': [{'start': 0, 'end': 7}]}
+        yield self.request(body, role='receiver', user_id=author).post()
+
+        # The redactions are listed with the report (here as the author reads it)
+        rtip_desc = [r for r in (yield self.get_rtips()) if r['id'] == itip_id][0]
+        redaction = [r for r in rtip_desc['redactions'] if r['reference_id'] == comment['id']][0]
+
+        for operation in ('redact', 'full-unmask'):
+            body = {'operation': operation, 'content_type': 'comment', 'internaltip_id': itip_id,
+                    'permanent_redaction': [{'start': 0, 'end': 7}] if operation == 'redact' else [],
+                    'temporary_redaction': [] if operation == 'redact' else [{'start': 0, 'end': 7}]}
+            handler = self.request(body, role='receiver', user_id=other)
+            yield self.assertFailure(handler.put(redaction['id']), errors.ForbiddenOperation)
+
+    @inlineCallbacks
     def test_redact_file(self):
         yield Delivery().run()
 

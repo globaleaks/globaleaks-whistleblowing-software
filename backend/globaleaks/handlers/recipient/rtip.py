@@ -1574,6 +1574,21 @@ def _update_redaction(session, tid, user_id, redaction_id, redaction_data, tip_d
     if not redaction or redaction.internaltip_id != itip.id:
         return
 
+    # A personal comment or file is read only by its author: the redactions of
+    # its content, listed with the others of the report, are changed only by
+    # the author, as they are created (see create_redaction)
+    if session.query(models.Comment.id) \
+              .filter(models.Comment.id == redaction.reference_id,
+                      models.Comment.internaltip_id == itip.id,
+                      models.Comment.visibility == 2,
+                      models.Comment.author_id != user_id).count() or \
+            session.query(models.ReceiverFile.id) \
+                   .filter(models.ReceiverFile.id == redaction.reference_id,
+                           models.ReceiverFile.internaltip_id == itip.id,
+                           models.ReceiverFile.visibility == 2,
+                           models.ReceiverFile.author_id != user_id).count():
+        raise errors.ForbiddenOperation
+
     content_type = db_get_redaction_type(session, itip, redaction, tip_data)
     if redaction_data['content_type'] != content_type:
         raise errors.InputValidationError
