@@ -1,5 +1,6 @@
-import time
 import struct
+import threading
+import time
 
 from globaleaks.utils.crypto import sha256
 from globaleaks.utils.lrucache import LRUCache
@@ -46,18 +47,27 @@ class RateLimit(LRUCache):
         # sent to a user).
         self.shared = {}
 
+        # Counted by the reactor and by the threads of the transactions (e.g.
+        # the password resets): two checks at once would take a single token
+        self.lock = threading.Lock()
+
     @staticmethod
     def is_shared(key: bytes) -> bool:
         return key.endswith(b'_per_system') or b'_per_tenant:' in key or b'_per_user:' in key
 
     def clear(self):
-        super().clear()
-        self.shared.clear()
+        with self.lock:
+            super().clear()
+            self.shared.clear()
 
     def check(self, key: bytes, limit: int, refill_interval: int) -> int:
         if not self.enabled:
             return 0
 
+        with self.lock:
+            return self._check(key, limit, refill_interval)
+
+    def _check(self, key: bytes, limit: int, refill_interval: int) -> int:
         store = self.shared if self.is_shared(key) else self
 
         hashed_key = sha256(self.seed + key)[:16]  # 16 bytes hash key
