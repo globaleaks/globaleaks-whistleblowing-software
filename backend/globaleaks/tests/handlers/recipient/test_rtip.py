@@ -1620,6 +1620,27 @@ class TestRedactionWithoutEncryption(helpers.TestHandlerWithPopulatedDB):
         self.assertEqual(contents[comment['id']], chr(0x2588) * 6 + ' comment')
 
 
+    @inlineCallbacks
+    def test_answer_masked_is_read_by_who_cannot_unmask_it(self):
+        # The answers of a report without a key, masked, are read by the
+        # recipients without the permission to unmask them and by the
+        # whistleblower with the mask
+        rtip_desc = (yield self.get_rtips())[0]
+
+        tip, _ = yield rtip.get_rtip(1, rtip_desc['receiver_id'], rtip_desc['id'], 'en')
+        answers = tip['questionnaires'][0]['answers']
+        field_id = next(k for k, v in answers.items()
+                        if isinstance(v, list) and v and isinstance(v[0].get('value'), str) and len(v[0]['value']) > 1)
+
+        yield self.add_redaction(rtip_desc['id'], field_id, [{'start': 0, 'end': 0}])
+
+        tip, _ = yield rtip.get_rtip(1, rtip_desc['receiver_id'], rtip_desc['id'], 'en')
+        value = tip['questionnaires'][0]['answers'][field_id][0]['value']
+
+        tip = yield rtip.redact_report('not-a-user', tip)
+        self.assertEqual(tip['questionnaires'][0]['answers'][field_id][0]['value'], chr(0x2591) + value[1:])
+
+
 class TestIdentityAccessRequestWithoutEncryption(helpers.TestHandlerWithPopulatedDB):
     _handler = rtip.IdentityAccessRequestsCollection
 
