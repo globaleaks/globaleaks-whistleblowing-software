@@ -102,8 +102,13 @@ def replace_file(session, tid, file_id, name):
 
 
 @transact
-def delete_file_if_existing(session, tid, id_or_name):
-    file_obj = db_get_file_by_id_or_name(session, tid, id_or_name)
+def delete_file_if_existing(session, tid, id_or_name, by_name_only=False):
+    if by_name_only:
+        file_obj = session.query(models.File) \
+                          .filter(models.File.tid == tid,
+                                  models.File.name == id_or_name).one_or_none()
+    else:
+        file_obj = db_get_file_by_id_or_name(session, tid, id_or_name)
 
     if not file_obj:
         return
@@ -204,7 +209,14 @@ class FileInstance(BaseHandler):
     def delete(self, name):
         self.permission_check(name)
 
-        yield delete_file_if_existing(self.request.tid, name)
+        # Without the permission to upload files a name in the form of a uuid4
+        # is allowed as the one of a picture (see permission_check): only the
+        # picture of a user or of a context is deleted, and never the custom
+        # file having that name as its id
+        if not self.session.has_permission('can_upload_files') and re.match(requests.uuid_regexp, name):
+            yield delete_file_if_existing(self.request.tid, name, True)
+        else:
+            yield delete_file_if_existing(self.request.tid, name)
 
 
 class FileCollection(BaseHandler):

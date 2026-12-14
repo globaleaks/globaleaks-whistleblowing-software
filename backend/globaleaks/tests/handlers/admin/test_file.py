@@ -129,6 +129,31 @@ class TestFileInstance(helpers.TestHandler):
         yield handler.delete(file_id)
 
 
+class TestFileInstancePictures(helpers.TestHandlerWithPopulatedDB):
+    _handler = file.FileInstance
+
+    def post_picture(self, tid, name):
+        handler = self.request({}, tid=tid, role='admin', attachment=self.get_dummy_attachment('file.png'))
+        return handler.post(name)
+
+    @inlineCallbacks
+    def test_delete_without_the_permission_to_upload_files_removes_only_pictures(self):
+        # The id of a custom file is a uuid4 as the name of a picture: an
+        # administrator not allowed to upload files deletes the pictures, and
+        # not the custom files by their id
+        handler = self.request({}, role='admin', permissions=permissions, attachment=self.get_dummy_attachment('file.txt'))
+        custom_id = yield handler.post('custom')
+
+        yield self.post_picture(1, self.dummyReceiver_1['id'])
+
+        handler = self.request({}, role='admin')
+        yield handler.delete(custom_id)
+        yield handler.delete(self.dummyReceiver_1['id'])
+
+        response = yield file.get_files(1)
+        self.assertEqual(response, [{'id': custom_id, 'name': 'file.txt'}])
+
+
 class TestFileCollection(helpers.TestHandler):
     _handler = file.FileCollection
 
