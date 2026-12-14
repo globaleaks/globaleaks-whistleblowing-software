@@ -5,6 +5,8 @@ import {PreferenceResolver} from '@app/shared/resolvers/preference.resolver';
 import {MaskService} from '@app/shared/services/mask.service';
 import {NgbModal} from '@ng-bootstrap/ng-bootstrap';
 import {RedactionData} from "@app/models/component-model/redaction";
+import {Observable} from 'rxjs';
+import {switchMap, tap} from 'rxjs/operators';
 
 import {FormsModule} from '@angular/forms';
 import {TranslatePipe} from '@ngx-translate/core';
@@ -41,6 +43,7 @@ export class RedactInformationComponent implements OnInit{
   can_unhide = false;
   can_delete = false;
   changed = false;
+  saving = false;
 
   cancel() {
     this.modalService.dismissAll();
@@ -122,6 +125,10 @@ export class RedactInformationComponent implements OnInit{
   }
 
   saveMasking() {
+    if (this.saving) {
+      return;
+    }
+
     const base = {
       internaltip_id: this.arg.tip.id,
       reference_id: this.arg.data.id,
@@ -140,20 +147,38 @@ export class RedactInformationComponent implements OnInit{
     const redact: RedactionData | null = prefs.can_redact_information && this.deleting.length ?
       {...base, operation: 'redact', permanent_redaction: this.deleting} : null;
 
+    let request: Observable<unknown>;
+
     if (mask && redact) {
-      const request = this.redaction ? this.httpService.requestUpdateRedaction(mask) : this.httpService.requestCreateRedaction(mask);
-      request.subscribe((redaction: RedactionData) => {
-        this.receiverTipService.updateRedaction({...redact, id: this.redaction ? this.redaction.id : redaction.id}, this.arg.tip.id);
-      });
+      const saveMask = this.redaction ? this.httpService.requestUpdateRedaction(mask) : this.httpService.requestCreateRedaction(mask);
+      request = saveMask.pipe(
+        tap((redaction: RedactionData) => {
+          // Saved, the hiding is not sent again if the deletion fails and is retried
+          this.redaction = {...this.redaction, id: this.redaction ? this.redaction.id : redaction.id};
+          this.temporary_redaction = hidden;
+        }),
+        switchMap(() => this.receiverTipService.updateRedaction({...redact, id: this.redaction.id}, this.arg.tip.id))
+      );
     } else if (redact) {
-      this.receiverTipService.updateRedaction(redact, this.arg.tip.id);
+      request = this.receiverTipService.updateRedaction(redact, this.arg.tip.id);
     } else if (mask && this.redaction) {
-      this.receiverTipService.updateRedaction(mask, this.arg.tip.id);
+      request = this.receiverTipService.updateRedaction(mask, this.arg.tip.id);
     } else if (mask) {
-      this.receiverTipService.newRedaction(mask, this.arg.tip.id);
+      request = this.receiverTipService.newRedaction(mask, this.arg.tip.id);
+    } else {
+      this.cancel();
+      return;
     }
 
-    this.cancel();
+    // The modal is closed only once saved: closed before, a failed request
+    // lost the content selected for hiding and deleting
+    this.saving = true;
+    request.subscribe({
+      next: () => this.cancel(),
+      error: () => {
+        this.saving = false;
+      }
+    });
   }
 
   private render(selection = true) {
