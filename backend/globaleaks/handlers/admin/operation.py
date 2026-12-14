@@ -117,31 +117,35 @@ def db_check_escrow_backup(user, user_cc):
         raise ValueError("The escrow backup does not match the key of the user")
 
 
-def db_get_tenants_with_escrow(session):
+def db_get_tenant_escrow_key(session, tid, user_session):
     """
-    Return the secondary tenants having the escrow enabled
+    Return the escrow key of a tenant held by the operator, verified against
+    the escrow public key of the tenant
     """
-    return [tid for tid, in session.query(models.Tenant.id).filter(models.Tenant.id != 1)
-            if ConfigFactory(session, tid).get_val('crypto_escrow_pub_key')]
+    crypto_escrow_prv_key = db_get_session_escrow_key(session, user_session)
+
+    if user_session.user_tid == 1 and tid != 1:
+        crypto_escrow_prv_key = GCE.asymmetric_decrypt_b64(crypto_escrow_prv_key, ConfigFactory(session, tid).get_val('crypto_escrow_prv_key'))
+
+    if not GCE.check_public_key(crypto_escrow_prv_key, ConfigFactory(session, tid).get_val('crypto_escrow_pub_key')):
+        raise ValueError("The escrow key does not match its public key")
+
+    return crypto_escrow_prv_key
 
 
-def db_check_escrow_key_kept(session, tid, user_session, user):
+def db_check_session_escrow_key(session, tid, user_session):
     """
-    Refuse to an operator of another tenant the revocation of the copy of the
-    escrow key of the last of its holders, unless the escrow key of the root
-    tenant holds it: the escrow key would be held by nobody
-
-    :param user: The holder whose copy is revoked or deleted
+    Verify that the operator still holds the escrow key of the tenant: the
+    flag of the session is set at login and is not updated when the escrow
+    key is later revoked to the operator, that otherwise could still revoke
+    it to the last of its holders. To be called under the write lock.
     """
-    if user_session.user_tid == tid or not user.crypto_escrow_prv_key:
-        return
+    if not user_session.ek:
+        raise errors.ForbiddenOperation
 
-    if ConfigFactory(session, tid).get_val('crypto_escrow_prv_key'):
-        return
-
-    if not session.query(models.User).filter(models.User.tid == tid,
-                                             models.User.id != user.id,
-                                             models.User.crypto_escrow_prv_key != '').count():
+    try:
+        db_get_tenant_escrow_key(session, tid, user_session)
+    except Exception:
         raise errors.ForbiddenOperation
 
 
@@ -235,9 +239,14 @@ def toggle_escrow(session, tid, user_session):
         if protected_users and user_session.user_id not in protected_users:
             raise errors.ForbiddenOperation
 
-        # Only an operator holding the escrow key (see rekeying.db_has_escrow_key) may disable it
-        if not user_session.ek:
-            raise errors.ForbiddenOperation
+        # Only an operator holding the escrow key may disable it
+        db_check_session_escrow_key(session, tid, user_session)
+
+        if tid == 1:
+            # The escrow key of the root tenant holds the escrow keys of the
+            # other tenants: it is disabled only after theirs
+            if db_get_tenants_with_escrow(session):
+                raise errors.ForbiddenOperation
 
         # The copies of the keys of the accounts and of the reports go with the escrow key
         for model in (models.User, models.InternalTip):
@@ -273,8 +282,10 @@ def toggle_user_escrow(session, tid, user_session, user_id):
     """
     db_write_lock(session)
 
-    if user_session.user_id == user_id or not user_session.ek:
+    if user_session.user_id == user_id:
         raise errors.InputValidationError('Auto revokation of keys prevented for security reasons')
+
+    db_check_session_escrow_key(session, tid, user_session)
 
     user = db_get_user(session, tid, user_id)
     if not user.crypto_pub_key:

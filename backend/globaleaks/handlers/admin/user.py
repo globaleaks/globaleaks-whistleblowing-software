@@ -6,7 +6,7 @@ from sqlalchemy import func
 from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
-from globaleaks.handlers.admin.operation import db_get_session_escrow_key, derive_tmp_key, set_tmp_key
+from globaleaks.handlers.admin.operation import db_check_session_escrow_key, db_get_session_escrow_key, derive_tmp_key, set_tmp_key
 from globaleaks.handlers.admin.user_profile import db_attach_user_to_profile_contexts, db_create_user_profile, db_enforce_administrable, db_enforce_assignable_profile, db_enforce_grantable, sync_permissions
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.support import db_reconcile_support_user_access, \
@@ -454,12 +454,12 @@ def db_delete_user(session, tid, user_session, user_id, check):
     if user_session.user_id == user_id:
         # Prevent users to delete themeselves
         raise errors.ForbiddenOperation
-    elif user.crypto_escrow_prv_key and not user_session.ek:
-        # Prevent users to delete privileged users when escrow keys could be invalidated
-        raise errors.ForbiddenOperation
     elif user.id in db_get_protected_users(session, tid):
         # Prevent deletion of protected users
         raise errors.ForbiddenOperation
+    elif user.crypto_escrow_prv_key:
+        # Prevent users to delete privileged users when escrow keys could be invalidated
+        db_check_session_escrow_key(session, tid, user_session)
 
     db_enforce_administrable(session, tid, user_session, user.permissions_list, [user.id])
 
