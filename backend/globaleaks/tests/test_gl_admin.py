@@ -18,7 +18,8 @@ from twisted.internet.defer import inlineCallbacks
 from twisted.trial import unittest
 
 from globaleaks import models
-from globaleaks.orm import transact
+from globaleaks.models.config import db_get_protected_users
+from globaleaks.orm import transact, tw
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
 from globaleaks.utils.crypto import GCE
@@ -161,6 +162,22 @@ class GLAdminRunner:
         gl_admin.reset_gl_cache = lambda: None
         gl_admin.args = argparse.Namespace(workdir=Settings.working_path, **kwargs)
         getattr(gl_admin, function)(gl_admin.args)
+
+
+class TestGLAdminProtectUser(GLAdminRunner, helpers.TestGLWithPopulatedDB):
+    @inlineCallbacks
+    def test_protect_user_without_the_row(self):
+        # The archived database lacks the row of the root tenant, as a
+        # database not yet updated at the startup
+        self.assertEqual((yield tw(lambda session: session.query(models.Config)
+                                                          .filter(models.Config.tid == 1,
+                                                                  models.Config.var_name == 'protected_users').count())), 0)
+
+        self.run_gl_admin('protect_user', tid=1, username='admin')
+        self.assertEqual((yield tw(db_get_protected_users, 1)), [self.dummyAdmin['id']])
+
+        self.run_gl_admin('unprotect_user', tid=1, username='admin')
+        self.assertEqual((yield tw(db_get_protected_users, 1)), [])
 
 
 class TestGLAdminHybridStatus(GLAdminRunner, helpers.TestGLWithPopulatedDB):

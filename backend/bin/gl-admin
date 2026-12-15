@@ -362,8 +362,9 @@ def set_user_protection(args, protect):
     else:
         protected = [u for u in protected if u != user_id]
 
-    c.execute("UPDATE config SET value=? WHERE tid=? AND var_name='protected_users';",
-              (json.dumps(protected), args.tid))
+    # The row may be missing (e.g. in a database not yet updated at the startup)
+    c.execute("INSERT OR REPLACE INTO config (tid, var_name, value, update_date) VALUES (?, 'protected_users', ?, '1970-01-01 00:00:00');",
+              (args.tid, json.dumps(protected)))
     conn.commit()
     conn.close()
 
