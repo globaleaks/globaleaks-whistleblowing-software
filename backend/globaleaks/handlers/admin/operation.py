@@ -15,7 +15,7 @@ from globaleaks.handlers.user import get_user
 from globaleaks.handlers.user.operation import decode_password_key, disable_2fa
 from globaleaks.models import Config, InternalTip, User
 from globaleaks.models.config import db_get_protected_users, db_set_config_variable, ConfigFactory, ConfigL10NFactory
-from globaleaks.orm import db_del, db_get, db_log, db_write_lock, transact, tw
+from globaleaks.orm import allow_key_change, db_del, db_get, db_log, db_write_lock, transact, tw
 from globaleaks.rekeying import db_pq_escrow_key
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
@@ -209,8 +209,9 @@ def toggle_escrow(session, tid, user_session):
 
         session.query(models.User).filter(models.User.tid == tid).update({'crypto_escrow_prv_key': ''}, synchronize_session=False)
 
-        config.set_val('crypto_escrow_pub_key', '')
-        config.set_val('crypto_escrow_prv_key', '')
+        with allow_key_change(session):
+            config.set_val('crypto_escrow_pub_key', '')
+            config.set_val('crypto_escrow_prv_key', '')
 
     db_log(session, tid=tid, type='toggle_escrow', user_id=user_session.user_id)
 

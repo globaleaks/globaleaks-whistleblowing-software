@@ -19,7 +19,7 @@ from twisted.trial import unittest
 
 from globaleaks import models
 from globaleaks.models.config import db_get_protected_users
-from globaleaks.orm import transact, tw
+from globaleaks.orm import allow_key_change, transact, tw
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
 from globaleaks.utils.crypto import GCE
@@ -200,7 +200,8 @@ class TestGLAdminHybridStatus(GLAdminRunner, helpers.TestGLWithPopulatedDB):
 
         @transact
         def set_legacy_key(session):
-            session.query(models.User).filter(models.User.id == self.dummyReceiver_1['id']).one().crypto_pub_key = legacy_pub_key.decode()
+            with allow_key_change(session):
+                session.query(models.User).filter(models.User.id == self.dummyReceiver_1['id']).one().crypto_pub_key = legacy_pub_key.decode()
 
         yield set_legacy_key()
 
@@ -220,8 +221,9 @@ class TestGLAdminHybridStatus(GLAdminRunner, helpers.TestGLWithPopulatedDB):
         # users of every tenant
         @transact
         def set_legacy_escrow_key(session):
-            session.query(models.Config).filter(models.Config.tid == 1,
-                                                models.Config.var_name == 'crypto_escrow_pub_key').one().value = legacy_pub_key.decode()
+            with allow_key_change(session):
+                session.query(models.Config).filter(models.Config.tid == 1,
+                                                    models.Config.var_name == 'crypto_escrow_pub_key').one().value = legacy_pub_key.decode()
 
         yield set_legacy_escrow_key()
 
@@ -230,8 +232,9 @@ class TestGLAdminHybridStatus(GLAdminRunner, helpers.TestGLWithPopulatedDB):
         # A tenant without escrow key has none to upgrade
         @transact
         def disable_escrow_key(session, tid):
-            session.query(models.Config).filter(models.Config.tid == tid,
-                                                models.Config.var_name == 'crypto_escrow_pub_key').one().value = ''
+            with allow_key_change(session):
+                session.query(models.Config).filter(models.Config.tid == tid,
+                                                    models.Config.var_name == 'crypto_escrow_pub_key').one().value = ''
 
         yield disable_escrow_key(1)
 

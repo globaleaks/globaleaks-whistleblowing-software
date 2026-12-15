@@ -21,7 +21,7 @@ from globaleaks.jobs.delivery import Delivery
 from globaleaks.jobs.rekeying import Rekeying
 from globaleaks.rest import errors
 from globaleaks.handlers.whistleblower import submission as submission_handler
-from globaleaks.orm import db_write_lock, get_session, transact
+from globaleaks.orm import allow_key_change, db_write_lock, get_session, transact
 from globaleaks.sessions import Sessions
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
@@ -227,11 +227,13 @@ class RekeyingTestCase(helpers.TestGLWithPopulatedDB):
 
     @transact
     def set_user_field(self, session, user_id, field, value):
-        setattr(session.query(models.User).filter(models.User.id == user_id).one(), field, value)
+        with allow_key_change(session):
+            setattr(session.query(models.User).filter(models.User.id == user_id).one(), field, value)
 
     @transact
     def set_config(self, session, tid, var_name, value):
-        models.config.ConfigFactory(session, tid).set_val(var_name, value)
+        with allow_key_change(session):
+            models.config.ConfigFactory(session, tid).set_val(var_name, value)
 
     @transact
     def set_legacy_wrapping(self, session, user_id, cc):
@@ -246,7 +248,8 @@ class RekeyingTestCase(helpers.TestGLWithPopulatedDB):
 
     @transact
     def set_itip_field(self, session, itip_id, field, value):
-        setattr(session.query(models.InternalTip).filter(models.InternalTip.id == itip_id).one(), field, value)
+        with allow_key_change(session):
+            setattr(session.query(models.InternalTip).filter(models.InternalTip.id == itip_id).one(), field, value)
 
     @inlineCallbacks
     def get_itip(self, itip_id):
@@ -280,8 +283,9 @@ class RekeyingTestCase(helpers.TestGLWithPopulatedDB):
         """
         escrow_prv_key, escrow_pub_key = helpers.GCE_orig_generate_keypair(pq=False)
         config = models.config.ConfigFactory(session, tid)
-        config.set_val('crypto_escrow_pub_key', escrow_pub_key.decode())
-        config.set_val('crypto_escrow_prv_key', GCE.asymmetric_encrypt_b64(helpers.ESCROW_PUB_KEY, escrow_prv_key))
+        with allow_key_change(session):
+            config.set_val('crypto_escrow_pub_key', escrow_pub_key.decode())
+            config.set_val('crypto_escrow_prv_key', GCE.asymmetric_encrypt_b64(helpers.ESCROW_PUB_KEY, escrow_prv_key))
 
         prv_key, pub_key = helpers.GCE_orig_generate_keypair(pq=False)
         user = models.User()
@@ -986,7 +990,8 @@ class TestRekeying(RekeyingTestCase):
         @transact
         def upgrade_root_escrow(session):
             escrow_prv_key = GCE.upgrade_private_key(helpers.ESCROW_PRV_KEY)
-            models.config.ConfigFactory(session, 1).set_val('crypto_escrow_pub_key', GCE.get_public_key(escrow_prv_key).decode())
+            with allow_key_change(session):
+                models.config.ConfigFactory(session, 1).set_val('crypto_escrow_pub_key', GCE.get_public_key(escrow_prv_key).decode())
 
         yield upgrade_root_escrow()
         self.assertTrue((yield rekeying.has_hybrid_keys()))
@@ -1460,9 +1465,10 @@ class TestReportsRekeying(RekeyingTestCase):
         def remove(session):
             session.query(models.ReceiverTip).filter(models.ReceiverTip.receiver_id == user_id).delete()
             user = session.query(models.User).filter(models.User.id == user_id).one()
-            for k in ('crypto_pub_key', 'crypto_prv_key', 'crypto_bkp_key', 'crypto_rec_key',
-                      'crypto_escrow_bkp1_key', 'crypto_escrow_bkp2_key', 'crypto_escrow_prv_key'):
-                setattr(user, k, '')
+            with allow_key_change(session):
+                for k in ('crypto_pub_key', 'crypto_prv_key', 'crypto_bkp_key', 'crypto_rec_key',
+                          'crypto_escrow_bkp1_key', 'crypto_escrow_bkp2_key', 'crypto_escrow_prv_key'):
+                    setattr(user, k, '')
 
         remove(session)
 

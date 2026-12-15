@@ -98,7 +98,7 @@ from sqlalchemy.orm import object_session
 
 from globaleaks import models
 from globaleaks.models.config import ConfigFactory
-from globaleaks.orm import db_write_lock, transact, transact_sync
+from globaleaks.orm import allow_key_change, db_write_lock, transact, transact_sync
 from globaleaks.settings import Settings
 from globaleaks.utils import crypto
 from globaleaks.utils.crypto import GCE
@@ -376,7 +376,8 @@ def _db_rekey_escrow_key(session, tid, escrow_prv_key):
     if tenant_copy is not None:
         config.set_val('crypto_escrow_prv_key', tenant_copy)
 
-    config.set_val('crypto_escrow_pub_key', new_pub_key)
+    with allow_key_change(session):
+        config.set_val('crypto_escrow_pub_key', new_pub_key)
 
     return new_prv_key
 
@@ -395,7 +396,8 @@ def db_rekey_escrow_key(session, tid, escrow_prv_key, holder):
 
     if _is_downgraded_public_key(escrow_prv_key, pub_key):
         log.err("The escrow public key of tenant %d has been downgraded: restored", tid)
-        config.set_val('crypto_escrow_pub_key', _str(GCE.get_public_key(escrow_prv_key)))
+        with allow_key_change(session):
+            config.set_val('crypto_escrow_pub_key', _str(GCE.get_public_key(escrow_prv_key)))
     elif not GCE.check_public_key(escrow_prv_key, pub_key):
         # The copies of the escrow key are not authenticated: a copy not
         # matching the public key is neither used nor upgraded
@@ -461,7 +463,8 @@ def _db_check_keys(obj, cc):
         pub_key = _str(GCE.get_public_key(cc))
         if obj.crypto_pub_key and _str(obj.crypto_pub_key) != pub_key:
             log.err("The public key of %s %s does not match its private key: restored", type(obj).__name__, obj.id)
-            obj.crypto_pub_key = pub_key
+            with allow_key_change(object_session(obj)):
+                obj.crypto_pub_key = pub_key
 
             _forget_idle(object_session(obj), obj.tid)
     elif is_current_key(obj.crypto_pub_key):
@@ -591,8 +594,9 @@ def db_rekey_user(session, tid, user, cc, key=None):
         log.err("Unable to perform the upgrade of the encryption of user %s: %s", user.id, e)
         return cc
 
-    for k, v in changes.items():
-        setattr(user, k, v)
+    with allow_key_change(session):
+        for k, v in changes.items():
+            setattr(user, k, v)
 
     if upgrade_pq:
         _forget_idle(session, tid)
@@ -636,7 +640,8 @@ def db_rekey_whistleblower(session, itip, cc, key):
     if upgrade_pq:
         # The upgrade, performed with the private key unlocked by the
         # receipt, replaces the public key
-        itip.crypto_pub_key = new_pub
+        with allow_key_change(session):
+            itip.crypto_pub_key = new_pub
 
         itip.crypto_tip_prv_key = crypto_tip_prv_key
 
@@ -979,7 +984,8 @@ def apply_tip_rekey(session, itip_id, prepared):
 
     if 'restored_pub_key' in prepared:
         log.err("The public key of tip %s has been downgraded: restored", itip.id)
-        itip.crypto_tip_pub_key = prepared['restored_pub_key']
+        with allow_key_change(session):
+            itip.crypto_tip_pub_key = prepared['restored_pub_key']
 
         _forget_idle(session, itip.tid)
         return
@@ -997,7 +1003,8 @@ def apply_tip_rekey(session, itip_id, prepared):
 
     # The upgrade, performed with the private key verified against the
     # public key, replaces the public key
-    itip.crypto_tip_pub_key = prepared['new_pub_key']
+    with allow_key_change(session):
+        itip.crypto_tip_pub_key = prepared['new_pub_key']
 
     # The content is upgraded in the same transaction of the key: a report
     # with an upgraded key always has its content in the content format

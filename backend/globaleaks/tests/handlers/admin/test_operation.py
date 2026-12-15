@@ -5,7 +5,7 @@ from globaleaks.handlers.admin.operation import AdminOperationHandler
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.jobs import delivery
 from globaleaks.models.config import ConfigFactory, db_get_config_variable
-from globaleaks.orm import transact, tw
+from globaleaks.orm import allow_key_change, transact, tw
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.tests import helpers
@@ -257,8 +257,9 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         # recovered: its escrow backup is missing, or the session of the
         # operator holds a key that no longer opens its escrow key
         def clear_escrow_backups(session):
-            session.query(models.User).filter(models.User.id == self.dummyReceiver_1['id']).update(
-                {'crypto_escrow_bkp1_key': '', 'crypto_escrow_bkp2_key': ''}, synchronize_session=False)
+            with allow_key_change(session):
+                session.query(models.User).filter(models.User.id == self.dummyReceiver_1['id']).update(
+                    {'crypto_escrow_bkp1_key': '', 'crypto_escrow_bkp2_key': ''}, synchronize_session=False)
 
         operations = [('set_user_password', {'user_id': self.dummyReceiver_1['id'], 'password': helpers.VALID_KEY}),
                       ('send_password_reset_email', {'value': self.dummyReceiver_1['id']})]
