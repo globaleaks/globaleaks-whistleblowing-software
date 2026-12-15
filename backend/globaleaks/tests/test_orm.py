@@ -10,7 +10,7 @@ from twisted.trial.unittest import SkipTest
 
 from globaleaks import models, orm
 from globaleaks.models import Tenant
-from globaleaks.orm import allow_audit_log_deletion, allow_key_change, db_write_lock, dispose_engines, get_db_uri, get_engine, get_session, transact
+from globaleaks.orm import allow_audit_log_deletion, allow_key_change, db_write_lock, dispose_engines, get_db_uri, get_engine, get_session, transact, tw
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
 from globaleaks.utils.crypto import GCE
@@ -236,6 +236,22 @@ class TestForbiddenWrites(helpers.TestGLWithPopulatedDB):
     @transact
     def count_audit_log(self, session, id):
         return session.query(models.AuditLog).filter(models.AuditLog.id == id).count()
+
+    @inlineCallbacks
+    def test_the_sequence_of_the_ids_is_not_written(self):
+        for sql in ["DELETE FROM sqlite_sequence WHERE name = 'tenant'",
+                    "UPDATE sqlite_sequence SET seq = 0 WHERE name = 'tenant'"]:
+            yield self.assertFailure(self.execute(sql), sqlalchemy.exc.DatabaseError)
+
+        # The ids still are assigned
+        def add_tenant(session):
+            tenant = Tenant()
+            session.add(tenant)
+            session.flush()
+            return tenant.id
+
+        first = yield tw(add_tenant)
+        self.assertEqual((yield tw(add_tenant)), first + 1)
 
     @inlineCallbacks
     def test_rows_are_not_replaced(self):

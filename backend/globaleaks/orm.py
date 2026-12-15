@@ -346,6 +346,13 @@ def get_engine(db_uri=None, foreign_keys=True, orm_lockdown=True, pooled=False):
         state = connection_record.info['gl'] = {'audit': False, 'ddl': False, 'lockdown': orm_lockdown, 'triggers': False}
 
         def authorizer_callback(action, table, column, sql_location, ignore):
+            # The sequence of the ids is maintained by SQLite alone, also
+            # when denied here: no trigger can be put on it, and the id of a
+            # deleted tenant would be given to a new one
+            if not state['ddl'] and table == 'sqlite_sequence' and \
+               action in [SQLITE_DELETE, SQLITE_INSERT, SQLITE_UPDATE]:
+                return sqlite3.SQLITE_DENY
+
             if state['ddl'] or \
                action in [SQLITE_DELETE,
                           SQLITE_INSERT,
