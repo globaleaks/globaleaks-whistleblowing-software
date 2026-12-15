@@ -1,4 +1,5 @@
 import functools
+import json
 import os
 import sqlalchemy
 import sqlite3
@@ -9,9 +10,10 @@ from twisted.trial.unittest import SkipTest
 
 from globaleaks import models, orm
 from globaleaks.models import Tenant
-from globaleaks.orm import allow_audit_log_deletion, db_write_lock, dispose_engines, get_db_uri, get_engine, get_session, transact
+from globaleaks.orm import allow_audit_log_deletion, allow_key_change, db_write_lock, dispose_engines, get_db_uri, get_engine, get_session, transact
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
+from globaleaks.utils.crypto import GCE
 
 
 class TransactMethods:
@@ -236,6 +238,43 @@ class TestForbiddenWrites(helpers.TestGLWithPopulatedDB):
         return session.query(models.AuditLog).filter(models.AuditLog.id == id).count()
 
     @inlineCallbacks
+    def test_rows_are_not_replaced(self):
+        user_ids = yield self.get_user_ids(2)
+
+        # The row of a user with another public key
+        columns = [c.name for c in models.User.__table__.c]
+        copy = "INSERT OR REPLACE INTO user (%s) SELECT %s FROM user WHERE id = :id" % \
+               (', '.join(columns), ', '.join("'other'" if c == 'crypto_pub_key' else c for c in columns))
+
+        for sql in [copy,
+                    # the user holding the username is deleted by the update
+                    "UPDATE OR REPLACE user SET username = (SELECT username FROM user WHERE id = :other) WHERE id = :id",
+                    "INSERT OR REPLACE INTO enabledlanguage (tid, name) VALUES (1, 'en')",
+                    "INSERT INTO enabledlanguage (tid, name) VALUES (1, 'en') ON CONFLICT DO NOTHING"]:
+            yield self.assertForbidden(sql, **({'id': user_ids[0]} if ':id' in sql else {}),
+                                       **({'other': user_ids[1]} if ':other' in sql else {}))
+
+        # The rows are inserted and deleted as ever
+        yield self.execute("INSERT INTO enabledlanguage (tid, name) VALUES (1, 'xx')")
+        yield self.execute("DELETE FROM enabledlanguage WHERE tid = 1 AND name = 'xx'")
+
+    @inlineCallbacks
+    def test_the_identity_of_the_rows_does_not_change(self):
+        user_ids = yield self.get_user_ids(2)
+
+        for sql in ["UPDATE user SET id = 'x' WHERE id = :id",
+                    "UPDATE user SET tid = 1 WHERE id = :id",
+                    "UPDATE config SET tid = 3 WHERE tid = 2 AND var_name = 'mode'",
+                    "UPDATE tenant SET id = 1000 WHERE id = 2"
+                    ]:
+            yield self.assertForbidden(sql, **({'id': user_ids[0]} if ':id' in sql else {}))
+
+        # The other columns, the keys that are not an id (e.g. the username) and
+        # the writes that change nothing are not refused
+        yield self.execute("UPDATE user SET name = 'x', username = 'renamed', id = id, tid = tid WHERE id = :id", id=user_ids[0])
+        yield self.execute("UPDATE config SET var_name = 'x' WHERE tid = 2 AND var_name = 'mode'")
+
+    @inlineCallbacks
     def test_audit_log(self):
         yield self.execute("INSERT INTO auditlog (id, tid, type, date) VALUES (1000000, 1, 'test', '2026-01-01 00:00:00')")
 
@@ -286,3 +325,47 @@ class TestForbiddenWrites(helpers.TestGLWithPopulatedDB):
         # The protected user goes away with its tenant
         helpers.set_protected_users(3, [(yield self.get_user_ids(3))[0]])
         yield self.execute("DELETE FROM tenant WHERE id = 3")
+
+    @inlineCallbacks
+    def test_public_keys_cannot_be_replaced(self):
+        prv_key, pub_key = helpers.GCE_orig_generate_keypair(pq=False)
+        upgraded_pub_key = GCE.get_public_key(GCE.upgrade_private_key(prv_key)).decode()
+        pub_key = pub_key.decode()
+        other_pub_key = helpers.GCE_orig_generate_keypair(pq=False)[1].decode()
+        other_upgraded_pub_key = helpers.GCE_orig_generate_keypair(pq=True)[1].decode()
+
+        user_id = self.dummyReceiver_1['id']
+        sql = "UPDATE user SET crypto_pub_key = :key WHERE id = :id"
+        yield self.execute_allowing(allow_key_change, sql, key='', id=user_id)
+
+        # A key is set, not even with the upgrade of the key: the composite
+        # key is freshly generated, the rekeying verifies it with the private key
+        yield self.execute(sql, key=pub_key, id=user_id)
+        for key in [other_pub_key, '', other_upgraded_pub_key, upgraded_pub_key]:
+            yield self.assertForbidden(sql, key=key, id=user_id)
+
+        yield self.execute_allowing(allow_key_change, sql, key=upgraded_pub_key, id=user_id)
+        for key in [pub_key, other_upgraded_pub_key]:
+            yield self.assertForbidden(sql, key=key, id=user_id)
+
+        yield self.execute_allowing(allow_key_change, sql, key=other_pub_key, id=user_id)
+
+    @inlineCallbacks
+    def test_escrow_public_key_cannot_be_replaced(self):
+        set_key = "UPDATE config SET value = :value WHERE tid = :tid AND var_name = 'crypto_escrow_pub_key'"
+        for tid in [1, 3]:
+            yield self.execute_allowing(allow_key_change, set_key, value=json.dumps('key'), tid=tid)
+
+        for sql in ["UPDATE config SET value = '\"other\"' WHERE tid = 1 AND var_name = 'crypto_escrow_pub_key'",
+                    "UPDATE config SET value = '\"\"' WHERE tid = 1 AND var_name = 'crypto_escrow_pub_key'",
+                    "UPDATE config SET var_name = 'x' WHERE tid = 1 AND var_name = 'crypto_escrow_pub_key'",
+                    "DELETE FROM config WHERE tid = 1 AND var_name = 'crypto_escrow_pub_key'",
+                    "INSERT OR REPLACE INTO config (tid, var_name, value, update_date) "
+                    "VALUES (1, 'crypto_escrow_pub_key', '\"other\"', '1970-01-01 00:00:00')"]:
+            yield self.assertForbidden(sql)
+
+        # The key of a tenant is removed with the tenant
+        yield self.execute("DELETE FROM tenant WHERE id = 3")
+
+        yield self.execute_allowing(allow_key_change, set_key, value=json.dumps(''), tid=1)
+        yield self.execute(set_key, value=json.dumps('new'), tid=1)

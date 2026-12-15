@@ -54,6 +54,40 @@ SQLITE_TRANSACTION=22
 SQLITE_UPDATE=23
 
 
+# The public keys: once set they are not changed, see may_change_key
+KEY_COLUMNS = {'internaltip': ['crypto_pub_key', 'crypto_tip_pub_key'],
+               'user': ['crypto_pub_key']}
+
+# The public keys stored in the config table
+KEY_CONFIG = ['crypto_escrow_pub_key']
+
+
+def may_change_key(state, old, new):
+    """
+    A public key can be set, but not replaced nor removed except within
+    allow_key_change: the upgrade of a key, freshly generated, is verified
+    with the private key by the rekeying
+    """
+    return not old or old == new or state['keys']
+
+
+def may_change_config_key(state, old_tid, old_name, old_value, new_tid, new_name, new_value):
+    """
+    The public keys stored in the config table are subject to may_change_key.
+
+    The new values are None for a deleted row.
+    """
+    moved = (old_tid, old_name) != (new_tid, new_name)
+    if not moved and old_value == new_value:
+        return True
+
+    if old_name in KEY_CONFIG:
+        new = '' if moved else json.loads(new_value)
+        return may_change_key(state, json.loads(old_value), new)
+
+    return True
+
+
 def parse_protected_users(value):
     """
     Return the ids in the protected_users variable of a tenant, read as
@@ -90,6 +124,15 @@ def _allow(session, permission):
             state[permission] = False
 
 
+def allow_key_change(session):
+    """
+    Allow the writes within the block to replace or remove public keys: to
+    be used only where the code verified the change (e.g. with the private
+    key)
+    """
+    return _allow(session, 'keys')
+
+
 def allow_audit_log_deletion(session):
     """
     Allow the writes within the block to delete rows of the audit log: to be
@@ -104,6 +147,35 @@ def _connection_state(connection):
     connections of the other engines (e.g. the ones of the migrations)
     """
     return connection.connection.info.get('gl')
+
+
+def _table_keys(dbapi_connection, table):
+    """
+    Return the columns of a table, the ones of its primary key and the sets
+    of columns identifying a row of it: its primary key and its unique
+    constraints
+
+    :param dbapi_connection: The connection, whose state allows the PRAGMAs
+    :param table: The name of the table
+    """
+    info = dbapi_connection.execute('PRAGMA main.table_info("%s")' % table).fetchall()
+    columns = [x[1] for x in info]
+    primary = [x[1] for x in sorted(info, key=lambda x: x[5]) if x[5]]
+    keys = [primary] if primary else []
+
+    for index in dbapi_connection.execute('PRAGMA main.index_list("%s")' % table).fetchall():
+        # a partial index does not identify every row
+        if index[2] and not index[4]:
+            key = [x[2] for x in dbapi_connection.execute('PRAGMA main.index_info("%s")' % index[1])]
+
+            # an index on an expression has no column to compare: no model has one
+            if None in key:
+                continue
+
+            if key not in keys:
+                keys.append(key)
+
+    return columns, primary, keys
 
 
 def _db_create_triggers(dbapi_connection, state):
@@ -149,11 +221,70 @@ def _db_create_triggers(dbapi_connection, state):
     trigger('config_protected_users_delete', 'DELETE', 'config',
             "OLD.var_name = 'protected_users' AND EXISTS (SELECT 1 FROM main.\"tenant\" WHERE id = OLD.tid)")
 
+    # Public keys: once set, the public key of a user or of a report
+    # (KEY_COLUMNS) and the escrow public key of a tenant (KEY_CONFIG) are not
+    # replaced nor removed by anyone. The code verifying a change with the
+    # private key (e.g. the upgrade of a key) allows it with allow_key_change.
+    for table, columns in KEY_COLUMNS.items():
+        for column in columns:
+            trigger('%s_%s_update' % (table, column), 'UPDATE', table,
+                    'OLD."%s" IS NOT NEW."%s" AND NOT gl_may_change_key(OLD."%s", NEW."%s")' %
+                    (column, column, column, column))
+
+    names = ', '.join("'%s'" % x for x in KEY_CONFIG)
+    trigger('config_key_update', 'UPDATE', 'config',
+            '(OLD.var_name IN (%s) OR NEW.var_name IN (%s)) AND '
+            'NOT gl_may_change_config_key(OLD.tid, OLD.var_name, OLD.value, NEW.tid, NEW.var_name, NEW.value)' % (names, names))
+    trigger('config_key_delete', 'DELETE', 'config',
+            'OLD.var_name IN (%s) AND EXISTS (SELECT 1 FROM main."tenant" WHERE id = OLD.tid) AND '
+            'NOT gl_may_change_config_key(OLD.tid, OLD.var_name, OLD.value, NULL, NULL, NULL)' % names)
+
     # The protected users themselves are deleted only with their tenant
     protected_users = "(SELECT value FROM main.\"config\" WHERE tid = OLD.tid AND var_name = 'protected_users')"
     trigger('user_protected_delete', 'DELETE', 'user',
             'gl_is_protected_user(OLD.id, %s) AND '
             'EXISTS (SELECT 1 FROM main."tenant" WHERE id = OLD.tid)' % protected_users)
+
+    # On every table:
+    #
+    # - the id of a row and its tenant (tid) never change, so that what refers
+    #   to a row by its id (e.g. the list of the protected users) and the
+    #   tenant owning it stay valid for as long as the row exists; the other
+    #   keys (e.g. the username, the name of a variable) may change;
+    #
+    # - no code of the application replaces a row (INSERT OR REPLACE, UPDATE OR
+    #   REPLACE, ON CONFLICT REPLACE): that deletes the row holding the same
+    #   key and puts the new one in its place, without any trigger of the
+    #   update firing (e.g. the ones of the public keys). The writes of a key
+    #   that another row already holds are refused, whatever the way the
+    #   statement resolves the conflict.
+    state['ddl'] = True
+    try:
+        for table in sorted(tables):
+            if table.startswith('sqlite_'):
+                continue
+
+            columns, primary, keys = _table_keys(dbapi_connection, table)
+            if not keys:
+                continue
+
+            def held(exclude_old):
+                return 'EXISTS (SELECT 1 FROM main."%s" WHERE %s(%s))' % \
+                    (table, 'rowid <> OLD.rowid AND ' if exclude_old else '',
+                     ' OR '.join('(%s)' % ' AND '.join('"%s" = NEW."%s"' % (c, c) for c in key) for key in keys))
+
+            def quoted(names):
+                return ', '.join('"%s"' % c for c in names)
+
+            immutable = [c for c in ['id', 'tid'] if c in columns]
+            if immutable:
+                trigger('%s_identity_update' % table, 'UPDATE OF %s' % quoted(immutable), table,
+                        ' OR '.join('OLD."%s" IS NOT NEW."%s"' % (c, c) for c in immutable))
+
+            trigger('%s_replace_insert' % table, 'INSERT', table, held(False))
+            trigger('%s_replace_update' % table, 'UPDATE OF %s' % quoted(sorted({c for key in keys for c in key})), table, held(True))
+    finally:
+        state['ddl'] = False
 
     state['ddl'] = True
     try:
@@ -171,7 +302,7 @@ def _session_after_begin(session, transaction, connection):
     if state is None:
         return
 
-    state['audit'] = False
+    state['audit'] = state['keys'] = False
 
     if RESTRICTED and state['lockdown'] and not state['triggers']:
         _db_create_triggers(connection.connection.dbapi_connection, state)
@@ -224,6 +355,8 @@ def get_engine(db_uri=None, foreign_keys=True, orm_lockdown=True, pooled=False):
                           SQLITE_UPDATE] or \
                (action == SQLITE_FUNCTION and column in ['count',
                                                          'gl_is_protected_user',
+                                                         'gl_may_change_config_key',
+                                                         'gl_may_change_key',
                                                          'gl_may_delete_audit_log',
                                                          'length',
                                                          'lower',
@@ -257,6 +390,10 @@ def get_engine(db_uri=None, foreign_keys=True, orm_lockdown=True, pooled=False):
         if orm_lockdown:
             conn.create_function('gl_may_delete_audit_log', 0,
                                  lambda: may_delete_audit_log(state))
+            conn.create_function('gl_may_change_key', 2,
+                                 lambda old, new: may_change_key(state, old, new))
+            conn.create_function('gl_may_change_config_key', 6,
+                                 lambda *args: may_change_config_key(state, *args))
             conn.create_function('gl_is_protected_user', 2,
                                  lambda user_id, protected_users: user_id in parse_protected_users(protected_users))
             conn.set_authorizer(authorizer_callback)

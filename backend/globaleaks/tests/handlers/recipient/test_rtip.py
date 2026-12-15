@@ -12,7 +12,7 @@ from globaleaks.handlers import base, custodian
 from globaleaks.handlers.recipient import rtip
 from globaleaks.handlers.whistleblower import wbtip
 from globaleaks.jobs.delivery import Delivery
-from globaleaks.orm import transact
+from globaleaks.orm import allow_key_change, transact
 from globaleaks.rest import errors
 from globaleaks.state import State
 from globaleaks.tests import helpers
@@ -1648,7 +1648,8 @@ class TestIdentityAccessRequestsCollection(helpers.TestHandlerWithPopulatedDB):
 
     @transact
     def remove_user_key(self, session, user_id):
-        session.query(models.User).filter(models.User.id == user_id).update({'crypto_pub_key': ''}, synchronize_session=False)
+        with allow_key_change(session):
+            session.query(models.User).filter(models.User.id == user_id).update({'crypto_pub_key': ''}, synchronize_session=False)
 
     @inlineCallbacks
     def test_request_is_addressed_to_the_custodians_having_a_key(self):
