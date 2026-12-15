@@ -13,7 +13,7 @@ from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.user import user_serialize_user
 from globaleaks.models.config import db_get_protected_users
 from globaleaks.orm import db_log, db_write_lock, transact
-from globaleaks.rekeying import db_pq_user_key
+from globaleaks.rekeying import db_has_escrow_key, db_pq_user_key
 from globaleaks.rest import requests
 from globaleaks.sessions import Sessions
 from globaleaks.state import State
@@ -203,7 +203,7 @@ def validate_password_reset(session, reset_token, recovery_key, auth_code, dpop_
                                 user.tid,
                                 user.role,
                                 prv_key,
-                                user.crypto_escrow_prv_key != '',
+                                db_has_escrow_key(session, user, prv_key),
                                 dpop_jkt=dpop_jkt)
 
     # The session is issued for the redirect login flow: the client is sent to
