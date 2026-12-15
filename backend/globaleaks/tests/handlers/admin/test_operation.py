@@ -263,6 +263,29 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         self.assertEqual((yield tw(db_get_config_variable, 1, 'crypto_escrow_pub_key')), '')
 
     @defer.inlineCallbacks
+    def test_admin_credentials_operations_require_the_escrow_key(self):
+        # An operator not holding the escrow key cannot set the password of a
+        # user having a key: also with the encryption disabled, as the user may
+        # still have a key
+        for encryption in [True, False]:
+            self.state.tenants[1].cache.encryption = encryption
+            handler = self.request({'operation': 'set_user_password',
+                                    'args': {'user_id': self.dummyReceiver_1['id'], 'password': helpers.VALID_KEY}},
+                                   role='admin', headers={'x-confirmation': helpers.VALID_CONFIRMATION})
+            handler.session.ek = False
+            yield self.assertFailure(handler.put(), errors.ForbiddenOperation)
+
+    @defer.inlineCallbacks
+    def test_password_reset_link_without_the_escrow_key(self):
+        # The link is sent also by an operator not holding the escrow key, to a
+        # user having a key: no temporary key is set and the user resets the
+        # password with the recovery key
+        handler = self.request({'operation': 'send_password_reset_email',
+                                'args': {'value': self.dummyReceiver_1['id']}}, role='admin')
+        handler.session.ek = False
+        yield handler.put()
+
+    @defer.inlineCallbacks
     def test_admin_credentials_operations_refused_without_a_recoverable_key(self):
         # Refused, and not failing, when the key of the user cannot be
         # recovered: its escrow backup is missing, or the session of the

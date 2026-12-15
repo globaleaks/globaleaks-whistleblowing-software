@@ -347,9 +347,9 @@ def db_set_user_password(session, tid, user_session, user_id, key):
         # Prevent password reset of protected users
         raise errors.ForbiddenOperation
 
-    # if encryption is enabled accept password changes only if the admin has access to escrow keys
+    # The user may have a key also with the encryption disabled: changed without recovering it, the key would be lost
     if user.crypto_pub_key and not user_session.ek:
-        return
+        raise errors.ForbiddenOperation
 
     key = decode_password_key(key)
 
@@ -415,6 +415,8 @@ def db_admin_generate_password_reset_token(session, tid, user_session, user_id, 
 
     token = db_generate_password_reset_token(session, user)
 
+    # Without the escrow key no temporary key is set: the user resets the
+    # password with the recovery key
     if user.crypto_pub_key and (user_cc or user_session.ek):
         set_tmp_key(session, user_session, user, token, user_cc)
 
