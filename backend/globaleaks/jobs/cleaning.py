@@ -10,7 +10,7 @@ from twisted.internet.threads import deferToThread
 from globaleaks import models
 from globaleaks.db import compact_db, db_get_tracked_attachments, db_get_tracked_files, db_refresh_tenant_cache
 from globaleaks.jobs.job import DailyJob
-from globaleaks.orm import db_del, db_log, transact, tw
+from globaleaks.orm import allow_audit_log_deletion, db_del, db_log, transact, tw
 from globaleaks.utils.fs import srm
 from globaleaks.utils.utility import datetime_never, datetime_now, is_expired
 
@@ -60,12 +60,13 @@ class Cleaning(DailyJob):
         db_del(session, models.Tenant, models.Tenant.id.in_(tids))
 
         # delete expired audit logs older than 5 years and not pertaining any report
-        db_del(session, models.AuditLog, (
-            models.AuditLog.date <= datetime_now() - timedelta(days=5 * 365),
-            # the logs pertaining no object (e.g. the logins) are compared
-            # with no report: NULL NOT IN (...) is never true
-            or_(models.AuditLog.object_id.is_(None), not_(models.AuditLog.object_id.in_(session.query(models.InternalTip.id))))
-        ))
+        with allow_audit_log_deletion(session):
+            db_del(session, models.AuditLog, (
+                models.AuditLog.date <= datetime_now() - timedelta(days=5 * 365),
+                # the logs pertaining no object (e.g. the logins) are compared
+                # with no report: NULL NOT IN (...) is never true
+                or_(models.AuditLog.object_id.is_(None), not_(models.AuditLog.object_id.in_(session.query(models.InternalTip.id))))
+            ))
 
         # delete expired change email tokens
         session.query(models.User) \

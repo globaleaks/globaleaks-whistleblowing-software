@@ -1,3 +1,4 @@
+import contextlib
 import functools
 import inspect
 import random
@@ -8,7 +9,7 @@ import time
 
 from sqlalchemy import __version__ as sqlalchemy_version, create_engine, event, text
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import NullPool, QueuePool
 
 from twisted.internet import reactor
@@ -37,6 +38,11 @@ _POOL_SIZE = 4
 # versions every session opens its own engine and connection
 POOLED = tuple(int(x) for x in sqlalchemy_version.split('.')[:2]) >= (1, 4)
 
+# The writes are verified by triggers with SQLAlchemy 2.0 and later, whose
+# pooled connections keep the triggers once installed, and with Python 3.12
+# and later, whose sqlite3 module sets the defensive mode of the connections
+RESTRICTED = int(sqlalchemy_version.split('.')[0]) >= 2 and sys.version_info >= (3, 12)
+
 
 SQLITE_DELETE=9
 SQLITE_FUNCTION=31
@@ -45,6 +51,98 @@ SQLITE_READ=20
 SQLITE_SELECT=21
 SQLITE_TRANSACTION=22
 SQLITE_UPDATE=23
+
+
+def may_delete_audit_log(state):
+    """
+    The audit log is never changed; its rows are deleted only within
+    allow_audit_log_deletion
+    """
+    return state['audit']
+
+
+@contextlib.contextmanager
+def _allow(session, permission):
+    session.flush()
+    state = _connection_state(session.connection())
+    if state is not None:
+        state[permission] = True
+
+    try:
+        yield
+        session.flush()
+    finally:
+        if state is not None:
+            state[permission] = False
+
+
+def allow_audit_log_deletion(session):
+    """
+    Allow the writes within the block to delete rows of the audit log: to be
+    used only by the job applying its data retention
+    """
+    return _allow(session, 'audit')
+
+
+def _connection_state(connection):
+    """
+    Return the state of a connection created by get_engine, None for the
+    connections of the other engines (e.g. the ones of the migrations)
+    """
+    return connection.connection.info.get('gl')
+
+
+def _db_create_triggers(dbapi_connection, state):
+    """
+    Install on the connection the TEMP triggers verifying the writes that no
+    code of the application is to perform: they are not stored in the
+    database and are installed once the tables exist.
+
+    Every trigger aborts the statement with 'Forbidden write'; the decisions
+    are taken by the functions registered on the connection (see get_engine)
+    on the permissions of the connection state.
+    """
+    tables = {x[0] for x in dbapi_connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if 'auditlog' not in tables:
+        return
+
+    statements = []
+    trigger_names = set()
+
+    def trigger(name, op, table, condition):
+        # IF NOT EXISTS would silently skip a trigger having the name of another one
+        assert name not in trigger_names, name
+        trigger_names.add(name)
+        statements.append('CREATE TEMP TRIGGER IF NOT EXISTS "gl_%s" BEFORE %s ON main."%s" '
+                          'WHEN %s BEGIN SELECT RAISE(ABORT, \'Forbidden write\'); END' %
+                          (name, op, table, condition))
+
+    # Audit log: its rows are never updated, and are deleted only by the job
+    # applying its data retention (allow_audit_log_deletion), also when
+    # replaced by INSERT OR REPLACE.
+    trigger('auditlog_immutable_update', 'UPDATE', 'auditlog', '1')
+    trigger('auditlog_immutable_delete', 'DELETE', 'auditlog', 'NOT gl_may_delete_audit_log()')
+
+    state['ddl'] = True
+    try:
+        for statement in statements:
+            dbapi_connection.execute(statement)
+    finally:
+        state['ddl'] = False
+
+    state['triggers'] = True
+
+
+@event.listens_for(Session, 'after_begin')
+def _session_after_begin(session, transaction, connection):
+    state = _connection_state(connection)
+    if state is None:
+        return
+
+    state['audit'] = False
+
+    if RESTRICTED and state['lockdown'] and not state['triggers']:
+        _db_create_triggers(connection.connection.dbapi_connection, state)
 
 
 def make_db_uri(db_file):
@@ -80,25 +178,29 @@ def get_engine(db_uri=None, foreign_keys=True, orm_lockdown=True, pooled=False):
 
     engine = create_engine(db_uri, connect_args=connect_args, echo=_ORM_DEBUG, **kwargs)
 
-    def authorizer_callback(action, table, column, sql_location, ignore):
-        if action in [SQLITE_DELETE,
-                      SQLITE_INSERT,
-                      SQLITE_READ,
-                      SQLITE_SELECT,
-                      SQLITE_TRANSACTION,
-                      SQLITE_UPDATE] or \
-           (action == SQLITE_FUNCTION and column in ['count',
-                                                     'length',
-                                                     'lower',
-                                                     'min',
-                                                     'max',
-                                                     'substr']):
-            return sqlite3.SQLITE_OK
-        else:
-            return sqlite3.SQLITE_DENY
-
     @event.listens_for(engine, "connect")
     def do_connect(conn, connection_record):
+        state = connection_record.info['gl'] = {'audit': False, 'ddl': False, 'lockdown': orm_lockdown, 'triggers': False}
+
+        def authorizer_callback(action, table, column, sql_location, ignore):
+            if state['ddl'] or \
+               action in [SQLITE_DELETE,
+                          SQLITE_INSERT,
+                          SQLITE_READ,
+                          SQLITE_SELECT,
+                          SQLITE_TRANSACTION,
+                          SQLITE_UPDATE] or \
+               (action == SQLITE_FUNCTION and column in ['count',
+                                                         'gl_may_delete_audit_log',
+                                                         'length',
+                                                         'lower',
+                                                         'min',
+                                                         'max',
+                                                         'substr']):
+                return sqlite3.SQLITE_OK
+            else:
+                return sqlite3.SQLITE_DENY
+
         conn.execute('PRAGMA journal_mode=DELETE')
         conn.execute('PRAGMA synchronous=FULL')
         conn.execute('PRAGMA cache_size=-32000')
@@ -107,6 +209,9 @@ def get_engine(db_uri=None, foreign_keys=True, orm_lockdown=True, pooled=False):
         conn.execute('PRAGMA temp_store=MEMORY')
         conn.execute('PRAGMA dqs_ddl=0')
         conn.execute('PRAGMA dqs_dml=0')
+
+        # The rows replaced by INSERT OR REPLACE fire the DELETE triggers
+        conn.execute('PRAGMA recursive_triggers=ON')
 
         if hasattr(conn, 'setconfig'):  # Python 3.12+
             conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
@@ -117,6 +222,8 @@ def get_engine(db_uri=None, foreign_keys=True, orm_lockdown=True, pooled=False):
             conn.execute('PRAGMA foreign_keys=ON')
 
         if orm_lockdown:
+            conn.create_function('gl_may_delete_audit_log', 0,
+                                 lambda: may_delete_audit_log(state))
             conn.set_authorizer(authorizer_callback)
 
     return engine
