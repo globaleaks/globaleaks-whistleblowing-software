@@ -269,9 +269,10 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         if not escrow:
             yield self._test_operation_handler('toggle_escrow')
 
-        handler = self.request({'operation': 'toggle_escrow', 'args': {}}, role='admin')
-        handler.session.ek = False
-        yield self.assertFailure(handler.put(), errors.ForbiddenOperation)
+        yield self.disable_the_escrow_of_the_secondary_tenants()
+        yield self._test_operation_handler('toggle_escrow')
+        copies = yield get_report_escrow_copies()
+        self.assertFalse(any(copies))
 
     @defer.inlineCallbacks
     def test_admin_toggle_escrow_requires_the_current_key(self):
@@ -295,7 +296,7 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         for encryption in [True, False]:
             self.state.tenants[1].cache.encryption = encryption
             handler = self.request({'operation': 'set_user_password',
-                                    'args': {'user_id': self.dummyReceiver_1['id'], 'password': helpers.VALID_KEY}},
+                                    'args': {'user_id': self.dummy_receiver_1['id'], 'password': helpers.VALID_KEY}},
                                    role='admin', headers={'x-confirmation': helpers.VALID_CONFIRMATION})
             handler.session.ek = False
             yield self.assertFailure(handler.put(), errors.ForbiddenOperation)
@@ -306,7 +307,7 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         # user having a key: no temporary key is set and the user resets the
         # password with the recovery key
         handler = self.request({'operation': 'send_password_reset_email',
-                                'args': {'value': self.dummyReceiver_1['id']}}, role='admin')
+                                'args': {'value': self.dummy_receiver_1['id']}}, role='admin')
         handler.session.ek = False
         yield handler.put()
 
@@ -398,8 +399,8 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         yield self.assertFailure(self._test_operation_handler('toggle_user_escrow', {'value': users[-1]}, tid=2),
                                  errors.ForbiddenOperation)
 
-        session = Sessions.new(2, self.dummyAdmin['id'], 1, 'admin', helpers.USER_PRV_KEY, True)
-        yield self.assertFailure(tw(admin_user.db_delete_user, 2, session, users[-1]), errors.ForbiddenOperation)
+        session = Sessions.new(2, self.dummy_admin['id'], 1, 'admin', 'admin', helpers.USER_PRV_KEY, True)
+        yield self.assertFailure(tw(admin_user.db_delete_user, 2, session, users[-1], None), errors.ForbiddenOperation)
 
         self.assertEqual((yield tw(holders)), users[-1:])
 

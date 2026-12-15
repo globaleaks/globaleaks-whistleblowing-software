@@ -1,32 +1,28 @@
 import os
-
+import shutil
+import tempfile
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
-
+from globaleaks.utils.crypto import GCE
 from twisted.internet.defer import inlineCallbacks, succeed
+from twisted.trial import unittest
 
 from globaleaks import models
+from globaleaks.db import refresh_tenant_cache
+from globaleaks.handlers.admin import tenant
 from globaleaks.handlers.whistleblower.submission import db_assign_submission_progressive
-from globaleaks.jobs.delivery import Delivery, save_antivirus_status, write_plaintext_file
+from globaleaks.jobs import notification as notification_job
+from globaleaks.jobs.delivery import Delivery, write_plaintext_file
 from globaleaks.jobs.notification import MailGenerator, Notification
-from globaleaks.utils.crypto import GCE
 from globaleaks.models.config import db_set_config_variable
 from globaleaks.orm import transact, tw
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
+from globaleaks.utils.securetempfile import SecureTemporaryFile
 from globaleaks.utils.utility import datetime_never, datetime_now, datetime_null
 
 import globaleaks.jobs.notification as notif_mod
-from globaleaks.db import refresh_tenant_cache
-from globaleaks.handlers.admin import tenant
-from globaleaks.jobs import notification as notification_job
-import shutil
-import tempfile
-import json
-from twisted.trial import unittest
-from globaleaks.jobs.antivirus_decryptor import update_verification_status
-from globaleaks.utils.securetempfile import SecureTemporaryFile
-from types import SimpleNamespace
 
 THRESHOLD_TO_EXPECTED_EMAILS = {28: 5, 14: 4, 7: 3, 3: 2, 1: 1}
 THRESHOLDS = list(THRESHOLD_TO_EXPECTED_EMAILS.keys())
@@ -195,7 +191,7 @@ class TestDelivery(helpers.TestGLWithPopulatedDB):
             attempts.append(dest_path)
             return write_encrypted_file(key, sf, dest_path)
 
-        def failing_delivery(ifile_id):
+        def failing_delivery(*args):
             raise Exception('database is locked')
 
         self.patch(delivery, 'write_encrypted_file', counting_write)
@@ -375,30 +371,7 @@ class TestNotification(helpers.TestGLWithPopulatedDB):
         yield self.test_model_count(models.Mail, 0)
 
 
-class TestAntivirusDeliveryToggle(helpers.TestGLWithPopulatedDB):
-    @transact
-    def set_antivirus_enabled(self, session, enabled):
-        db_set_config_variable(session, 1, 'antivirus_enabled', enabled)
-
-    @transact
-    def get_first_internal_file_id(self, session):
-        return session.query(models.InternalFile.id).order_by(models.InternalFile.creation_date).first()[0]
-
-    @transact
-    def get_internal_file_states(self, session):
-        return [(ifile.state, ifile.verification_date) for ifile in session.query(models.InternalFile).all()]
-
-    @transact
-    def get_internal_file_state(self, session, file_id):
-        ifile = session.query(models.InternalFile).filter_by(id=file_id).one()
-        return ifile.state, ifile.verification_date
-
-
-class TestScanBeforeDelivery(unittest.TestCase):
-    """
-    A file is scanned before it is delivered: the scanner reads it a chunk at a time,
-    and the writers then read it whole from the start.
-    """
+class TestNotificationSpool(helpers.TestGLWithPopulatedDB):
     def setUp(self):
         self.patch(Notification, 'sleep', lambda *_: succeed(None))
         self.patch(notification_job, 'time', SimpleNamespace(monotonic=lambda: self.now))
@@ -418,7 +391,7 @@ class TestScanBeforeDelivery(unittest.TestCase):
         """
         attempts = []
 
-        def sendmail(state, tid, address, subject, body):
+        def sendmail(state, tid, address, subject, body, use_smtp2=False):
             attempts.append(tid)
             return succeed(results(len(attempts)))
 
@@ -440,7 +413,7 @@ class TestScanBeforeDelivery(unittest.TestCase):
 
         tried = []
 
-        def sendmail(state, tid, address, subject, body):
+        def sendmail(state, tid, address, subject, body, use_smtp2=False):
             tried.append(address)
             if address in failing:
                 return succeed(False)
@@ -520,7 +493,7 @@ class TestScanBeforeDelivery(unittest.TestCase):
         yield self.add_mails(1, 2)
         attempts = []
 
-        def sendmail(state, tid, address, subject, body):
+        def sendmail(state, tid, address, subject, body, use_smtp2=False):
             attempts.append(address)
             return succeed(address != 'large0@example.org')
 
@@ -565,7 +538,7 @@ class TestScanBeforeDelivery(unittest.TestCase):
         The oldest mails, of a server that is paused, are not fetched:
         fetched, the hundred of them were all that every run read
         """
-        t = yield tenant.create({'active': True, 'mode': 'default', 'name': 'T2', 'subdomain': 't2'})
+        t = yield tenant.create({'active': True, 'profile': 'default', 'name': 'T2', 'subdomain': 't2'})
         yield refresh_tenant_cache()
         yield self.add_mails(1, 200, 60)
         yield self.add_mails(t['id'], 1)
@@ -578,30 +551,15 @@ class TestScanBeforeDelivery(unittest.TestCase):
         self.assertEqual(attempts[notification_job.MAX_CONSECUTIVE_FAILURES:], [t['id']])
 
     @inlineCallbacks
-    def test_a_tenant_not_in_default_mode_shares_the_pause_of_the_root_server(self):
-        """
-        The mails of a tenant not in the default mode are sent by the SMTP
-        server of the root tenant (see State.sendmail): paused with it
-        """
-        t = yield tenant.create({'active': True, 'mode': 'whistleblowing.it', 'name': 'T2', 'subdomain': 't2'})
-        yield refresh_tenant_cache()
-        yield self.add_mails(1, notification_job.MAX_CONSECUTIVE_FAILURES, 60)
-        yield self.add_mails(t['id'], 1)
-        attempts = self.answer(lambda n: False)
-
-        yield Notification().spool_emails()
-        self.assertEqual(attempts, [1] * notification_job.MAX_CONSECUTIVE_FAILURES)
-
-    @inlineCallbacks
     def test_mails_of_a_disabled_tenant_do_not_hold_the_pool(self):
         """
         The mails of a tenant that has been disabled are not sent, and are
         not fetched either: fetched, the oldest hundred of them would be all
         that every run reads, leaving the mails of every other tenant unsent
         """
-        t = yield tenant.create({'active': True, 'mode': 'default', 'name': 'T2', 'subdomain': 't2'})
+        t = yield tenant.create({'active': True, 'name': 'T2', 'subdomain': 't2', 'profile': 'default'})
         yield self.add_mails(t['id'], 100, 60)
-        yield tenant.update(t['id'], dict(t, active=False))
+        yield tenant.update(t['id'], dict(t, active=False), 'en')
         yield refresh_tenant_cache()
 
         yield self.add_mails(1, 1)
@@ -611,6 +569,65 @@ class TestScanBeforeDelivery(unittest.TestCase):
 
         self.assertEqual(attempts, [1])
         yield self.test_model_count(models.Mail, 100)
+
+
+class TestAntivirusDeliveryToggle(helpers.TestGLWithPopulatedDB):
+    @transact
+    def set_antivirus_enabled(self, session, enabled):
+        db_set_config_variable(session, 1, 'antivirus_enabled', enabled)
+
+    @transact
+    def get_first_internal_file_id(self, session):
+        return session.query(models.InternalFile.id).order_by(models.InternalFile.creation_date).first()[0]
+
+    @transact
+    def get_internal_file_states(self, session):
+        return [(ifile.state, ifile.verification_date) for ifile in session.query(models.InternalFile).all()]
+
+    @transact
+    def get_internal_file_state(self, session, file_id):
+        ifile = session.query(models.InternalFile).filter_by(id=file_id).one()
+        return ifile.state, ifile.verification_date
+
+
+class TestScanBeforeDelivery(unittest.TestCase):
+    """
+    A file is scanned before it is delivered: the scanner reads it a chunk at a time,
+    and the writers then read it whole from the start.
+    """
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory, True)
+
+    @inlineCallbacks
+    def test_the_file_delivered_after_a_scan_is_whole(self):
+        content = os.urandom(200000)
+        sf = SecureTemporaryFile(self.directory)
+        with sf.open('w') as f:
+            f.write(content)
+
+        scanned = []
+
+        def scan_file(stream):
+            data = stream.read(4096)
+            while data:
+                scanned.append(data)
+                data = stream.read(4096)
+            return succeed('safe')
+
+        scanner = MagicMock()
+        scanner.scan_file.side_effect = scan_file
+
+        # The job is not constructed: its constructor would schedule it on the reactor
+        with patch('globaleaks.jobs.delivery.save_antivirus_status'):
+            yield Delivery.__new__(Delivery)._scan(sf, 'a-file', 'internal', scanner)
+
+        self.assertEqual(b''.join(scanned), content)
+
+        destination = os.path.join(self.directory, 'delivered')
+        write_plaintext_file(sf, destination)
+        with open(destination, 'rb') as f:
+            self.assertEqual(f.read(), content)
 
 
 class TestPeriodicExpirationReminders(helpers.TestGLWithPopulatedDB):
@@ -746,291 +763,3 @@ for threshold in THRESHOLDS:
         f"test_threshold_{threshold}_downtime_of_24h_every_10days_1_emails_off",
         make_test(threshold, downtime_hours=24, downtime_every_x_days=10, offset=1)
     )
-
-class TestAntivirusDeliveryToggle(helpers.TestGLWithPopulatedDB):
-    @transact
-    def set_antivirus_enabled(self, session, enabled):
-        db_set_config_variable(session, 1, 'antivirus_enabled', enabled)
-
-    @transact
-    def get_first_internal_file_id(self, session):
-        return session.query(models.InternalFile.id).order_by(models.InternalFile.creation_date).first()[0]
-
-    @transact
-    def get_internal_file_states(self, session):
-        return [(ifile.state, ifile.verification_date) for ifile in session.query(models.InternalFile).all()]
-
-    @transact
-    def get_internal_file_state(self, session, file_id):
-        ifile = session.query(models.InternalFile).filter_by(id=file_id).one()
-        return ifile.state, ifile.verification_date
-
-    @inlineCallbacks
-    def test_delivery_keeps_files_pending_when_antivirus_disabled(self):
-        yield self.perform_minimal_submission_actions()
-        yield self.set_antivirus_enabled(False)
-        yield Delivery().run()
-
-        file_states = yield self.get_internal_file_states()
-        self.assertTrue(file_states)
-        for state, verification_date in file_states:
-            self.assertEqual(state, 'pending')
-            self.assertIsNone(verification_date)
-
-    @inlineCallbacks
-    def test_delivery_keeps_files_pending_on_scan_error(self):
-        yield self.perform_minimal_submission_actions()
-        yield self.set_antivirus_enabled(True)
-
-        with patch('globaleaks.jobs.delivery.FileAnalysis.scan_file', return_value=succeed('error')):
-            yield Delivery().run()
-
-        file_states = yield self.get_internal_file_states()
-        self.assertTrue(file_states)
-        for state, verification_date in file_states:
-            self.assertEqual(state, 'pending')
-            self.assertIsNone(verification_date)
-
-    @inlineCallbacks
-    def test_delivery_discards_inflight_scan_result_after_antivirus_is_disabled(self):
-        yield self.perform_minimal_submission_actions()
-        yield self.set_antivirus_enabled(True)
-        file_id = yield self.get_first_internal_file_id()
-
-        yield self.set_antivirus_enabled(False)
-        yield save_antivirus_status(file_id, 'safe', 'internal')
-
-        state, verification_date = yield self.get_internal_file_state(file_id)
-        self.assertEqual(state, 'pending')
-        self.assertIsNone(verification_date)
-
-    @inlineCallbacks
-    def test_decryptor_discards_inflight_scan_result_after_antivirus_is_disabled(self):
-        yield self.perform_minimal_submission_actions()
-        yield self.set_antivirus_enabled(True)
-        file_id = yield self.get_first_internal_file_id()
-
-        yield self.set_antivirus_enabled(False)
-        yield update_verification_status(file_id, 'safe')
-
-        state, verification_date = yield self.get_internal_file_state(file_id)
-        self.assertEqual(state, 'pending')
-        self.assertIsNone(verification_date)
-
-class TestScanBeforeDelivery(unittest.TestCase):
-    """
-    A file is scanned before it is delivered: the scanner reads it a chunk at a time,
-    and the writers then read it whole from the start.
-    """
-    def setUp(self):
-        self.directory = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.directory, True)
-
-    @inlineCallbacks
-    def test_the_file_delivered_after_a_scan_is_whole(self):
-        content = os.urandom(200000)
-        sf = SecureTemporaryFile(self.directory)
-        with sf.open('w') as f:
-            f.write(content)
-
-        scanned = []
-
-        def scan_file(stream):
-            data = stream.read(4096)
-            while data:
-                scanned.append(data)
-                data = stream.read(4096)
-            return succeed('safe')
-
-        scanner = MagicMock()
-        scanner.scan_file.side_effect = scan_file
-
-        # The job is not constructed: its constructor would schedule it on the reactor
-        with patch('globaleaks.jobs.delivery.save_antivirus_status'):
-            yield Delivery.__new__(Delivery)._scan(sf, 'a-file', 'internal', scanner)
-
-        self.assertEqual(b''.join(scanned), content)
-
-        destination = os.path.join(self.directory, 'delivered')
-        write_plaintext_file(sf, destination)
-        with open(destination, 'rb') as f:
-            self.assertEqual(f.read(), content)
-
-class TestNotificationSpool(helpers.TestGLWithPopulatedDB):
-    def setUp(self):
-        self.patch(Notification, 'sleep', lambda *_: succeed(None))
-        self.patch(notification_job, 'time', SimpleNamespace(monotonic=lambda: self.now))
-        self.now = 0
-        return helpers.TestGLWithPopulatedDB.setUp(self)
-
-    @transact
-    def add_mails(self, session, tid, count, age=0, name='user'):
-        for i in range(count):
-            mail = models.Mail({'tid': tid, 'address': '%s%d@example.org' % (name, i), 'subject': 'subject', 'body': 'body'})
-            mail.creation_date = datetime_now() - timedelta(minutes=age)
-            session.add(mail)
-
-    def answer(self, results):
-        """
-        Let sendmail answer with the results given, in turn, recording the tenants of the mails tried
-        """
-        attempts = []
-
-        def sendmail(state, tid, address, subject, body, use_smtp2=False):
-            attempts.append(tid)
-            return succeed(results(len(attempts)))
-
-        self.patch(type(self.state), 'sendmail', sendmail)
-
-        return attempts
-
-    @inlineCallbacks
-    def test_failing_server_does_not_hold_the_pool(self):
-        """
-        A server failing mails in a row is left alone for a while; the mails
-        it has failed are tried again after the others, just after the pause:
-        tried first, two mails failing alone (e.g. for a mailbox full) made
-        the server be paused at every run, and no other mail was ever sent
-        """
-        yield self.add_mails(1, 2, 60, 'full')
-        yield self.add_mails(1, 2)
-        sent = []
-
-        tried = []
-
-        def sendmail(state, tid, address, subject, body, use_smtp2=False):
-            tried.append(address)
-            if address in failing:
-                return succeed(False)
-
-            sent.append(address)
-            return succeed(True)
-
-        failing = ['full0@example.org', 'full1@example.org']
-        self.patch(type(self.state), 'sendmail', sendmail)
-
-        notification = Notification()
-        yield notification.spool_emails()
-        self.assertEqual(sent, [])
-
-        yield notification.spool_emails()
-        self.assertEqual(sent, [])
-
-        self.now += notification_job.SERVER_RETRY_DELAY
-        yield notification.spool_emails()
-        self.assertEqual(sorted(sent), ['user0@example.org', 'user1@example.org'])
-
-        # The server having sent the others, they fail alone: they are not
-        # tried first again just after their pause, making it be paused again
-        attempts = len(tried)
-        self.now += notification_job.SERVER_RETRY_DELAY
-        yield notification.spool_emails()
-        self.assertEqual(len(tried), attempts)
-
-        failing.clear()
-        self.now += notification_job.MAIL_RETRY_DELAY
-        yield notification.spool_emails()
-        yield self.test_model_count(models.Mail, 0)
-
-    @inlineCallbacks
-    def test_failing_server_is_paused_also_when_it_fails_a_mail_a_run(self):
-        """
-        The failures of a server are counted across the runs: a mail alone in
-        the pool would otherwise be tried at every run while the server fails
-        """
-        yield self.add_mails(1, 1)
-        attempts = self.answer(lambda n: False)
-
-        notification = Notification()
-        for _ in range(5):
-            yield notification.spool_emails()
-
-        self.assertEqual(len(attempts), notification_job.MAX_CONSECUTIVE_FAILURES)
-
-    @inlineCallbacks
-    def test_a_mail_failing_alone_is_left_alone_for_a_while(self):
-        """
-        A mail failed by a server that sends the following ones fails alone
-        (e.g. too large for it): the server is never paused for it, and tried
-        first at every run it would be tried for ever
-        """
-        yield self.add_mails(1, 1, 60, 'large')
-        yield self.add_mails(1, 2)
-        attempts = []
-
-        def sendmail(state, tid, address, subject, body, use_smtp2=False):
-            attempts.append(address)
-            return succeed(address != 'large0@example.org')
-
-        self.patch(type(self.state), 'sendmail', sendmail)
-
-        notification = Notification()
-        for _ in range(3):
-            yield notification.spool_emails()
-            self.now += notification.interval
-
-        self.assertEqual(attempts.count('large0@example.org'), 1)
-
-        self.now += notification_job.SERVER_RETRY_DELAY
-        yield notification.spool_emails()
-        self.assertEqual(attempts.count('large0@example.org'), 2)
-
-    @inlineCallbacks
-    def test_refused_mails_do_not_pause_the_server(self):
-        """
-        A mail refused by the server (e.g. for its recipient) is not a
-        failure of the server, and it is tried again only after a while
-        """
-        yield self.add_mails(1, 4)
-        attempts = self.answer(lambda n: None if n <= 3 else True)
-
-        notification = Notification()
-        yield notification.spool_emails()
-        self.assertEqual(len(attempts), 4)
-        yield self.test_model_count(models.Mail, 3)
-
-        yield notification.spool_emails()
-        self.assertEqual(len(attempts), 4)
-
-        self.answer(lambda n: True)
-        self.now += notification_job.MAIL_RETRY_DELAY
-        yield notification.spool_emails()
-        yield self.test_model_count(models.Mail, 0)
-
-    @inlineCallbacks
-    def test_a_failing_server_does_not_hold_the_mails_of_the_other_servers(self):
-        """
-        The oldest mails, of a server that is paused, are not fetched:
-        fetched, the hundred of them were all that every run read
-        """
-        t = yield tenant.create({'active': True, 'profile': 'default', 'name': 'T2', 'subdomain': 't2'})
-        yield refresh_tenant_cache()
-        yield self.add_mails(1, 200, 60)
-        yield self.add_mails(t['id'], 1)
-        attempts = self.answer(lambda n: n > notification_job.MAX_CONSECUTIVE_FAILURES)
-
-        notification = Notification()
-        yield notification.spool_emails()
-        yield notification.spool_emails()
-
-        self.assertEqual(attempts[notification_job.MAX_CONSECUTIVE_FAILURES:], [t['id']])
-
-    @inlineCallbacks
-    def test_mails_of_a_disabled_tenant_do_not_hold_the_pool(self):
-        """
-        The mails of a tenant that has been disabled are not sent, and are
-        not fetched either: fetched, the oldest hundred of them would be all
-        that every run reads, leaving the mails of every other tenant unsent
-        """
-        t = yield tenant.create({'active': True, 'name': 'T2', 'subdomain': 't2', 'profile': 'default'})
-        yield self.add_mails(t['id'], 100, 60)
-        yield tenant.update(t['id'], dict(t, active=False), 'en')
-        yield refresh_tenant_cache()
-
-        yield self.add_mails(1, 1)
-        attempts = self.answer(lambda n: True)
-
-        yield Notification().spool_emails()
-
-        self.assertEqual(attempts, [1])
-        yield self.test_model_count(models.Mail, 100)

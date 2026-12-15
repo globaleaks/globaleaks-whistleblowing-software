@@ -36,6 +36,9 @@ from globaleaks.utils.utility import datetime_null, uuid4
 DEFAULT_PROFILE_ID = 1000001
 
 
+# The escrow keys of a tenant, stored in the config table, are not copied
+ESCROW_CONFIG = ['crypto_escrow_prv_key', 'crypto_escrow_pub_key']
+
 def db_initialize_tenant_submission_statuses(session, tid):
     """
     Transaction for initializing the submission statuses of a tenant

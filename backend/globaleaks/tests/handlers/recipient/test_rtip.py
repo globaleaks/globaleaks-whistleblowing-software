@@ -1891,7 +1891,7 @@ class TestRedactionWithoutEncryption(helpers.TestHandlerWithPopulatedDB):
         tip, _ = yield rtip.get_rtip(1, rtip_desc['receiver_id'], rtip_desc['id'], 'en')
         value = tip['questionnaires'][0]['answers'][field_id][0]['value']
 
-        tip = yield rtip.redact_report('not-a-user', tip)
+        tip = yield rtip.redact_report(SimpleNamespace(user_id='not-a-user'), tip)
         self.assertEqual(tip['questionnaires'][0]['answers'][field_id][0]['value'], chr(0x2591) + value[1:])
 
 

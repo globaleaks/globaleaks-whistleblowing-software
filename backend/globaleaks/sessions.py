@@ -244,14 +244,15 @@ class SessionsFactory(TempDict):
         """
         :param parent: The (hashed) id of the session from which the session is opened
         """
-        self.revoke(tid, user_id)
-        session = Session(tid, user_id, user_tid, user_username, user_role,
-                          cc, ek, roles, permissions, sk)
-        session.dpop_jkt = dpop_jkt
-        session.parent = parent
-        encrypted_session = session.encrypt()
-        self[encrypted_session.id] = encrypted_session
-        return session
+        with self.lock:
+            self.revoke(tid, user_id)
+            session = Session(tid, user_id, user_tid, user_username, user_role,
+                              cc, ek, roles, permissions, sk)
+            session.dpop_jkt = dpop_jkt
+            session.parent = parent
+            encrypted_session = session.encrypt()
+            self[encrypted_session.id] = encrypted_session
+            return session
 
     def update_cc(self, session_id, cc):
         """

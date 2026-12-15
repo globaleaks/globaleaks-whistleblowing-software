@@ -210,7 +210,9 @@ class RTipsInsertion(BaseHandler):
         # As for the reports of the reporting people (see SubmissionInstance),
         # the key of a receipt of a tenant in the legacy mode is derived on
         # the thread of the derivations and not on one of the transactions
-        receipt_keys = yield legacy_derive_receipt_keys(self.request.tid, request['receipt'])
+        receipt_keys = {}
+        if request['receipt']:
+            receipt_keys = yield legacy_derive_receipt_keys(self.request.tid, request['receipt'])
 
         return (yield create_inserted_report(self.request.tid, self.session, request,
                                              self.request.language, receipt_keys))

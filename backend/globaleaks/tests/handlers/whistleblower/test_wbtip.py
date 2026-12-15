@@ -1,7 +1,9 @@
 import sqlite3
 
 from sqlalchemy.exc import OperationalError
-from twisted.internet.defer import inlineCallbacks
+from twisted.internet import reactor
+from twisted.internet.defer import DeferredList, inlineCallbacks
+from twisted.internet.task import deferLater
 
 from globaleaks import models, orm, rekeying
 from globaleaks.handlers import auth

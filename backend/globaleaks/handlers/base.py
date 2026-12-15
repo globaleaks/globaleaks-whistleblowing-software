@@ -683,7 +683,7 @@ class BaseHandler:
         yield lock.acquire()
 
         try:
-            # The credentials verified meanwhile may have exhausted the
+            # The confirmations verified meanwhile may have exhausted the
             # budget and ended the session
             if self.session.id not in Sessions:
                 raise errors.InvalidAuthentication

@@ -1089,7 +1089,7 @@ class TestSubmissionServersideHashing(TestSubmission):
 
         self.patch(GCE, 'derive_key', staticmethod(record))
 
-        self.submission_desc = yield self.get_dummy_submission(self.dummyContext['id'])
+        self.submission_desc = yield self.get_dummy_submission(self.dummy_context['id'])
         self.submission_desc['receipt'] = '1234123412341234'
         yield self.request(self.submission_desc, role='whistleblower').post()
         self.assertTrue(threads)
@@ -1098,7 +1098,7 @@ class TestSubmissionServersideHashing(TestSubmission):
         # Beyond the derivations pending the submission waits for its turn,
         # not to be lost to the logins of others
         self.patch(auth, 'legacy_kdf_pending', auth.LEGACY_KDF_MAX_PENDING)
-        self.submission_desc = yield self.get_dummy_submission(self.dummyContext['id'])
+        self.submission_desc = yield self.get_dummy_submission(self.dummy_context['id'])
         self.submission_desc['receipt'] = '1234123412341235'
         yield self.request(self.submission_desc, role='whistleblower').post()
         self.assertEqual(auth.legacy_kdf_pending, auth.LEGACY_KDF_MAX_PENDING)

@@ -68,7 +68,7 @@ class TestSessionRevocationOnUpdate(helpers.TestInstanceHandler):
         logins = []
 
         def login_meanwhile(session):
-            Sessions.new(1, data['id'], 1, 'receiver')
+            Sessions.new(1, data['id'], 1, 'receiver', 'receiver')
             logins.append(data['id'])
             db_write_lock(session)
 

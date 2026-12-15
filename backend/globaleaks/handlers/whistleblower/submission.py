@@ -8,6 +8,7 @@ from datetime import datetime
 
 from nacl.encoding import Base64Encoder
 from nacl.exceptions import CryptoError
+from twisted.internet.defer import inlineCallbacks
 
 
 from globaleaks import models

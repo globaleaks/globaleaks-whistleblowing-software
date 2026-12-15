@@ -158,7 +158,10 @@ class TestNodeInstance(helpers.TestHandlerWithPopulatedDB):
     @inlineCallbacks
     def test_put_update_node_languages(self):
         # this tests start setting en as the only enabled language and
-        # ends keeping enabled only french.
+        # ends keeping enabled only french: the users of the languages
+        # removed take the default one, the protected users included
+        helpers.set_protected_users(1, [self.dummy_receiver_1['id']])
+
         self.dummy_node['languages_enabled'] = ["en"]
         self.dummy_node['default_language'] = "en"
         handler = self.request(self.dummy_node, role='admin')

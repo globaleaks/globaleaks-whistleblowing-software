@@ -252,7 +252,7 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
             return base64.b64encode(secret.encode('utf-16-le')).decode()
 
         def set_two_factor_secret(session, secret):
-            session.query(models.User).filter(models.User.id == self.dummyReceiver_1['id']).one().two_factor_secret = secret
+            session.query(models.User).filter(models.User.id == self.dummy_receiver_1['id']).one().two_factor_secret = secret
 
         for secret, wrong, error in (('', base64.b64encode(b'x' * 32).decode(), errors.InvalidAuthentication),
                                      ('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', 'abcdef', errors.InvalidTwoFactorAuthCode)):
@@ -286,7 +286,7 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
                                             'new_password': new_key})
 
         def get_keys(session):
-            user = session.query(models.User).filter(models.User.id == self.dummyReceiver_1['id']).one()
+            user = session.query(models.User).filter(models.User.id == self.dummy_receiver_1['id']).one()
             return user.crypto_prv_key, user.crypto_pub_key
 
         crypto_prv_key, crypto_pub_key = yield tw(get_keys)
@@ -440,7 +440,7 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
         # Consumed only once the change is committed: a change refused (e.g.
         # reusing the current password) leaves the link to the user
         reset_token = 'b' * 64
-        self.write_reset_token(reset_token, self.dummyReceiver_1['id'])
+        self.write_reset_token(reset_token, self.dummy_receiver_1['id'])
         token_path = os.path.join(self.state.settings.ramdisk_path, sha256(reset_token).decode())
 
         handler = self.request({'operation': 'change_password', 'args': {'new_password': helpers.VALID_KEY}},
@@ -457,7 +457,7 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
         # change): the transaction is rolled back and the link is left to the
         # user, to set the password again
         reset_token = 'c' * 64
-        self.write_reset_token(reset_token, self.dummyReceiver_1['id'])
+        self.write_reset_token(reset_token, self.dummy_receiver_1['id'])
         token_path = os.path.join(self.state.settings.ramdisk_path, sha256(reset_token).decode())
 
         def fail(*args, **kwargs):

@@ -10,10 +10,10 @@ from twisted.trial.unittest import SkipTest
 
 from globaleaks import models, orm
 from globaleaks.models import Tenant
+from globaleaks.handlers.admin.tenant import db_create as db_create_tenant
 from globaleaks.orm import allow_audit_log_deletion, allow_key_change, db_write_lock, dispose_engines, get_db_uri, get_engine, get_session, transact, tw
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
-from globaleaks.handlers.admin.tenant import db_create as db_create_tenant
 from globaleaks.utils.crypto import GCE
 
 

@@ -247,7 +247,7 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
         parent = Sessions.get(parent_id)
         dict.__delitem__(Sessions, parent.id)
         self.assertRaises(errors.InvalidAuthentication, Sessions.regenerate, child)
-        self.assertRaises(errors.InvalidAuthentication, Sessions.new, 2, parent.user_id, 1, 'admin', parent=parent.id)
+        self.assertRaises(errors.InvalidAuthentication, Sessions.new, 2, parent.user_id, 1, 'admin', 'admin', parent=parent.id)
 
         # The end of the session on the tenant 2 leaves the other
         parent_id, child_id = yield self.switch_tenant()

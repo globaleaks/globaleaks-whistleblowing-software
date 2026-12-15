@@ -6,7 +6,7 @@ from globaleaks.db import db_refresh_tenant_cache
 from globaleaks.handlers.admin.invite import INVITE_EXPIRATION
 from globaleaks.handlers.admin.node import db_admin_serialize_node
 from globaleaks.handlers.admin.notification import db_get_notification
-from globaleaks.handlers.admin.tenant import db_create as db_create_tenant, db_wizard
+from globaleaks.handlers.admin.tenant import db_create as db_create_tenant, db_reserve_tenant_id, db_wizard
 from globaleaks.handlers.admin.user import db_get_users
 from globaleaks.handlers.admin.user_profile import db_resolve_default_user_profile
 from globaleaks.handlers.base import BaseHandler

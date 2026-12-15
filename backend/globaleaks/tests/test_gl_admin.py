@@ -174,7 +174,7 @@ class TestGLAdminProtectUser(GLAdminRunner, helpers.TestGLWithPopulatedDB):
                                                                   models.Config.var_name == 'protected_users').count())), 0)
 
         self.run_gl_admin('protect_user', tid=1, username='admin')
-        self.assertEqual((yield tw(db_get_protected_users, 1)), [self.dummyAdmin['id']])
+        self.assertEqual((yield tw(db_get_protected_users, 1)), [self.dummy_admin['id']])
 
         self.run_gl_admin('unprotect_user', tid=1, username='admin')
         self.assertEqual((yield tw(db_get_protected_users, 1)), [])

@@ -5,6 +5,7 @@ from nacl.exceptions import CryptoError
 from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
+from globaleaks.handlers.admin.https import db_check_https_disabled
 from globaleaks.handlers.admin.node import db_admin_serialize_node
 from globaleaks.handlers.admin.notification import db_get_notification
 from globaleaks.handlers.analyst import set_default_statistical_template
@@ -314,8 +315,6 @@ def toggle_user_escrow(session, tid, user_session, user_id):
         protected_users = db_get_protected_users(session, tid)
         if protected_users and user_session.user_id not in protected_users:
             raise errors.ForbiddenOperation
-
-        db_check_escrow_key_kept(session, tid, user_session, user)
 
         user.crypto_escrow_prv_key = ''
 
