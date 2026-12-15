@@ -3,7 +3,7 @@ import sqlite3
 import threading
 import time
 
-from sqlalchemy import __version__ as sqlalchemy_version, create_engine, event
+from sqlalchemy import __version__ as sqlalchemy_version, create_engine, event, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool, QueuePool
@@ -117,6 +117,20 @@ def get_engine(db_uri=None, foreign_keys=True, orm_lockdown=True, pooled=False):
             conn.set_authorizer(authorizer_callback)
 
     return engine
+
+
+def db_write_lock(session):
+    """
+    Acquire the database write lock and discard the data read before.
+
+    pysqlite begins a transaction only at the first write statement, so a
+    transaction reading a value and writing data computed from it could
+    otherwise work on a value changed meanwhile by another transaction: a
+    no-op UPDATE acquires the lock.
+    """
+    session.flush()
+    session.execute(text('UPDATE tenant SET id = id WHERE id = -1'))
+    session.expire_all()
 
 
 def _get_shared_engine(db_uri, foreign_keys):

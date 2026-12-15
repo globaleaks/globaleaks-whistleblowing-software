@@ -1,5 +1,6 @@
 import os
 import sqlalchemy
+import sqlite3
 import threading
 from sqlalchemy import text
 from twisted.internet.defer import inlineCallbacks
@@ -7,7 +8,7 @@ from twisted.trial.unittest import SkipTest
 
 from globaleaks import orm
 from globaleaks.models import Tenant
-from globaleaks.orm import dispose_engines, get_engine, get_session, transact
+from globaleaks.orm import db_write_lock, dispose_engines, get_db_uri, get_engine, get_session, transact
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
 
@@ -52,6 +53,20 @@ class TestORM(helpers.TestGL):
             self.assertTrue(getattr(session, 'query'))
 
         return transaction()
+
+    def test_write_lock(self):
+        """db_write_lock acquires the database write lock at once."""
+        session = get_session()
+        conn = sqlite3.connect(get_db_uri().split('sqlite:///', 1)[1].split('?')[0], timeout=0)
+        try:
+            db_write_lock(session)
+            self.assertRaises(sqlite3.OperationalError, conn.execute, "UPDATE tenant SET active = active")
+            session.rollback()
+            conn.execute("UPDATE tenant SET active = active")
+            conn.rollback()
+        finally:
+            conn.close()
+            session.close()
 
     @inlineCallbacks
     def test_authorizer_callback_denied(self):
