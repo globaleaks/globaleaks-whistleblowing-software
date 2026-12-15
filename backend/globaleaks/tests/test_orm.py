@@ -7,9 +7,9 @@ from sqlalchemy import text
 from twisted.internet.defer import inlineCallbacks
 from twisted.trial.unittest import SkipTest
 
-from globaleaks import orm
+from globaleaks import models, orm
 from globaleaks.models import Tenant
-from globaleaks.orm import db_write_lock, dispose_engines, get_db_uri, get_engine, get_session, transact
+from globaleaks.orm import allow_audit_log_deletion, db_write_lock, dispose_engines, get_db_uri, get_engine, get_session, transact
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
 
@@ -206,3 +206,44 @@ class TestORM(helpers.TestGL):
 
             result = conn.execute(text("PRAGMA cache_size")).fetchone()
             self.assertEqual(result[0], -32000) # 32MB
+
+
+class TestForbiddenWrites(helpers.TestGLWithPopulatedDB):
+    """
+    The writes that no code of the application performs are refused whatever
+    the statement: here the statements stand for statements altered by an
+    injection
+    """
+    if not orm.RESTRICTED:
+        skip = 'The writes are verified with SQLAlchemy 2.0 and Python 3.12 and later'
+
+    @transact
+    def execute(self, session, sql, **params):
+        session.execute(text(sql), params)
+
+    @transact
+    def execute_allowing(self, session, allow, sql, **params):
+        with allow(session):
+            session.execute(text(sql), params)
+
+    @inlineCallbacks
+    def assertForbidden(self, sql, **params):
+        e = yield self.assertFailure(self.execute(sql, **params), sqlalchemy.exc.IntegrityError)
+        self.assertIn('Forbidden write', str(e), sql)
+
+    @transact
+    def count_audit_log(self, session, id):
+        return session.query(models.AuditLog).filter(models.AuditLog.id == id).count()
+
+    @inlineCallbacks
+    def test_audit_log(self):
+        yield self.execute("INSERT INTO auditlog (id, tid, type, date) VALUES (1000000, 1, 'test', '2026-01-01 00:00:00')")
+
+        for sql in ["UPDATE auditlog SET type = 'x' WHERE id = 1000000",
+                    "DELETE FROM auditlog WHERE id = 1000000",
+                    "INSERT OR REPLACE INTO auditlog (id, tid, type, date) VALUES (1000000, 1, 'x', '2026-01-01 00:00:00')"]:
+            yield self.assertForbidden(sql)
+
+        # Only the job applying the data retention deletes its rows
+        yield self.execute_allowing(allow_audit_log_deletion, "DELETE FROM auditlog WHERE id = 1000000")
+        self.assertEqual((yield self.count_audit_log(1000000)), 0)
