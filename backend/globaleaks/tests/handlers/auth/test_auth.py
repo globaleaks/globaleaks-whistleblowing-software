@@ -112,6 +112,23 @@ class TestAuthentication(helpers.TestHandlerWithPopulatedDB):
         response = yield handler.post()
         self.assertTrue('id' in response)
 
+    @transact
+    def replace_escrow_copy(self, session, username):
+        user = session.query(models.User).filter(models.User.tid == 1, models.User.username == username).one()
+        user.crypto_escrow_prv_key = GCE.asymmetric_encrypt_b64(user.crypto_pub_key, helpers.GCE_orig_generate_keypair()[0])
+
+    @inlineCallbacks
+    def test_login_verifies_the_escrow_key(self):
+        request = {'username': 'admin', 'password': helpers.VALID_KEY, 'authcode': ''}
+
+        response = yield self.request(request).post()
+        self.assertTrue(Sessions.get(response['id']).ek)
+
+        # A copy not matching the escrow public key does not grant the escrow access
+        yield self.replace_escrow_copy('admin')
+        response = yield self.request(request).post()
+        self.assertFalse(Sessions.get(response['id']).ek)
+
     @inlineCallbacks
     def test_successful_multitenant_login_switch(self):
         handler = self.request({

@@ -190,6 +190,10 @@ def toggle_escrow(session, tid, user_session):
             session.query(models.User).filter(models.User.tid == tid, models.User.id != user_session.user_id).update({'password_change_needed': True}, synchronize_session=False)
 
     else:
+        # Only an operator holding the escrow key (see rekeying.db_has_escrow_key) may disable it
+        if not user_session.ek:
+            raise errors.ForbiddenOperation
+
         # Only protected users may dismantle key escrow. When protected users
         # exist, a non-protected operator must not be able to disable escrow
         # and thus invalidate the privileged key recovery capability.

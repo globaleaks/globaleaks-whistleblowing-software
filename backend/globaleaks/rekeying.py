@@ -653,6 +653,30 @@ def db_rekey_whistleblower(session, itip, cc, key):
 #
 # Escrow keys of the secondary tenants
 #
+def db_has_escrow_key(session, user, cc):
+    """
+    Return True if the user holds the escrow key of its tenant: its copy
+    decrypts with the private key of the user and matches the escrow public
+    key of the tenant.
+
+    Verified at login, the result is kept in the session (ek) and authorizes
+    the operations requiring the escrow key.
+    """
+    if not cc or not user.crypto_escrow_prv_key:
+        return False
+
+    pub_key = ConfigFactory(session, user.tid).get_val('crypto_escrow_pub_key')
+    if not pub_key:
+        return False
+
+    try:
+        escrow_prv_key = GCE.asymmetric_decrypt_b64(cc, user.crypto_escrow_prv_key)
+    except Exception:
+        return False
+
+    return GCE.check_public_key(escrow_prv_key, pub_key)
+
+
 def db_secondary_escrow_tids_query(session):
     """
     Return the query of the secondary tenants whose escrow key, accessible

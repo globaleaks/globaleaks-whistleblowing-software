@@ -238,6 +238,17 @@ class TestAdminOperations(helpers.TestHandlerWithPopulatedDB):
         yield self._test_operation_handler('toggle_escrow')
 
     @defer.inlineCallbacks
+    def test_admin_toggle_escrow_requires_the_escrow_key(self):
+        # An operator not holding the escrow key cannot disable it
+        escrow = yield tw(db_get_config_variable, 1, 'crypto_escrow_pub_key')
+        if not escrow:
+            yield self._test_operation_handler('toggle_escrow')
+
+        handler = self.request({'operation': 'toggle_escrow', 'args': {}}, role='admin')
+        handler.session.ek = False
+        yield self.assertFailure(handler.put(), errors.ForbiddenOperation)
+
+    @defer.inlineCallbacks
     def test_admin_toggle_escrow_requires_the_current_key(self):
         # The escrow backup is not written with a key of the session not
         # matching the key of the user (e.g. upgraded by another session)
