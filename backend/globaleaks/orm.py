@@ -1,6 +1,7 @@
 import contextlib
 import functools
 import inspect
+import json
 import random
 import sqlite3
 import sys
@@ -53,6 +54,19 @@ SQLITE_TRANSACTION=22
 SQLITE_UPDATE=23
 
 
+def parse_protected_users(value):
+    """
+    Return the ids in the protected_users variable of a tenant, read as
+    db_get_protected_users does: a value that is not a list protects nobody
+    """
+    try:
+        value = json.loads(value or '[]')
+    except ValueError:
+        return []
+
+    return value if isinstance(value, list) else []
+
+
 def may_delete_audit_log(state):
     """
     The audit log is never changed; its rows are deleted only within
@@ -103,7 +117,7 @@ def _db_create_triggers(dbapi_connection, state):
     on the permissions of the connection state.
     """
     tables = {x[0] for x in dbapi_connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    if 'auditlog' not in tables:
+    if not {'auditlog', 'config', 'tenant', 'user'} <= tables:
         return
 
     statements = []
@@ -122,6 +136,24 @@ def _db_create_triggers(dbapi_connection, state):
     # replaced by INSERT OR REPLACE.
     trigger('auditlog_immutable_update', 'UPDATE', 'auditlog', '1')
     trigger('auditlog_immutable_delete', 'DELETE', 'auditlog', 'NOT gl_may_delete_audit_log()')
+
+    # Protected users: the list of the users that cannot be deleted nor have
+    # their password reset is inserted empty with its tenant and goes away
+    # with it; it is changed only by gl-admin, with a connection of its own:
+    # nothing of the application updates or deletes it.
+    trigger('config_protected_users_insert', 'INSERT', 'config',
+            "NEW.var_name = 'protected_users' AND CAST(NEW.value AS TEXT) <> '[]'")
+    trigger('config_protected_users_update', 'UPDATE', 'config',
+            "(OLD.var_name = 'protected_users' OR NEW.var_name = 'protected_users') AND "
+            "(OLD.tid IS NOT NEW.tid OR OLD.var_name IS NOT NEW.var_name OR OLD.value IS NOT NEW.value)")
+    trigger('config_protected_users_delete', 'DELETE', 'config',
+            "OLD.var_name = 'protected_users' AND EXISTS (SELECT 1 FROM main.\"tenant\" WHERE id = OLD.tid)")
+
+    # The protected users themselves are deleted only with their tenant
+    protected_users = "(SELECT value FROM main.\"config\" WHERE tid = OLD.tid AND var_name = 'protected_users')"
+    trigger('user_protected_delete', 'DELETE', 'user',
+            'gl_is_protected_user(OLD.id, %s) AND '
+            'EXISTS (SELECT 1 FROM main."tenant" WHERE id = OLD.tid)' % protected_users)
 
     state['ddl'] = True
     try:
@@ -191,6 +223,7 @@ def get_engine(db_uri=None, foreign_keys=True, orm_lockdown=True, pooled=False):
                           SQLITE_TRANSACTION,
                           SQLITE_UPDATE] or \
                (action == SQLITE_FUNCTION and column in ['count',
+                                                         'gl_is_protected_user',
                                                          'gl_may_delete_audit_log',
                                                          'length',
                                                          'lower',
@@ -224,6 +257,8 @@ def get_engine(db_uri=None, foreign_keys=True, orm_lockdown=True, pooled=False):
         if orm_lockdown:
             conn.create_function('gl_may_delete_audit_log', 0,
                                  lambda: may_delete_audit_log(state))
+            conn.create_function('gl_is_protected_user', 2,
+                                 lambda user_id, protected_users: user_id in parse_protected_users(protected_users))
             conn.set_authorizer(authorizer_callback)
 
     return engine

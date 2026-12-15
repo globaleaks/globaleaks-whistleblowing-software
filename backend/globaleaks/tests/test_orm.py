@@ -247,3 +247,42 @@ class TestForbiddenWrites(helpers.TestGLWithPopulatedDB):
         # Only the job applying the data retention deletes its rows
         yield self.execute_allowing(allow_audit_log_deletion, "DELETE FROM auditlog WHERE id = 1000000")
         self.assertEqual((yield self.count_audit_log(1000000)), 0)
+
+    @transact
+    def get_user_ids(self, session, tid):
+        return [x for x, in session.query(models.User.id).filter(models.User.tid == tid).order_by(models.User.id)]
+
+    @inlineCallbacks
+    def test_protected_users(self):
+        for sql in ["UPDATE config SET value = '[\"x\"]' WHERE tid = 2 AND var_name = 'protected_users'",
+                    "UPDATE config SET var_name = 'x' WHERE tid = 2 AND var_name = 'protected_users'",
+                    "DELETE FROM config WHERE tid = 2 AND var_name = 'protected_users'",
+                    "INSERT OR REPLACE INTO config (tid, var_name, value, update_date) VALUES (2, 'protected_users', '[]', '1970-01-01 00:00:00')",
+                    # the row of the root tenant is missing in the archived database
+                    "INSERT INTO config (tid, var_name, value, update_date) VALUES (1, 'protected_users', '[\"x\"]', '1970-01-01 00:00:00')"]:
+            yield self.assertForbidden(sql)
+
+        # gl-admin changes them with a connection of its own
+        helpers.set_protected_users(2, ['x'])
+        yield self.assertForbidden("UPDATE config SET value = '[]' WHERE tid = 2 AND var_name = 'protected_users'")
+
+        # The list goes away with its tenant
+        yield self.execute("DELETE FROM tenant WHERE id = 2")
+
+    @inlineCallbacks
+    def test_protected_users_are_deleted_only_with_their_tenant(self):
+        user_ids = yield self.get_user_ids(2)
+        delete = "DELETE FROM user WHERE id = :id"
+
+        helpers.set_protected_users(2, [user_ids[0]])
+        yield self.assertForbidden(delete, id=user_ids[0])
+
+        # The other users and the users of a value that is not a list are deleted
+        yield self.execute(delete, id=user_ids[1])
+
+        helpers.set_protected_users(2, user_ids[0])
+        yield self.execute(delete, id=user_ids[0])
+
+        # The protected user goes away with its tenant
+        helpers.set_protected_users(3, [(yield self.get_user_ids(3))[0]])
+        yield self.execute("DELETE FROM tenant WHERE id = 3")

@@ -7,6 +7,7 @@ import mimetypes
 import os
 import secrets
 import shutil
+import sqlite3
 import struct
 
 from datetime import timedelta
@@ -134,6 +135,21 @@ def legacy_stream_format(version):
 TOKEN = b"61af2d7fb2796730c9fb9e357ed4c0f9c87d8c6f6976c4ca3731238db43e87b0"
 TOKEN_SALT = b"eed1d4c5a8e97f4f953d4bddd62957ac5f9e94af6a025c6b95300d72ba41b57e"
 TOKEN_ANSWER = b"61af2d7fb2796730c9fb9e357ed4c0f9c87d8c6f6976c4ca3731238db43e87b0:142"
+
+def set_protected_users(tid, user_ids):
+    """
+    Set the users protected from deletion and password reset as gl-admin does,
+    with a connection of its own: the connections of the application cannot
+    change them (see globaleaks.orm)
+    """
+    conn = sqlite3.connect(Settings.db_file_path)
+    try:
+        conn.execute("INSERT OR REPLACE INTO config (tid, var_name, value, update_date) VALUES (?, 'protected_users', ?, '1970-01-01 00:00:00')",
+                     (tid, json.dumps(user_ids)))
+        conn.commit()
+    finally:
+        conn.close()
+
 
 def mock_nullfunction(*args, **kwargs):
     return

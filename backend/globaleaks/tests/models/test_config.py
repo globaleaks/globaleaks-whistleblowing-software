@@ -40,8 +40,10 @@ class TestModels(helpers.TestGL):
     def test_initialize_config(self):
         @transact
         def transaction(session):
-            session.query(models.Config).filter(models.Config.tid == 1).delete()
-            config.initialize_config(session, 1, 'default')
+            tenant = models.Tenant()
+            session.add(tenant)
+            session.flush()
+            config.initialize_config(session, tenant.id, 'default')
 
         return transaction()
 

@@ -7,8 +7,6 @@ from globaleaks import models
 from globaleaks.handlers.admin import operation, user
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.user import reset_password
-from globaleaks.models.config import db_set_config_variable
-from globaleaks.orm import tw
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.settings import Settings
@@ -271,7 +269,7 @@ class TestProtectedUserDeletion(helpers.TestHandlerWithPopulatedDB):
 
     @inlineCallbacks
     def test_delete_forbidden_for_protected_user(self):
-        yield tw(db_set_config_variable, 1, 'protected_users', [self.dummyReceiver_1['id']])
+        helpers.set_protected_users(1, [self.dummyReceiver_1['id']])
 
         handler = self.request({}, role='admin')
 

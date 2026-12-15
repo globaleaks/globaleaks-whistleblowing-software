@@ -4,7 +4,7 @@ from globaleaks.handlers.admin import user as admin_user
 from globaleaks.handlers.admin.operation import AdminOperationHandler
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.jobs import delivery
-from globaleaks.models.config import ConfigFactory, db_get_config_variable, db_set_config_variable
+from globaleaks.models.config import ConfigFactory, db_get_config_variable
 from globaleaks.orm import transact, tw
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
@@ -425,7 +425,7 @@ class TestAdminProtectedUsers(helpers.TestHandlerWithPopulatedDB):
     @defer.inlineCallbacks
     def test_set_user_password_forbidden_for_protected_user(self):
         # Setting the password of a protected user must be forbidden
-        yield tw(db_set_config_variable, 1, 'protected_users', [self.dummyReceiver_1['id']])
+        helpers.set_protected_users(1, [self.dummyReceiver_1['id']])
 
         yield self.assertFailure(self._test_operation_handler('set_user_password',
                                                              {'user_id': self.dummyReceiver_1['id'],
@@ -435,7 +435,7 @@ class TestAdminProtectedUsers(helpers.TestHandlerWithPopulatedDB):
     @defer.inlineCallbacks
     def test_send_password_reset_email_forbidden_for_protected_user(self):
         # Issuing a password reset link to a protected user must be forbidden
-        yield tw(db_set_config_variable, 1, 'protected_users', [self.dummyReceiver_1['id']])
+        helpers.set_protected_users(1, [self.dummyReceiver_1['id']])
 
         yield self.assertFailure(self._test_operation_handler('send_password_reset_email',
                                                              {'value': self.dummyReceiver_1['id']}),
