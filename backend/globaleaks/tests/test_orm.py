@@ -291,6 +291,27 @@ class TestForbiddenWrites(helpers.TestGLWithPopulatedDB):
         yield self.execute("UPDATE config SET var_name = 'x' WHERE tid = 2 AND var_name = 'mode'")
 
     @inlineCallbacks
+    def test_frozen_columns_and_variables_do_not_change(self):
+        yield self.perform_minimal_submission_actions()
+
+        # the triggers are installed on the connections opened afterwards
+        self.patch(orm, 'FROZEN_CONFIG', ['subdomain'])
+        orm.dispose_engines()
+        self.addCleanup(orm.dispose_engines)
+
+        for sql in ["UPDATE internaltip SET deprecated_crypto_files_pub_key = 'x'",
+                    "UPDATE receivertip SET deprecated_crypto_files_prv_key = 'x'",
+                    "UPDATE config SET value = '\"x\"' WHERE tid = 1 AND var_name = 'subdomain'",
+                    "UPDATE config SET var_name = 'x' WHERE tid = 1 AND var_name = 'subdomain'",
+                    "DELETE FROM config WHERE tid = 2 AND var_name = 'subdomain'"]:
+            yield self.assertForbidden(sql)
+
+        # The writes that change nothing and the other columns and variables are not refused
+        yield self.execute("UPDATE internaltip SET deprecated_crypto_files_pub_key = deprecated_crypto_files_pub_key")
+        yield self.execute("UPDATE config SET value = value WHERE tid = 1 AND var_name = 'subdomain'")
+        yield self.execute("UPDATE config SET value = value WHERE tid = 1 AND var_name = 'hostname'")
+
+    @inlineCallbacks
     def test_audit_log(self):
         yield self.execute("INSERT INTO auditlog (id, tid, type, date) VALUES (1000000, 1, 'test', '2026-01-01 00:00:00')")
 

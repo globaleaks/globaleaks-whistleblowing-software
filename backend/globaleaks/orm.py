@@ -61,6 +61,15 @@ KEY_COLUMNS = {'internaltip': ['crypto_pub_key', 'crypto_tip_pub_key'],
 # The public keys stored in the config table
 KEY_CONFIG = ['crypto_escrow_pub_key']
 
+# The columns that never change once the row exists, as no code of the
+# application writes them but at the creation of the row
+FROZEN_COLUMNS = {'internaltip': ['deprecated_crypto_files_pub_key'],
+                  'receivertip': ['deprecated_crypto_files_prv_key']}
+
+# The variables of the config table that never change nor are deleted while
+# their tenant exists
+FROZEN_CONFIG = []
+
 
 def may_change_key(state, old, new):
     """
@@ -238,6 +247,20 @@ def _db_create_triggers(dbapi_connection, state):
     trigger('config_key_delete', 'DELETE', 'config',
             'OLD.var_name IN (%s) AND EXISTS (SELECT 1 FROM main."tenant" WHERE id = OLD.tid) AND '
             'NOT gl_may_change_config_key(OLD.tid, OLD.var_name, OLD.value, NULL, NULL, NULL)' % names)
+
+    # Frozen columns and variables: written with the row, not changed after
+    for table, columns in FROZEN_COLUMNS.items():
+        for column in columns:
+            trigger('%s_%s_frozen' % (table, column), 'UPDATE OF "%s"' % column, table,
+                    'OLD."%s" IS NOT NEW."%s"' % (column, column))
+
+    if FROZEN_CONFIG:
+        frozen = ', '.join("'%s'" % x for x in FROZEN_CONFIG)
+        trigger('config_frozen_update', 'UPDATE', 'config',
+                '(OLD.var_name IN (%s) OR NEW.var_name IN (%s)) AND '
+                '(OLD.tid IS NOT NEW.tid OR OLD.var_name IS NOT NEW.var_name OR OLD.value IS NOT NEW.value)' % (frozen, frozen))
+        trigger('config_frozen_delete', 'DELETE', 'config',
+                'OLD.var_name IN (%s) AND EXISTS (SELECT 1 FROM main."tenant" WHERE id = OLD.tid)' % frozen)
 
     # The protected users themselves are deleted only with their tenant
     protected_users = "(SELECT value FROM main.\"config\" WHERE tid = OLD.tid AND var_name = 'protected_users')"
