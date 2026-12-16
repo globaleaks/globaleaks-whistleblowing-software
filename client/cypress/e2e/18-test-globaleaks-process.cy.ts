@@ -293,7 +293,7 @@ describe("globaleaks process", function () {
     cy.takeScreenshot("whistleblower/report_identity", "#SubmissionTabsContentBox");
     cy.get("input[type='text']").eq(2).should("be.visible").type("abc");
     cy.get("input[type='text']").eq(3).should("be.visible").type("xyz");
-    cy.get("select").first().select(1);
+    cy.get("#SubmissionTabsContentBox ng-select").first().click().find(".ng-option").eq(0).click();
     cy.get("#SubmitButton").should("be.visible");
     cy.get("#SubmitButton").click();
     cy.get("#ViewReportButton").should("be.visible");
