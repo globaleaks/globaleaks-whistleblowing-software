@@ -75,7 +75,10 @@ def change_password(session, tid, user_session, new_password, current_password):
     user.password_change_needed = False
 
     cc = user_session.cc
-    if config.get_val('encryption'):
+    # A user may have a key also on a tenant without encryption (e.g. having the
+    # escrow enabled): left encrypted with the previous password, it would not
+    # be readable anymore and no login would be possible
+    if user.crypto_pub_key or config.get_val('encryption'):
         # Upgrade legacy keys (e.g. a key recovered via a password reset)
         cc = db_rekey_user(session, tid, user, cc)
 
