@@ -12,7 +12,7 @@ from globaleaks.models.enums import EnumFieldAttrType, EnumFieldInstance, \
     EnumFieldOptionScoreType, EnumExchangeType, EnumStateFile, \
     EnumSupportRequestStatus, EnumUserRole, EnumUserStatus, EnumVisibility
 from globaleaks.models.properties import JSON, Boolean, CheckConstraint, \
-    Column, DateTime, Enum, ForeignKeyConstraint, Integer, UnicodeText, \
+    Column, DateTime, Enum, ForeignKeyConstraint, Index, Integer, UnicodeText, \
     UniqueConstraint, declarative_base, declared_attr, uuid4
 from globaleaks.utils.utility import datetime_now, datetime_never, datetime_null
 
@@ -252,7 +252,7 @@ class _AuditLog(Model):
     __table_args__ = {'sqlite_autoincrement': True}
 
     id = Column(Integer, primary_key=True)
-    tid = Column(Integer, default=1)
+    tid = Column(Integer, default=1, index=True)
     date = Column(DateTime, default=datetime_now, nullable=False)
     type = Column(UnicodeText(24), default='', nullable=False)
     user_id = Column(UnicodeText(36))
@@ -294,7 +294,9 @@ class _Config(Model):
 
     @declared_attr
     def __table_args__(self):
-        return ForeignKeyConstraint(['tid'], ['tenant.id'], ondelete='CASCADE', deferrable=True, initially='DEFERRED'),
+        # The sites are looked up by the value of a variable, as a profile is by its uuid
+        return (ForeignKeyConstraint(['tid'], ['tenant.id'], ondelete='CASCADE', deferrable=True, initially='DEFERRED'),
+                Index('ix_config_var_name_value', 'var_name', 'value'))
 
     def __init__(self, values=None):
         """
