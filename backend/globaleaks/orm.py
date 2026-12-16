@@ -398,7 +398,10 @@ def get_engine(db_uri=None, foreign_keys=True, orm_lockdown=True, pooled=False):
                 return sqlite3.SQLITE_DENY
 
         conn.execute('PRAGMA journal_mode=DELETE')
-        conn.execute('PRAGMA synchronous=FULL')
+        # EXTRA syncs also the removal of the journal: with FULL a power loss may
+        # undo the last commit, and the keys of the files are encrypted again
+        # for the key of their report just after the commit writing it
+        conn.execute('PRAGMA synchronous=EXTRA')
         conn.execute('PRAGMA cache_size=-32000')
         conn.execute('PRAGMA secure_delete=ON')
         conn.execute('PRAGMA trusted_schema=OFF')

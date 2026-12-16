@@ -204,7 +204,7 @@ class TestORM(helpers.TestGL):
             self.assertEqual(result[0].upper(), "DELETE")
 
             result = conn.execute(text("PRAGMA synchronous")).fetchone()
-            self.assertEqual(result[0], 2)  # FULL = 2
+            self.assertEqual(result[0], 3)  # EXTRA = 3
 
             result = conn.execute(text("PRAGMA cache_size")).fetchone()
             self.assertEqual(result[0], -32000) # 32MB
