@@ -243,6 +243,38 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
                                  errors.InvalidAuthentication)
 
     @inlineCallbacks
+    def test_the_password_does_not_restore_the_budget_of_the_two_factor_codes(self):
+        # A change of the recovery key, confirmed with the password, restores
+        # the budget of a user without the two factor authentication only
+        self.patch(BaseHandler, 'check_confirmation', BaseHandler.real_check_confirmation)
+
+        def encode(secret):
+            return base64.b64encode(secret.encode('utf-16-le')).decode()
+
+        def set_two_factor_secret(session, secret):
+            session.query(models.User).filter(models.User.id == self.dummyReceiver_1['id']).one().two_factor_secret = secret
+
+        for secret, wrong, error in (('', base64.b64encode(b'x' * 32).decode(), errors.InvalidAuthentication),
+                                     ('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', 'abcdef', errors.InvalidTwoFactorAuthCode)):
+            yield tw(set_two_factor_secret, secret)
+
+            session = Sessions.new(1, self.dummyReceiver_1['id'], 1, 'receiver', helpers.USER_PRV_KEY, False,
+                                   dpop_jkt=helpers.DPOP_JKT)
+
+            def put(operation, confirmation, session=session):
+                return self.request({'operation': operation, 'args': {}},
+                                    headers={b'x-session': session.id, 'x-confirmation': encode(confirmation)},
+                                    uri=b'https://globaleaks.org/api/user/operations').put()
+
+            for _ in range(4):
+                yield self.assertFailure(put('get_recovery_key', wrong), error)
+
+            yield put('change_recovery_key', helpers.VALID_KEY)
+
+            yield self.assertFailure(put('get_recovery_key', wrong), error)
+            self.assertEqual(Sessions.get(session.id) is None, bool(secret))
+
+    @inlineCallbacks
     def test_user_change_password_without_encryption_keeps_the_key_of_the_user(self):
         # The key of a user is encrypted with the new password also on a
         # tenant without encryption
