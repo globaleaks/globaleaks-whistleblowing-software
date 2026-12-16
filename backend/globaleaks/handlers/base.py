@@ -11,12 +11,13 @@ from tempfile import NamedTemporaryFile
 
 from nacl.encoding import Base64Encoder
 from twisted.internet import abstract
-from twisted.internet.defer import DeferredLock
+from twisted.internet.defer import DeferredLock, inlineCallbacks
 from twisted.internet.threads import deferToThread
 from twisted.protocols.basic import FileSender
 
 from globaleaks.utils.ip import get_ip_identity
-from globaleaks.orm import transact_sync
+from globaleaks import models
+from globaleaks.orm import transact, transact_sync
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.settings import Settings
@@ -180,6 +181,93 @@ def db_confirmation_check(session, tid, user_id, secret, password=False):
 @transact_sync
 def sync_confirmation_check(session, tid, user_id, secret, password=False):
     return db_confirmation_check(session, tid, user_id, secret, password)
+
+
+# The attempts of with_tip_key
+TIP_KEY_ATTEMPTS = 5
+
+
+class TipKeyChanged(Exception):
+    """
+    The copy of the key of a report read under the write lock is not the
+    one decrypted before the transaction (e.g. upgraded meanwhile)
+    """
+
+
+def db_tip_key(tip_keys, copy):
+    """
+    Return the key of a report from the copy read under the write lock,
+    decrypted before the transaction (see with_tip_key)
+
+    :param tip_keys: The copies decrypted, {copy: key}, None without a user key
+    """
+    if tip_keys is None or not copy:
+        return None
+
+    if copy not in tip_keys:
+        raise TipKeyChanged
+
+    return tip_keys[copy]
+
+
+@transact
+def get_tip_key(session, tid, role, user_id, object_id, cc):
+    """
+    Return the copy of the key of a report held by a user, and the key: a
+    whistleblower holds the one of its report, a recipient the one of its
+    tip of the report object_id, a custodian the one of the identity access
+    request object_id.
+
+    The copy is decrypted after the query, in the thread of the transaction:
+    a transaction only reading holds no lock once its query has returned
+    (pysqlite begins a transaction only at the first write statement)
+
+    :return: A tuple (copy, key), ('', None) without a copy
+    """
+    if role == 'whistleblower':
+        ret = session.query(models.InternalTip.crypto_tip_prv_key) \
+                     .filter(models.InternalTip.id == user_id,
+                             models.InternalTip.tid == tid).one_or_none()
+    elif role == 'custodian':
+        ret = session.query(models.IdentityAccessRequestCustodian.crypto_tip_prv_key) \
+                     .filter(models.IdentityAccessRequestCustodian.identityaccessrequest_id == object_id,
+                             models.IdentityAccessRequestCustodian.custodian_id == user_id).one_or_none()
+    else:
+        ret = session.query(models.ReceiverTip.crypto_tip_prv_key) \
+                     .filter(models.ReceiverTip.internaltip_id == object_id,
+                             models.ReceiverTip.receiver_id == user_id).one_or_none()
+
+    copy = ret[0] if ret else ''
+
+    return copy, GCE.unwrap_key(cc, copy)
+
+
+@inlineCallbacks
+def with_tip_key(tid, role, user_id, object_id, cc, function, *args):
+    """
+    Perform a transaction writing the content of a report with the key of
+    the report, decrypted before from the copy held by a user (see
+    get_tip_key): the hybrid decapsulation (about 2 ms) is never performed
+    under the write lock. While the copy read by the transaction
+    under the write lock is not the one decrypted (e.g. upgraded meanwhile)
+    the transaction is aborted and the copy is read and decrypted again.
+
+    :param cc: The private key of the user
+    :param function: The transaction, receiving the copies decrypted as tip_keys (see db_tip_key)
+    """
+    for _ in range(TIP_KEY_ATTEMPTS):
+        tip_keys = None
+        if cc:
+            copy, key = yield get_tip_key(tid, role, user_id, object_id, cc)
+            tip_keys = {copy: key} if copy else {}
+
+        try:
+            return (yield function(*args, tip_keys=tip_keys))
+        except TipKeyChanged:
+            pass
+
+    # Not expected: a copy changes only at the upgrades of the keys
+    raise errors.ForbiddenOperation
 
 
 class BaseHandler:

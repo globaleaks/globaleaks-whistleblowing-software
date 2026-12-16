@@ -14,7 +14,7 @@ from globaleaks.handlers.user.operation import disable_2fa
 from globaleaks.models import Config, InternalTip, User
 from globaleaks.models.config import db_get_protected_users, db_set_config_variable, ConfigFactory, ConfigL10NFactory
 from globaleaks.orm import db_del, db_get, db_log, db_write_lock, transact, tw
-from globaleaks.rekeying import db_pq_escrow_key
+from globaleaks.rekeying import db_pq_escrow_key, db_pq_user_key, is_current_key
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.state import State
@@ -241,6 +241,11 @@ def toggle_user_escrow(session, tid, user_session, user_id):
 
         if not GCE.check_public_key(crypto_escrow_prv_key, ConfigFactory(session, tid).get_val('crypto_escrow_pub_key')):
             raise ValueError("The escrow key does not match its public key")
+
+        # With hybrid keys in use, the escrow key, opening hybrid reports,
+        # is not given to a legacy one (see rekeying.check_pq_access)
+        if db_pq_user_key(session, tid) and not is_current_key(user.crypto_pub_key):
+            raise errors.ForbiddenOperation
 
         user.crypto_escrow_prv_key = GCE.asymmetric_encrypt_b64(user.crypto_pub_key, crypto_escrow_prv_key)
     else:

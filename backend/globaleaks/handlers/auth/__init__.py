@@ -12,7 +12,8 @@ from globaleaks.handlers.base import connection_check, BaseHandler
 from globaleaks.models import InternalTip, User
 from globaleaks.models.config import ConfigFactory
 from globaleaks.orm import db_log, transact, tw
-from globaleaks.rekeying import db_pq_user_key, db_rekey_user, enqueue_user
+from globaleaks.rekeying import db_pq_user_key, db_rekey_user, db_rekey_whistleblower, \
+    enqueue_user, enqueue_whistleblower
 from globaleaks.rest import errors, requests
 from globaleaks.sessions import initialize_submission_session, Sessions
 from globaleaks.state import State
@@ -131,6 +132,7 @@ def login_whistleblower(session, tid, receipt, client_using_tor, dpop_jkt=''):
     crypto_prv_key = ''
     if itip.crypto_pub_key:
         crypto_prv_key = GCE.symmetric_decrypt_b64(key, itip.crypto_prv_key)
+        crypto_prv_key = db_rekey_whistleblower(session, itip, crypto_prv_key, key)
 
     itip.access_count += 1
 
@@ -346,6 +348,9 @@ class ReceiptAuthHandler(BaseHandler):
             session = yield login_whistleblower(self.request.tid, request['receipt'],
                                                 self.request.client_using_tor,
                                                 dpop_jkt=dpop_jkt)
+
+            if session.cc:
+                yield enqueue_whistleblower(session.tid, session.user_id, session.cc)
         else:
             if not self.state.accept_submissions or self.state.tenants[self.request.tid].cache['disable_submissions']:
                 raise errors.SubmissionDisabled

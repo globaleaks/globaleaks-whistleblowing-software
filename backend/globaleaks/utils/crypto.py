@@ -88,10 +88,10 @@ lock = threading.Lock()
 # above, stored base64 encoded as the test vectors of the draft (ek, dk_pkcs8):
 #
 #   Public key:  base64(SubjectPublicKeyInfo)
-#   Private key: base64(OneAsymmetricKey (composite) [|| extension])
-#                the extension being, for the keys upgraded from a legacy key,
-#                the OneAsymmetricKey of the X25519 key (RFC 8410) or, for the
-#                keys of the reports, the OCTET STRING of the content key
+#   Private key: base64(OneAsymmetricKey (composite) [|| X25519 key] [|| content key])
+#                the X25519 key, for the keys upgraded from a legacy key,
+#                being its OneAsymmetricKey (RFC 8410) and the content key,
+#                for the keys of the reports, its OCTET STRING
 #
 # The DER encodings are self-delimiting and their prefixes are fixed, so that
 # the base64 of the hybrid keys always starts with the same characters
@@ -782,6 +782,10 @@ class _StreamingEncryptionObject:
         self.close()
 
 
+# The digests of the keypairs verified by GCE.check_public_key
+_verified_pairs = set()
+VERIFIED_PAIRS_MAX = 100000
+
 class _GCE:
     options = {
         'OPSLIMIT': 16,
@@ -920,13 +924,17 @@ class _GCE:
         return der
 
     @staticmethod
-    def _parse_prv_key(prv_key: Union[bytes, str]) -> Tuple[Optional[bytes], Optional[bytes], Optional[bytes]]:
+    def _parse_prv_key(prv_key: Union[bytes, str], check: bool = True) -> Tuple[Optional[bytes], Optional[bytes], Optional[bytes]]:
         """
         Return the composite private key sk, the X25519 private key and the
         content key of a private key.
 
         A legacy key has the X25519 key only; a hybrid key has the composite
-        key and either the legacy X25519 key it upgraded or a content key.
+        key, the legacy X25519 key it upgraded if any and, if it is the key
+        of a report, a content key.
+
+        :param check: Verify the encoding of the components of the composite
+                      key, not needed to read the content key (about 0.3 ms)
         """
         prv_key = _convert_to_bytes(prv_key)
         if not _GCE.is_pq_key(prv_key):
@@ -942,13 +950,16 @@ class _GCE:
             raise ValueError("Invalid hybrid private key")
 
         sk, rest = der[len(COMPOSITE_PKCS8_PREFIX):size], der[size:]
-        (_, tradSK) = CompositeMLKEM.DeserializePrivateKey(sk)
-        DHKEM.DeserializePrivateKey(tradSK)
+        if check:
+            (_, tradSK) = CompositeMLKEM.DeserializePrivateKey(sk)
+            DHKEM.DeserializePrivateKey(tradSK)
 
         x25519_sk = content_key = None
-        if len(rest) == len(X25519_PKCS8_PREFIX) + X25519_SIZE and rest.startswith(X25519_PKCS8_PREFIX):
-            x25519_sk = rest[len(X25519_PKCS8_PREFIX):]
-        elif len(rest) == len(CONTENT_KEY_PREFIX) + CONTENT_KEY_SIZE and rest.startswith(CONTENT_KEY_PREFIX):
+        size = len(X25519_PKCS8_PREFIX) + X25519_SIZE
+        if len(rest) >= size and rest.startswith(X25519_PKCS8_PREFIX):
+            x25519_sk, rest = rest[len(X25519_PKCS8_PREFIX):size], rest[size:]
+
+        if len(rest) == len(CONTENT_KEY_PREFIX) + CONTENT_KEY_SIZE and rest.startswith(CONTENT_KEY_PREFIX):
             content_key = rest[len(CONTENT_KEY_PREFIX):]
         elif rest:
             raise ValueError("Invalid hybrid private key")
@@ -960,7 +971,7 @@ class _GCE:
         der = COMPOSITE_PKCS8_PREFIX + sk
         if x25519_sk is not None:
             der += X25519_PKCS8_PREFIX + x25519_sk
-        elif content_key is not None:
+        if content_key is not None:
             der += CONTENT_KEY_PREFIX + content_key
 
         return base64.b64encode(der)
@@ -970,7 +981,7 @@ class _GCE:
         """
         Return the content key carried by the hybrid key of a report (None for the other keys).
         """
-        return _GCE._parse_prv_key(prv_key)[2]
+        return _GCE._parse_prv_key(prv_key, check=False)[2]
 
     @staticmethod
     def _parse_pub_key(pub_key: Union[bytes, str]) -> Tuple[Optional[bytes], Optional[bytes]]:
@@ -1021,14 +1032,29 @@ class _GCE:
     def check_public_key(prv_key: Union[bytes, str], pub_key: Union[bytes, str]) -> bool:
         """
         Return True if pub_key is empty or matches the public key of prv_key.
+
+        The pairs verified are remembered by their digest: the derivation of
+        a hybrid public key costs about a millisecond, and the same pair is
+        verified at every write of the content of a report.
         """
         if not pub_key:
             return True
 
+        digest = hashlib.sha384(_convert_to_bytes(prv_key) + b'\x00' + _convert_to_bytes(pub_key)).digest()
+        if digest in _verified_pairs:
+            return True
+
         try:
-            return constant_time.bytes_eq(_GCE.get_public_key(prv_key), _convert_to_bytes(pub_key))
+            if not constant_time.bytes_eq(_GCE.get_public_key(prv_key), _convert_to_bytes(pub_key)):
+                return False
         except Exception:
             return False
+
+        if len(_verified_pairs) >= VERIFIED_PAIRS_MAX:
+            _verified_pairs.clear()
+
+        _verified_pairs.add(digest)
+        return True
 
     @staticmethod
     def generate_keypair(pq: Optional[bool] = None, content_key: bool = False) -> Tuple[bytes, bytes]:
@@ -1055,13 +1081,14 @@ class _GCE:
         return prv_key, _GCE.get_public_key(prv_key)
 
     @staticmethod
-    def upgrade_private_key(prv_key: Union[bytes, str]) -> bytes:
+    def upgrade_private_key(prv_key: Union[bytes, str], content_key: bool = False) -> bytes:
         """
         Upgrade a legacy X25519 private key to a hybrid key.
 
         The composite key is freshly generated; the legacy X25519 key is kept
         with it only to decrypt the data previously encrypted for the legacy
-        public key.
+        public key. With content_key, as for the key of a report, the key
+        also carries a random content key (see GCE.content_encrypt).
         """
         prv_key = _convert_to_bytes(prv_key)
         if _GCE.is_pq_key(prv_key):
@@ -1069,7 +1096,8 @@ class _GCE:
 
         _GCE._require_mlkem()
         _, sk = CompositeMLKEM.KeyGen()
-        return _GCE._build_pq_prv_key(sk, x25519_sk=_GCE._parse_prv_key(prv_key)[1])
+        return _GCE._build_pq_prv_key(sk, x25519_sk=_GCE._parse_prv_key(prv_key)[1],
+                                      content_key=nacl_random(CONTENT_KEY_SIZE) if content_key else None)
 
     @staticmethod
     def generate_recovery_key(prv_key: bytes) -> Tuple[bytes, bytes]:
@@ -1220,7 +1248,7 @@ class _GCE:
         # The whole key is verified, ML-KEM component included: content
         # encrypted with a key not matching the public key would not be
         # decryptable by the other holders of the key
-        if not constant_time.bytes_eq(_GCE.get_public_key(prv_key), _convert_to_bytes(pub_key)):
+        if not pub_key or not _GCE.check_public_key(prv_key, pub_key):
             raise ValueError("The private key does not match the public key")
 
         if not _GCE.is_pq_key(prv_key):
@@ -1230,8 +1258,28 @@ class _GCE:
         if key is None:
             raise ValueError("The key has no content key")
 
+        return _GCE._content_encrypt(key, data)
+
+    @staticmethod
+    def _content_encrypt(key: bytes, data: bytes) -> bytes:
         nonce = nacl_random(AESGCM_NONCE_SIZE)
         return CONTENT_HEADER + nonce + AESGCM(key).encrypt(nonce, data, CONTENT_HEADER)
+
+    @staticmethod
+    def content_encryptor_b64(pub_key: Union[bytes, str], prv_key: Union[bytes, str]) -> Any:
+        """
+        Return a function performing GCE.content_encrypt_b64 for a hybrid
+        key of a report, verifying the keypair once (e.g. to encrypt all the
+        content of a report)
+        """
+        if not _GCE.is_pq_key(prv_key) or not pub_key or not _GCE.check_public_key(prv_key, pub_key):
+            raise ValueError("The private key does not match the public key")
+
+        key = _GCE._content_key(prv_key)
+        if key is None:
+            raise ValueError("The key has no content key")
+
+        return lambda data: Base64Encoder.encode(_GCE._content_encrypt(key, _convert_to_bytes(data))).decode()
 
     @staticmethod
     def content_encrypt_b64(pub_key: Union[bytes, str], data: Union[bytes, str], prv_key: Optional[Union[bytes, str]] = None) -> str:
@@ -1257,7 +1305,8 @@ class _GCE:
         """
         data = _convert_to_bytes(data)
 
-        sk, x25519_sk, key = _GCE._parse_prv_key(prv_key)
+        # The content key is authenticated by the decryption itself
+        sk, x25519_sk, key = _GCE._parse_prv_key(prv_key, check=False)
         if sk is None:
             return SealedBox(PrivateKey(x25519_sk)).decrypt(data)
 
@@ -1314,7 +1363,8 @@ class _GCE:
         upgraded from a legacy key, the legacy sealedbox ciphertexts produced
         for it.
         """
-        return _GCE._asymmetric_decrypt(_GCE._parse_prv_key(prv_key), data)
+        # The composite key is verified by its use in the decapsulation
+        return _GCE._asymmetric_decrypt(_GCE._parse_prv_key(prv_key, check=False), data)
 
     @staticmethod
     def _asymmetric_decrypt(key: Tuple[Optional[bytes], Optional[bytes], Optional[bytes]], data: Union[bytes, str], loaded: Optional[list] = None) -> bytes:
@@ -1372,7 +1422,7 @@ class _GCE:
         for the decryption of many ciphertexts with a key (e.g. the copies of
         the keys of the reports of a user, a third faster)
         """
-        key = _GCE._parse_prv_key(prv_key)
+        key = _GCE._parse_prv_key(prv_key, check=False)
         loaded = []
 
         def decrypt(data: Union[bytes, str]) -> bytes:

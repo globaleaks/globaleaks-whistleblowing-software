@@ -6,7 +6,7 @@ from twisted.internet.defer import inlineCallbacks
 from globaleaks import models
 from globaleaks.handlers.operation import OperationHandler
 from globaleaks.orm import db_log, db_write_lock, transact
-from globaleaks.rekeying import db_rekey_user, enqueue_user
+from globaleaks.rekeying import db_pq_user_key, db_rekey_user, enqueue_user
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.state import State
@@ -56,9 +56,17 @@ def change_password(session, tid, user_session, new_password, current_password):
 
         if not user.crypto_pub_key:
             # The first password change triggers the generation
-            # of the user encryption private key and its backup
-            user.crypto_pub_key = GCE.get_public_key(user_session.cc)
-            user.crypto_bkp_key, user.crypto_rec_key = GCE.generate_recovery_key(user_session.cc)
+            # of the user encryption private key and its backup.
+            #
+            # The key of the session, generated at the login, may precede
+            # the upgrade of the escrow keys: the key of a user is created
+            # hybrid whenever it can be, as the hybrid keys of the reports
+            # rely on it (see globaleaks.rekeying.db_pq_tip_key)
+            if db_pq_user_key(session, tid) and not GCE.is_pq_key(cc):
+                cc = GCE.upgrade_private_key(cc)
+
+            user.crypto_pub_key = GCE.get_public_key(cc)
+            user.crypto_bkp_key, user.crypto_rec_key = GCE.generate_recovery_key(cc)
 
         if not GCE.check_public_key(cc, user.crypto_pub_key):
             raise ValueError("The key of the session does not match the key of the user")

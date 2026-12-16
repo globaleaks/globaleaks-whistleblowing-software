@@ -10,13 +10,13 @@ from globaleaks.handlers.admin.node import db_admin_serialize_node
 from globaleaks.handlers.admin.notification import db_get_notification
 from globaleaks.handlers.public import db_get_submission_statuses
 from globaleaks.handlers.auth import db_set_receipt_hash
-from globaleaks.handlers.base import BaseHandler
+from globaleaks.handlers.base import BaseHandler, db_tip_key, with_tip_key
 from globaleaks.handlers.whistleblower.submission import decrypt_tip, \
     db_set_internaltip_answers, db_archive_questionnaire_schema, \
     db_set_internaltip_data, db_validate_answers
 from globaleaks.handlers.user import user_serialize_user
 from globaleaks.models import serializers
-from globaleaks.orm import db_get, db_log, transact
+from globaleaks.orm import db_get, db_log, db_write_lock, transact
 from globaleaks.rest import errors, requests
 from globaleaks.state import State
 from globaleaks.utils.crypto import GCE
@@ -69,6 +69,10 @@ def db_notify_recipients_of_tip_update(session, itip_id):
 
 
 def db_get_wbtip(session, itip_id, language):
+    # Under the write lock the key of the report and its content are read
+    # consistently, and never in the middle of an upgrade of the key
+    db_write_lock(session)
+
     itip = db_get(session, models.InternalTip, models.InternalTip.id == itip_id)
 
     itip.last_access = datetime_now()
@@ -84,7 +88,9 @@ def get_wbtip(session, itip_id, language):
 
 
 @transact
-def create_comment(session, tid, user_id, content, user_cc=None):
+def _create_comment(session, tid, user_id, content, tip_keys=None):
+    db_write_lock(session)
+
     itip = db_get(session,
                   models.InternalTip,
                   (models.InternalTip.id == user_id,
@@ -94,7 +100,7 @@ def create_comment(session, tid, user_id, content, user_cc=None):
 
     _content = content
     if itip.crypto_tip_pub_key:
-        tip_prv_key = GCE.unwrap_key(user_cc, itip.crypto_tip_prv_key)
+        tip_prv_key = db_tip_key(tip_keys, itip.crypto_tip_prv_key)
         _content = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, content, tip_prv_key)
 
     comment = models.Comment()
@@ -109,8 +115,17 @@ def create_comment(session, tid, user_id, content, user_cc=None):
     return ret
 
 
+def create_comment(tid, user_id, content, user_cc=None):
+    """
+    Perform _create_comment with the key of the report, decrypted in a thread (see with_tip_key)
+    """
+    return with_tip_key(tid, 'whistleblower', user_id, user_id, user_cc, _create_comment, tid, user_id, content)
+
+
 @transact
-def update_identity_information(session, tid, user_id, identity_field_id, wbi, language, user_cc=None):
+def _update_identity_information(session, tid, user_id, identity_field_id, wbi, language, tip_keys=None):
+    db_write_lock(session)
+
     itip, context = session.query(models.InternalTip, models.Context) \
                            .filter(models.InternalTip.id == user_id,
                                    models.InternalTip.status != 'closed',
@@ -133,7 +148,7 @@ def update_identity_information(session, tid, user_id, identity_field_id, wbi, l
     wbi = answers[whistleblower_identity.id][0]
 
     if itip.crypto_tip_pub_key:
-        tip_prv_key = GCE.unwrap_key(user_cc, itip.crypto_tip_prv_key)
+        tip_prv_key = db_tip_key(tip_keys, itip.crypto_tip_prv_key)
         wbi = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, json.dumps(wbi).encode(), tip_prv_key)
 
     db_set_internaltip_data(session, itip.id, 'whistleblower_identity', wbi)
@@ -145,8 +160,17 @@ def update_identity_information(session, tid, user_id, identity_field_id, wbi, l
     db_notify_recipients_of_tip_update(session, itip.id)
 
 
+def update_identity_information(tid, user_id, identity_field_id, wbi, language, user_cc=None):
+    """
+    Perform _update_identity_information with the key of the report, decrypted in a thread (see with_tip_key)
+    """
+    return with_tip_key(tid, 'whistleblower', user_id, user_id, user_cc, _update_identity_information, tid, user_id, identity_field_id, wbi, language)
+
+
 @transact
-def store_additional_questionnaire_answers(session, tid, user_id, answers, language, user_cc=None):
+def _store_additional_questionnaire_answers(session, tid, user_id, answers, language, tip_keys=None):
+    db_write_lock(session)
+
     itip, context = session.query(models.InternalTip, models.Context) \
                            .filter(models.InternalTip.id == user_id,
                                    models.InternalTip.status != 'closed',
@@ -160,7 +184,7 @@ def store_additional_questionnaire_answers(session, tid, user_id, answers, langu
     questionnaire_hash = db_archive_questionnaire_schema(session, steps)
 
     if itip.crypto_tip_pub_key:
-        tip_prv_key = GCE.unwrap_key(user_cc, itip.crypto_tip_prv_key)
+        tip_prv_key = db_tip_key(tip_keys, itip.crypto_tip_prv_key)
         answers = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, json.dumps(answers).encode(), tip_prv_key)
 
     db_set_internaltip_answers(session, itip.id, questionnaire_hash, answers)
@@ -168,15 +192,29 @@ def store_additional_questionnaire_answers(session, tid, user_id, answers, langu
     db_notify_recipients_of_tip_update(session, itip.id)
 
 
+def store_additional_questionnaire_answers(tid, user_id, answers, language, user_cc=None):
+    """
+    Perform _store_additional_questionnaire_answers with the key of the report, decrypted in a thread (see with_tip_key)
+    """
+    return with_tip_key(tid, 'whistleblower', user_id, user_id, user_cc, _store_additional_questionnaire_answers, tid, user_id, answers, language)
+
+
 @transact
 def change_receipt(session, itip_id, cc, receipt):
     """
     Transaction for updating old receipt to a new one
     """
+    db_write_lock(session)
+
     itip = session.query(models.InternalTip) \
                   .filter(models.InternalTip.id == itip_id).one_or_none()
     if itip is None:
         return
+
+    # The key of a session preceding the upgrade of the key of the
+    # whistleblower, performed by a later login, would replace the upgraded one
+    if cc and not GCE.check_public_key(cc, itip.crypto_pub_key):
+        raise errors.ForbiddenOperation
 
     key = db_set_receipt_hash(session, itip.tid, itip, receipt)
 

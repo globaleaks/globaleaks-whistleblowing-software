@@ -14,6 +14,7 @@ from globaleaks.services import tor
 
 from globaleaks.db import create_db, initialize_db, update_db, \
     sync_refresh_tenant_cache, sync_initialize_snimap
+from globaleaks.rekeying import sync_check_cryptography
 from globaleaks.rest.api import APIResourceWrapper
 from globaleaks.settings import Settings
 from globaleaks.state import State
@@ -86,6 +87,9 @@ class Service(service.Service):
             if ret == 0:
                 create_db()
                 initialize_db()
+
+            # Not started without ML-KEM on a database holding hybrid keys
+            sync_check_cryptography()
 
             for sock in self.state.http_socks:
                 listen_tcp_on_sock(reactor, sock.fileno(), self.api_factory)

@@ -511,6 +511,64 @@ class HybridKEMTests:
         self.assertTrue(crypto.GCE.is_pq_ciphertext(pq_ct))
         self.assertEqual(crypto.GCE.asymmetric_decrypt(pq_prv, pq_ct), message)
 
+    def test_generated_public_key(self):
+        for content_key in (False, True):
+            prv, pub = helpers.GCE_orig_generate_keypair(pq=True, content_key=content_key)
+            self.assertEqual(pub, crypto.GCE.get_public_key(prv))
+
+    def test_verified_keypairs_are_remembered(self):
+        prv, pub = helpers.GCE_orig_generate_keypair(pq=True, content_key=True)
+        other_prv, _ = helpers.GCE_orig_generate_keypair(pq=True, content_key=True)
+        crypto._verified_pairs.clear()
+
+        calls = []
+        real = crypto._GCE.get_public_key
+
+        def get_public_key(prv_key):
+            calls.append(prv_key)
+            return real(prv_key)
+
+        # A staticmethod: restored from the class dictionary
+        self.addCleanup(setattr, crypto._GCE, 'get_public_key', crypto._GCE.__dict__['get_public_key'])
+        crypto._GCE.get_public_key = staticmethod(get_public_key)
+
+        # The public key is derived once for a pair, at its first verification
+        for _ in range(3):
+            self.assertTrue(crypto.GCE.check_public_key(prv, pub))
+            crypto.GCE.content_decrypt_b64(prv, crypto.GCE.content_encrypt_b64(pub, b'data', prv))
+        self.assertEqual(len(calls), 1)
+
+        # A mismatching pair is not remembered
+        for _ in range(2):
+            self.assertFalse(crypto.GCE.check_public_key(other_prv, pub))
+            self.assertRaises(ValueError, crypto.GCE.content_encrypt_b64, pub, b'data', other_prv)
+        self.assertEqual(len(calls), 5)
+
+    def test_upgraded_report_key(self):
+        """
+        The upgraded key of a report keeps the legacy X25519 key and carries a content key
+        """
+        legacy_prv, legacy_pub = self.legacy_keypair()
+        legacy_ct = crypto.GCE.asymmetric_encrypt(legacy_pub, message)
+
+        prv = crypto.GCE.upgrade_private_key(legacy_prv, content_key=True)
+        pub = crypto.GCE.get_public_key(prv)
+        self.assertTrue(crypto.GCE.is_pq_key(prv))
+        self.assertEqual(crypto.GCE.get_legacy_public_key(prv), legacy_pub)
+        self.assertEqual(len(crypto._GCE._content_key(prv)), crypto.CONTENT_KEY_SIZE)
+        self.assertEqual(crypto.GCE.upgrade_private_key(prv, content_key=True), prv)
+
+        # the legacy ciphertexts, as the keys of the files, remain decryptable
+        self.assertEqual(crypto.GCE.asymmetric_decrypt(prv, legacy_ct), message)
+
+        # the content is accepted only in the content format
+        ct = crypto.GCE.content_encrypt_b64(pub, message, prv)
+        self.assertEqual(crypto.GCE.content_decrypt_b64(prv, ct), message)
+        self.assertRaises(CryptoError, crypto.GCE.content_decrypt, prv, legacy_ct)
+
+        # the keys of the users carry no content key
+        self.assertIsNone(crypto._GCE._content_key(crypto.GCE.upgrade_private_key(legacy_prv)))
+
     def test_content_format(self):
         prv, pub = self.report_keypair()
         ct = crypto.GCE.content_encrypt(pub, message, prv)
@@ -659,7 +717,8 @@ class TestHybridCrypto(HybridKEMTests, HybridCryptoTestCase):
             prv + b'==',
             b64(content + composite),
             b64(composite + content + content),
-            b64(composite + legacy + content),
+            b64(composite + content + legacy),
+            b64(composite + legacy + legacy),
             b64(composite + content + b'x'),
             b64(composite[:-1]),
             b64(composite[:ec_offset] + b'\x31' + composite[ec_offset + 1:]),

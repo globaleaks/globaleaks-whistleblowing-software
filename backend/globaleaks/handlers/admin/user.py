@@ -9,7 +9,7 @@ from globaleaks.handlers.user import parse_pgp_options, \
 from globaleaks.handlers.user.reset_password import db_generate_password_reset_token
 from globaleaks.models import fill_localized_keys
 from globaleaks.models.config import db_get_protected_users
-from globaleaks.orm import db_del, db_get, db_log, transact, tw
+from globaleaks.orm import db_del, db_get, db_log, db_write_lock, transact, tw
 from globaleaks.rekeying import db_pq_user_key
 from globaleaks.rest import errors, requests
 from globaleaks.sessions import Sessions
@@ -87,6 +87,14 @@ def db_create_user(session, tid, user_session, request, language):
     crypto_escrow_pub_key_tenant_n = config.get_val('crypto_escrow_pub_key')
 
     if encryption and crypto_escrow_pub_key_tenant_1 or crypto_escrow_pub_key_tenant_n:
+        # The kind of the key depends on the escrow keys, read under the lock
+        # as the hybrid keys of the reports rely on the keys of the users
+        # being created hybrid whenever they can be (see globaleaks.rekeying.db_pq_tip_key)
+        db_write_lock(session)
+
+        crypto_escrow_pub_key_tenant_1 = models.config.ConfigFactory(session, 1).get_val('crypto_escrow_pub_key')
+        crypto_escrow_pub_key_tenant_n = config.get_val('crypto_escrow_pub_key')
+
         cc, user.crypto_pub_key = GCE.generate_keypair(pq=db_pq_user_key(session, tid))
         user.crypto_prv_key = GCE.symmetric_encrypt_b64(key, cc)
         user.crypto_bkp_key, user.crypto_rec_key = GCE.generate_recovery_key(cc)
