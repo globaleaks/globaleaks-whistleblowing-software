@@ -168,6 +168,9 @@ def db_confirmation_check(session, tid, user_id, secret, password=False, derived
 
     :param derived: The key of a password of the previous kind derived before
                     the transaction (see auth.legacy_calculate_key_and_hash)
+    :return: True if the credential verified is the strongest one of the user:
+             False for the password of a user having the two factor
+             authentication enabled
     """
     from globaleaks.handlers.auth import db_get_legacy_key_and_hash
 
@@ -187,6 +190,8 @@ def db_confirmation_check(session, tid, user_id, secret, password=False, derived
 
         if not GCE.check_equality(hash, user.hash):
             raise errors.InvalidAuthentication
+
+    return not (password and user.two_factor_secret)
 
 
 @transact
@@ -627,9 +632,13 @@ class BaseHandler:
             # one of the transactions
             salt = yield get_confirmation_legacy_salt(self.session.user_tid, user_id, password)
             derived = yield legacy_calculate_key_and_hash(secret, salt)
-            yield confirmation_check(self.session.user_tid, user_id, secret, password, derived)
+            strongest = yield confirmation_check(self.session.user_tid, user_id, secret, password, derived)
 
-            self.budget_session().properties.pop('confirmation_failures', None)
+            # The password does not restore the budget of a user having the two
+            # factor authentication enabled: who knows it would alternate it
+            # with the codes, trying them without a limit
+            if strongest:
+                self.budget_session().properties.pop('confirmation_failures', None)
 
         yield self.verify_within_budget(verify)
 
