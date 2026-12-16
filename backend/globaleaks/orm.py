@@ -146,6 +146,10 @@ def db_log(session, **kwargs):
     session.add(entry)
 
 
+def db_after_commit(session, function, *args):
+    session.info.setdefault('after_commit', []).append((function, args))
+
+
 class transact:
     """
     Class decorator for managing transactions.
@@ -189,6 +193,7 @@ class transact:
                     session.commit()
                 except OperationalError as e:
                     session.rollback()
+                    session.info.pop('after_commit', None)
 
                     if "database is locked" not in str(e):
                         raise
@@ -203,6 +208,9 @@ class transact:
                     session.rollback()
                     raise
                 else:
+                    for f, a in session.info.pop('after_commit', []):
+                        reactor.callFromThread(f, *a)
+
                     return result
         finally:
             session.close()

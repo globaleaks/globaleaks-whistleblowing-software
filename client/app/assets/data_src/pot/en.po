@@ -2253,6 +2253,15 @@ msgstr "Copied to clipboard"
 msgid "Colors"
 msgstr "Colors"
 
+msgid "Update available"
+msgstr "Update available"
+
+msgid "The report has been updated."
+msgstr "The report has been updated."
+
+msgid "The report has been updated since your last visit."
+msgstr "The report has been updated since your last visit."
+
 msgid "Select a reporting channel:"
 msgstr "Select a reporting channel:"
 

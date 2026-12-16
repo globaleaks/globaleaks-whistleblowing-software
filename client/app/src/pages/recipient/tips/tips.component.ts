@@ -1,4 +1,5 @@
-import {Component, HostListener, OnInit, inject} from "@angular/core";
+import {Component, DestroyRef, HostListener, OnInit, inject} from "@angular/core";
+import {takeUntilDestroyed} from "@angular/core/rxjs-interop";
 import {TranslatePipe} from "@ngx-translate/core";
 import {AppConfigService} from "@app/services/root/app-config.service";
 import {NgbModal, NgbTooltipModule} from "@ng-bootstrap/ng-bootstrap";
@@ -11,6 +12,7 @@ import {TokenResource} from "@app/shared/services/token-resource.service";
 import {Router, RouterLink} from "@angular/router";
 import {rtipResolverModel} from "@app/models/resolvers/rtips-resolver-model";
 import {AuthenticationService} from "@app/services/helper/authentication.service";
+import {WebsocketService} from "@app/services/helper/websocket.service";
 import {concatMap, delay, from, tap} from "rxjs";
 import {formatDate, DatePipe} from "@angular/common";
 import {FormsModule} from "@angular/forms";
@@ -38,10 +40,13 @@ export class TipsComponent implements OnInit {
   protected appDataService = inject(AppDataService);
   private readonly translateService = inject(TranslateService);
   private readonly tokenResourceService = inject(TokenResource);
+  private readonly websocketService = inject(WebsocketService);
+  private readonly destroyRef = inject(DestroyRef);
 
   selectedTips: string[] = [];
   // On a phone the headers that sort and filter are a panel shown on request
   showListControls = false;
+  updateAvailable = false;
   index: number;
   date: { year: number; month: number };
 
@@ -63,6 +68,11 @@ export class TipsComponent implements OnInit {
   });
 
   ngOnInit() {
+    this.websocketService.connect();
+    this.websocketService.events.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => {
+      this.updateAvailable = true;
+    });
+
     if (!this.RTips.dataModel) {
       void this.router.navigate(["/recipient/home"]);
     } else {
@@ -118,6 +128,7 @@ export class TipsComponent implements OnInit {
   }
 
   reload() {
+    this.updateAvailable = false;
     this.RTips.reload();
   }
 

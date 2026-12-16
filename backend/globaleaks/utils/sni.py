@@ -80,6 +80,10 @@ class _ConnectionProxy:
         self._obj = original
         self._factory = factory
 
+    @property
+    def __class__(self):
+        return Connection
+
     def get_context(self):
         """
         A basic override of get_context to ensure that the appropriate proxy

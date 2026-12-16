@@ -95,6 +95,37 @@ class TestRTipInstance(helpers.TestHandlerWithPopulatedDB):
             yield handler.get(rtip_desc['id'])
 
     @inlineCallbacks
+    def test_get_tells_once_of_an_update_since_the_last_visit(self):
+        rtip_desc = (yield self.get_rtips())[0]
+        get = lambda: self.request(role='receiver', user_id=rtip_desc['receiver_id']).get(rtip_desc['id'])
+
+        self.assertFalse((yield get())['updated'])
+        self.assertFalse((yield get())['updated'])
+
+        yield self.set_update_date(rtip_desc['id'])
+
+        self.assertTrue((yield get())['updated'])
+        self.assertFalse((yield get())['updated'])
+
+    @inlineCallbacks
+    def test_get_does_not_tell_of_the_own_updates(self):
+        rtip_desc = (yield self.get_rtips())[0]
+        get = lambda user_id: self.request(role='receiver', user_id=user_id).get(rtip_desc['id'])
+
+        yield get(self.dummy_receiver_1['id'])
+        yield get(self.dummy_receiver_2['id'])
+
+        operation = {'operation': 'postpone', 'args': {'value': self.one_year_from_now_timestamp * 1000}}
+        yield self.request(operation, role='receiver', user_id=self.dummy_receiver_1['id']).put(rtip_desc['id'])
+
+        self.assertFalse((yield get(self.dummy_receiver_1['id']))['updated'])
+        self.assertTrue((yield get(self.dummy_receiver_2['id']))['updated'])
+
+    @transact
+    def set_update_date(self, session, itip_id):
+        session.get(models.InternalTip, itip_id).update_date = datetime_now()
+
+    @inlineCallbacks
     def test_get_completes_the_copies_of_the_key_of_a_report(self):
         yield helpers.drop_report_key_copies()
 

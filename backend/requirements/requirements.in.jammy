@@ -1,4 +1,5 @@
 acme==1.21.0
+autobahn==21.11.1
 brotli==1.0.9
 cryptography==3.4.8
 idna==2.10

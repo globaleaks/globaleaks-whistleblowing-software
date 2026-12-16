@@ -1,4 +1,5 @@
 acme==4.0.0
+autobahn==24.4.2
 brotli==1.2.0
 cryptography==46.0.5
 fpdf2==2.8.4

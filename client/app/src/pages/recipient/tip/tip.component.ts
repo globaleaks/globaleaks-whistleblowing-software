@@ -1,4 +1,5 @@
-import {ChangeDetectorRef, Component, OnInit, inject} from "@angular/core";
+import {ChangeDetectorRef, Component, DestroyRef, OnInit, inject} from "@angular/core";
+import {takeUntilDestroyed} from "@angular/core/rxjs-interop";
 import {FormsModule} from "@angular/forms";
 import {ActivatedRoute, Router, RouterLink} from "@angular/router";
 import {AppConfigService} from "@app/services/root/app-config.service";
@@ -24,6 +25,7 @@ import {
 } from "@app/shared/modals/tip-operation-postpone/tip-operation-postpone.component";
 import {TransferAccessComponent} from "@app/shared/modals/transfer-access/transfer-access.component";
 import {AuthenticationService} from "@app/services/helper/authentication.service";
+import {WebsocketService} from "@app/services/helper/websocket.service";
 import {ExchangeReport, RecieverTipData} from "@app/models/receiver/receiver-tip-data";
 import {Receiver} from "@app/models/app/public-model";
 import {ReopenSubmissionComponent} from "@app/shared/modals/reopen-submission/reopen-submission.component";
@@ -40,6 +42,7 @@ import {TipAuditLogComponent} from "@app/shared/modals/tip-audit-log/tip-audit-l
 import {AccessCodeComponent} from "@app/shared/modals/access-code/access-code.component";
 import {ExchangeReportComponent} from "@app/shared/modals/exchange-report/exchange-report.component";
 import {ConfirmationComponent} from "@app/shared/modals/confirmation/confirmation.component";
+import {RenderSchedulerService} from "@app/shared/services/render-scheduler.service";
 import {
   RequestAdditionalQuestionnaireComponent
 } from "@app/shared/modals/request-additional-questionnaire/request-additional-questionnaire.component";
@@ -91,6 +94,10 @@ export class TipComponent implements OnInit {
   protected RTipService = inject(ReceiverTipService);
   protected authenticationService = inject(AuthenticationService);
   private readonly titleService = inject(TitleService);
+  private readonly websocketService = inject(WebsocketService);
+  private readonly destroyRef = inject(DestroyRef);
+  private readonly renderScheduler = inject(RenderSchedulerService);
+  private noticeTimeout: ReturnType<typeof setTimeout>;
 
 
   tip_id: string | null;
@@ -99,6 +106,7 @@ export class TipComponent implements OnInit {
   ctx: string;
   showEditLabelInput: boolean;
   loading = true;
+  updateAvailable = false;
   communicationsCollapsed = false;
   redactMode = false;
   submission: any;
@@ -107,13 +115,31 @@ export class TipComponent implements OnInit {
     this.activatedRoute.paramMap.subscribe(params => {
       const tipId = params.get("tip_id");
       if (tipId && tipId !== this.tip_id) {
-        this.loadTipData(tipId);
+        this.loadTipData(tipId, true);
+      }
+    });
+
+    this.websocketService.connect();
+    this.websocketService.events.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(event => {
+      if (event.id === this.tip_id) {
+        this.updateAvailable = true;
+        this.showUpdateNotice();
       }
     });
   }
 
-  loadTipData(tipId: string | null = this.activatedRoute.snapshot.paramMap.get("tip_id")) {
+  showUpdateNotice() {
+    this.appDataService.notice = "The report has been updated.";
+    clearTimeout(this.noticeTimeout);
+    this.noticeTimeout = setTimeout(() => {
+      this.appDataService.notice = "";
+      this.renderScheduler.schedule();
+    }, 3000);
+  }
+
+  loadTipData(tipId: string | null = this.activatedRoute.snapshot.paramMap.get("tip_id"), visit = false) {
     this.tip_id = tipId;
+    this.updateAvailable = false;
     const requestObservable: Observable<any> = this.httpService.receiverTip(this.tip_id);
     this.loading = true;
     this.RTipService.reset();
@@ -124,6 +150,7 @@ export class TipComponent implements OnInit {
           if (!response) {
             return;
           }
+          response.updated = response.updated && visit;
           // The report may reference a context hidden from the public listing;
           // resolve it on demand so its metadata is available for display.
           this.appConfigServices.loadContext(response.context_id).subscribe(() => {

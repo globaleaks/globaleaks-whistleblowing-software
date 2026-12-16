@@ -8,6 +8,7 @@ from globaleaks.models import serializers
 from globaleaks.orm import db_log, transact
 from globaleaks.utils.crypto import GCE
 from globaleaks.utils.utility import datetime_now
+from globaleaks.utils.websocket import db_push_report_update
 
 
 @transact
@@ -30,6 +31,7 @@ def register_ifile_on_db(session, tid, internaltip_id, uploaded_file):
 
     itip.update_date = now
     itip.last_access = now
+    db_push_report_update(session, itip.id)
 
     if itip.crypto_tip_pub_key:
         for k in ['name', 'type', 'size', 'hash_sha256', 'hash_sha512']:

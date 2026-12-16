@@ -26,6 +26,7 @@ from globaleaks.transactions import db_escrow_key
 from globaleaks.utils.crypto import GCE, generateRandomKey, sha256
 from globaleaks.utils.json import JSONEncoder
 from globaleaks.utils.utility import datetime_now, datetime_null, get_expiration
+from globaleaks.utils.websocket import db_push_report_update
 
 
 def db_exchange_enabled(session, type, tid):
@@ -786,6 +787,7 @@ def db_record_exchange_origin(session, itip, stage, tid, target_tid, exchange, s
     session.add(transmission)
 
     origin.update_date = itip.creation_date
+    db_push_report_update(session, origin.id, source_user.id)
 
 
 def db_create_exchange_receivertips(session, receivers, itip, encryption, crypto_tip_prv_key):
@@ -884,6 +886,8 @@ def db_create_exchange_report(session, tid, user_session, type, request, languag
 
     db_grant_source_access(session, tid, itip, source_itip, source_user, receivers,
                            encryption, crypto_tip_prv_key)
+
+    db_push_report_update(session, itip.id, user_session.user_id)
 
     log_data = {
         'source_tid': tid,

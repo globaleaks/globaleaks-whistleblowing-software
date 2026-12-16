@@ -1,9 +1,10 @@
 <div id="TipInfoBox" class="card">
   <div class="card-body">
-    <div class="text-center mb-2">
-      <span class="fw-bold">ID:</span>
-      <span>{{tipService().tip.id}}</span>
-    </div>
+    @if (getReceiverTip()?.updated) {
+      <div class="text-center mb-2">
+        <span class="fw-bold">{{'The report has been updated since your last visit.' | translate}}</span>
+      </div>
+    }
     <table class="table table-borderless">
       <thead>
         <tr>

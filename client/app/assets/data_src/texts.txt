@@ -707,3 +707,6 @@ Not customizable
 Enable login by access code
 Not in use
 Colors
+Update available
+The report has been updated.
+The report has been updated since your last visit.

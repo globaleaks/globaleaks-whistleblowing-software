@@ -22,6 +22,7 @@ from globaleaks.transactions import db_escrow_key, db_stat_key
 from globaleaks.utils.crypto import sha256, sha512, GCE
 from globaleaks.utils.json import JSONEncoder
 from globaleaks.utils.utility import get_expiration, datetime_null, parse_iso8601
+from globaleaks.utils.websocket import db_push_report_update
 
 
 # Maximum nesting depth traversed when indexing/masking questionnaire answers.
@@ -1015,6 +1016,8 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
         # the operator that loaded the report is not reminded of it as unread
         if user.id == operator_id:
             rtip.last_access = itip.update_date
+
+    db_push_report_update(session, itip.id, operator_id)
 
 
 @transact

@@ -32,6 +32,7 @@ from globaleaks.utils.fs import directory_traversal_check
 from globaleaks.utils.json import JSONEncoder
 from globaleaks.utils.templating import Templating, mail_uses_smtp2
 from globaleaks.utils.utility import datetime_now, datetime_null
+from globaleaks.utils.websocket import db_push_report_update
 from globaleaks.models.config import db_get_config_variable
 
 @transact
@@ -74,6 +75,8 @@ def db_notify_report_update(session, user, rtip, itip):
     }))
 
 def db_notify_recipients_of_tip_update(session, itip_id):
+    db_push_report_update(session, itip_id)
+
     for user, rtip, itip in session.query(models.User, models.ReceiverTip, models.InternalTip) \
                                    .filter(models.User.id == models.ReceiverTip.receiver_id,
                                            models.ReceiverTip.internaltip_id == models.InternalTip.id,
@@ -107,6 +110,7 @@ def create_comment(session, tid, user_id, content):
                    models.InternalTip.tid == tid))
 
     itip.update_date = itip.last_access = datetime_now()
+    db_push_report_update(session, itip.id)
 
     _content = content
     hash_sha256 = sha256(content)

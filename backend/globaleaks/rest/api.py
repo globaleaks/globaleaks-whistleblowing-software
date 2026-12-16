@@ -48,6 +48,7 @@ from globaleaks.rest import decorators, errors
 from globaleaks.state import State, extract_exception_traceback_and_schedule_email
 from globaleaks.utils.json import JSONEncoder
 from globaleaks.utils.oidc import extract_bearer_token
+from globaleaks.utils import websocket
 from globaleaks.utils.sock import is_ip_address
 from globaleaks.orm import db_log
 
@@ -359,6 +360,7 @@ class APIResourceWrapper(Resource):
         self.registry = Trie()
         self.handler = None
         self.static_routes = {}
+        self.ws_resource = websocket.Resource()
 
         for prefix, handler, regexp in api_spec:
             # The class is looked at on its own: a handler subclassing another one already
@@ -588,6 +590,9 @@ class APIResourceWrapper(Resource):
             return b''
 
         request_path = request.path.decode()
+
+        if request_path == '/ws':
+            return self.ws_resource.render(request)
 
         if request_path in State.tenants[request.tid].cache['redirects']:
             request.redirect(State.tenants[request.tid].cache['redirects'][request_path])

@@ -37,6 +37,7 @@ export class RecieverTipData {
   identity_provided: boolean;
   last_access: string;
   itip_last_access: string;
+  updated: boolean;
   counterpart_last_access: string;
   owned: boolean;
   score: number;

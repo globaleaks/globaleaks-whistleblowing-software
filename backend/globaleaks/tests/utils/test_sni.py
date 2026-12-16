@@ -137,3 +137,6 @@ class TestSNIMap(unittest.TestCase):
         self.assertRaises(tls.ValidationException, self.snimap.load_files, cert, self.key)
 
         self.assertIsNone(self.snimap.fixed_context)
+
+    def test_a_connection_is_seen_as_an_openssl_connection(self):
+        self.assertIsInstance(self.snimap.serverConnectionForTLS(None), SSL.Connection)

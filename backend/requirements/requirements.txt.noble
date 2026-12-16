@@ -8,6 +8,9 @@ attrs==26.1.0 \
     # via
     #   service-identity
     #   twisted
+autobahn==23.1.2 \
+    --hash=sha256:c5ef8ca7422015a1af774a883b8aef73d4954c9fcd182c9b5244e08e973f7c3a
+    # via -r scripts/../backend/requirements/requirements.in.noble
 automat==25.4.16 \
     --hash=sha256:0017591a5477066e90d26b0e696ddc143baafd87b588cfac8100bc6be9634de0 \
     --hash=sha256:04e9bce696a8d5671ee698005af6e5a9fa15354140a87f4870744604dcdd3ba1
@@ -760,6 +763,10 @@ twisted==24.3.0 \
     # via
     #   -r scripts/../backend/requirements/requirements.in.noble
     #   txtorcon
+txaio==26.11.1 \
+    --hash=sha256:036e11153f7cf73351ad4d001dbda3b139941cac0708a39b8fb663482383d3d9 \
+    --hash=sha256:c0f8f8d3571112ada72dbb4d2282dc9aca895e392283c2a63eb301386375e072
+    # via autobahn
 txtorcon==23.11.0 \
     --hash=sha256:59ec801a38d6ea3cedc544cfcdb8e6f180b55d51bf9a01224b09f4bf48262f6b \
     --hash=sha256:71f85ae93d76d726510059c9ed74e608bc5a5c9f7d103853b49e414280406a2f

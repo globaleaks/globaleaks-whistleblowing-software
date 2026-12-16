@@ -35,6 +35,7 @@ from globaleaks.utils.crypto import GCE, sha256, sha512
 from globaleaks.utils.fs import directory_traversal_check
 from globaleaks.utils.templating import Templating, mail_uses_smtp2
 from globaleaks.utils.utility import datetime_now, datetime_null, datetime_never, get_expiration
+from globaleaks.utils.websocket import db_push_report_update
 from globaleaks.utils.json import JSONEncoder
 from globaleaks.models.config import db_get_config_variable
 from io import BytesIO
@@ -176,6 +177,7 @@ def grant_tip_access(session, tid, user_session, itip_id, receiver_id):
     new_receiver, _ = db_grant_tip_access(session, tid, user_session, itip, rtip, receiver_id)
     if new_receiver:
         db_notify_grant_access(session, new_receiver)
+        db_push_report_update(session, itip.id, user_id)
         db_log(session, tid=tid, type='grant_access', user_id=user_id, object_id=itip.id, data=log_data)
 
 
@@ -191,6 +193,8 @@ def revoke_tip_access(session, tid, user_session, itip_id, receiver_id):
 
     if user_id == receiver_id or not user_session.permissions.can_grant_access_to_reports:
         raise errors.ForbiddenOperation
+
+    db_push_report_update(session, itip.id, user_id)
 
     if db_revoke_tip_access(session, tid, user, itip, receiver_id):
         db_log(session, tid=tid, type='revoke_access', user_id=user_id, object_id=itip.id, data=log_data)
@@ -210,6 +214,8 @@ def transfer_tip_access(session, tid, user_session, itip_id, receiver_id):
 
     new_receiver, _ = db_grant_tip_access(session, tid, user_session, itip, rtip, receiver_id)
     if new_receiver:
+        db_push_report_update(session, itip.id, user_id)
+
         if not db_revoke_tip_access(session, tid, user, itip, user_id):
             raise errors.ForbiddenOperation
 
@@ -654,6 +660,7 @@ def update_tip_submission_status(session, tid, user_id, rtip_id, status_id, subs
 
     if itip.status != status_id or itip.substatus != substatus_id:
         itip.update_date = rtip.last_access = datetime_now()
+        db_push_report_update(session, itip.id, user_id)
 
     # send mail notification to all users with access to the report excluding <user_id>
     for user in session.query(models.User) \
@@ -769,6 +776,9 @@ def register_rfile_on_db(session, tid, user_id, itip_id, uploaded_file):
     if visibility == 'public':
         itip.update_date = rtip.last_access
 
+    if visibility != 'personal':
+        db_push_report_update(session, itip.id, user_id)
+
     if itip.crypto_tip_pub_key:
         for k in ['name', 'description', 'type', 'size', 'hash_sha256', 'hash_sha512']:
             if k == 'size':
@@ -810,6 +820,8 @@ def db_get_rtip(session, tid, user_id, itip_id, language, user_cc=None):
 
     db_complete_report_key_copies(session, itip, rtip.crypto_tip_prv_key, user_cc)
 
+    updated = rtip.access_date != datetime_null() and rtip.last_access < itip.update_date
+
     rtip.last_access = datetime_now()
     if rtip.access_date == datetime_null():
         rtip.access_date = rtip.last_access
@@ -825,10 +837,12 @@ def db_get_rtip(session, tid, user_id, itip_id, language, user_cc=None):
     if itip.status == 'new' and itip.is_owned_by(tid):
         itip.update_date = rtip.last_access
         db_update_submission_status(session, tid, user_id, itip, 'opened')
+        db_push_report_update(session, itip.id, user_id)
 
     db_log(session, tid=tid, type='access_report', user_id=user_id, object_id=itip.id)
 
     report = serializers.serialize_rtip(session, itip, rtip, language)
+    report['updated'] = updated
     if itip.crypto_tip_pub_key and not rtip.crypto_tip_prv_key:
         request_data = report.get('data', {}).get('request')
         report['data'] = {}
@@ -1096,6 +1110,8 @@ def delete_rtip(session, tid, user_session, itip_id):
 
     db_enforce_report_ownership(tid, itip)
 
+    db_push_report_update(session, itip.id, user_session.user_id)
+
     db_delete_itip(session, itip.id)
 
     db_log(session, tid=tid, type='delete_report', user_id=user_session.user_id, object_id=itip.id)
@@ -1177,7 +1193,8 @@ def reset_expiration(session, tid, user_session, itip_id):
 
     prev_expiration_date = itip.expiration_date
     itip.expiration_date = datetime_never()
-    itip.update_date = datetime_now()
+    itip.update_date = rtip.last_access = datetime_now()
+    db_push_report_update(session, itip.id, user_id)
 
     log_data = {
       'prev_expiration_date': int(datetime.timestamp(prev_expiration_date)),
@@ -1208,6 +1225,8 @@ def postpone_expiration(session, tid, user_session, itip_id, expiration_date):
     db_enforce_report_ownership(tid, itip)
 
     prev_expiration_date, curr_expiration_date = db_postpone_expiration(session, itip, expiration_date)
+    rtip.last_access = itip.update_date
+    db_push_report_update(session, itip.id, user_id)
 
     log_data = {
       'prev_expiration_date': int(datetime.timestamp(prev_expiration_date)),
@@ -1306,6 +1325,7 @@ def db_decide_request(session, tid, user_id, itip, value):
     # The authorization enables a single report; the request stays a request
     itip.allow_transmission = bool(value)
     itip.update_date = datetime_now()
+    db_push_report_update(session, itip.id, user_id)
 
     # Denying closes the request and frees the issuer to file another; authorizing reopens it
     db_update_submission_status(session, tid, user_id, itip,
@@ -1336,10 +1356,11 @@ def set_internaltip_variable(session, tid, user_id, itip_id, key, value):
     :param key: A key of the property to be set
     :param value: A value to be assigned to the property
     """
-    user, _, itip = db_access_rtip(session, tid, user_id, itip_id)
+    user, rtip, itip = db_access_rtip(session, tid, user_id, itip_id)
 
     if key == 'allow_transmission':
         db_decide_request(session, tid, user_id, itip, value)
+        rtip.last_access = itip.update_date
         return
 
     if key in ('label', 'important'):
@@ -1407,7 +1428,7 @@ def request_additional_questionnaire(session, tid, user_id, itip_id, questionnai
     :param itip_id: An itip ID of the report the questionnaire is asked of
     :param questionnaire_id: The questionnaire the report is asked to fill,
     """
-    _, _, itip = db_access_rtip(session, tid, user_id, itip_id)
+    _, rtip, itip = db_access_rtip(session, tid, user_id, itip_id)
 
     # Asked by the owning recipients only: the other side of an exchange operates nothing
     db_enforce_report_ownership(tid, itip)
@@ -1424,7 +1445,8 @@ def request_additional_questionnaire(session, tid, user_id, itip_id, questionnai
                data={'questionnaire_id': itip.additional_questionnaire_id})
 
         itip.additional_questionnaire_id = ''
-        itip.update_date = datetime_now()
+        itip.update_date = rtip.last_access = datetime_now()
+        db_push_report_update(session, itip.id, user_id)
 
         return
 
@@ -1435,7 +1457,8 @@ def request_additional_questionnaire(session, tid, user_id, itip_id, questionnai
         raise errors.InputValidationError("Invalid questionnaire")
 
     itip.additional_questionnaire_id = questionnaire.id
-    itip.update_date = datetime_now()
+    itip.update_date = rtip.last_access = datetime_now()
+    db_push_report_update(session, itip.id, user_id)
 
     db_log(session, tid=tid, type='request_additional_questionnaire',
            user_id=user_id, object_id=itip.id,
@@ -1576,6 +1599,9 @@ def create_comment(session, tid, user_id, itip_id, content, visibility='public')
     if visibility == 'public':
         itip.update_date = rtip.last_access
 
+    if visibility != 'personal':
+        db_push_report_update(session, itip.id, user_id)
+
     hash_sha256 = sha256(content)
     hash_sha512 = sha512(content)
     _content = content
@@ -1644,6 +1670,7 @@ def create_redaction(session, tid, user_session, data):
         raise errors.ForbiddenOperation
 
     itip.update_date = rtip.last_access = datetime_now()
+    db_push_report_update(session, itip.id, user_id)
 
     reference_id = data.get('reference_id')
 

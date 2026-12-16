@@ -9,6 +9,7 @@ import { LanguagesSupported, Root } from "@app/models/app/public-model";
 export class AppDataService {
   language = "en";
   errorCodes = new ErrorCodes();
+  notice = "";
   pageTitle = "Globaleaks";
   projectTitle = "";
   header_title = "";
