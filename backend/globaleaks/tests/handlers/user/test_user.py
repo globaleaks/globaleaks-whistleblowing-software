@@ -15,6 +15,7 @@ from globaleaks.handlers import user
 from globaleaks.handlers.user import operation
 from globaleaks.handlers.user.operation import UserOperationHandler
 from globaleaks.handlers.base import BaseHandler
+from globaleaks.models.config import ConfigFactory
 from globaleaks.orm import tw
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
@@ -240,6 +241,24 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
                                                               {'current_password': WRONG_KEY,
                                                                'new_password': NEW_KEY}),
                                  errors.InvalidAuthentication)
+
+    @inlineCallbacks
+    def test_user_change_password_without_encryption_keeps_the_key_of_the_user(self):
+        # The key of a user is encrypted with the new password also on a
+        # tenant without encryption
+        yield tw(lambda session: ConfigFactory(session, 1).set_val('encryption', False))
+
+        new_key = GCE.derive_key(generateRandomPassword(20), helpers.VALID_SALT)
+        yield self._test_operation_handler('change_password',
+                                           {'current_password': helpers.VALID_KEY,
+                                            'new_password': new_key})
+
+        def get_keys(session):
+            user = session.query(models.User).filter(models.User.id == self.dummyReceiver_1['id']).one()
+            return user.crypto_prv_key, user.crypto_pub_key
+
+        crypto_prv_key, crypto_pub_key = yield tw(get_keys)
+        self.assertTrue(GCE.check_public_key(GCE.symmetric_decrypt_b64(new_key, crypto_prv_key), crypto_pub_key))
 
     @inlineCallbacks
     def test_user_change_password_wrong_current_passwords_within_the_budget(self):
