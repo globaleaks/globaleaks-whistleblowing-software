@@ -294,10 +294,17 @@ class UserOperationHandler(OperationHandler):
         # They are consumed, and the key of the session updated, also when the
         # client disconnects while the change is being committed, that cancels
         # the handler and not the transaction
-        yield shield(change_password(self.session.user_tid,
-                                     self.session,
-                                     new_password,
-                                     current_password).addCallback(consume))
+        #
+        # A wrong current password is counted with the wrong confirmations, also
+        # when the client disconnects: the change, if the password is right, is
+        # committed anyway. A right one does not restore the budget: refused as
+        # the new password it changes nothing, and would let who knows it try
+        # the codes of the two factor authentication without a limit
+        yield shield(self.verify_within_budget(
+            lambda: change_password(session.user_tid,
+                                    session,
+                                    new_password,
+                                    current_password).addCallback(consume)))
 
     def get_users_names(self, req_args, *args, **kwargs):
         return get_users_names(self.session.user_tid)

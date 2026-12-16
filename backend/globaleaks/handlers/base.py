@@ -613,11 +613,37 @@ class BaseHandler:
         transaction: on the reactor the query, and the key derivation of the
         passwords of the previous kind, would hold every other request
         """
-        user_id = self.session.user_id
-
         from globaleaks.handlers.auth import legacy_calculate_key_and_hash
 
-        # The confirmations of a session are verified one at a time: verified
+        user_id = self.session.user_id
+
+        @inlineCallbacks
+        def verify():
+            # A malformed confirmation fails as a wrong one
+            secret = decodeString(self.request.headers.get(b'x-confirmation', b''))
+
+            # The derivation of a password of the previous kind takes the
+            # thread of the derivations, as the ones of the logins, and not
+            # one of the transactions
+            salt = yield get_confirmation_legacy_salt(self.session.user_tid, user_id, password)
+            derived = yield legacy_calculate_key_and_hash(secret, salt)
+            yield confirmation_check(self.session.user_tid, user_id, secret, password, derived)
+
+            self.budget_session().properties.pop('confirmation_failures', None)
+
+        yield self.verify_within_budget(verify)
+
+    @inlineCallbacks
+    def verify_within_budget(self, verify):
+        """
+        Perform a verification of the credentials of the user of the session,
+        counting its failures
+
+        :param verify: A function raising InvalidAuthentication or
+                       InvalidTwoFactorAuthCode on a wrong credential
+        :return: The result of the function
+        """
+        # The credentials of a session are verified one at a time: verified
         # at once, each would be counted only once verified, and a row of them
         # sent together would all be verified beyond the budget
         holder = self.budget_session()
@@ -625,23 +651,15 @@ class BaseHandler:
         yield lock.acquire()
 
         try:
-            # The confirmations verified meanwhile may have exhausted the
+            # The credentials verified meanwhile may have exhausted the
             # budget and ended the session
             if self.session.id not in Sessions:
                 raise errors.InvalidAuthentication
 
             try:
-                # A malformed confirmation fails as a wrong one
-                secret = decodeString(self.request.headers.get(b'x-confirmation', b''))
-
-                # The derivation of a password of the previous kind takes the
-                # thread of the derivations, as the ones of the logins, and not
-                # one of the transactions
-                salt = yield get_confirmation_legacy_salt(self.session.user_tid, user_id, password)
-                derived = yield legacy_calculate_key_and_hash(secret, salt)
-                yield confirmation_check(self.session.user_tid, user_id, secret, password, derived)
+                ret = yield verify()
             except (errors.InvalidAuthentication, errors.InvalidTwoFactorAuthCode):
-                # Count consecutive failed confirmations and drop the session once
+                # Count consecutive failures and drop the session once
                 # the budget is exhausted: this prevents a session-holding attacker
                 # from brute forcing the six-digit TOTP or the password used to
                 # authorize sensitive operations (e.g. disable_2fa, get_recovery_key).
@@ -659,7 +677,7 @@ class BaseHandler:
 
                 raise
 
-            holder.properties.pop('confirmation_failures', None)
+            return ret
         finally:
             lock.release()
             if not lock.locked and not lock.waiting:
