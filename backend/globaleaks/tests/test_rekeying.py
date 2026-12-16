@@ -660,7 +660,8 @@ class TestRekeying(RekeyingTestCase):
             session.properties['password_change_needed'] = True
             plain = session.id
 
-            handler = SimpleNamespace(session=Sessions.get(plain), session_id_cleartext=None if by_token else plain)
+            handler = SimpleNamespace(session=Sessions.get(plain), session_id_cleartext=None if by_token else plain,
+                                      verify_within_budget=lambda verify: verify())
             yield user_operation.UserOperationHandler.change_password(handler, {'new_password': Base64Encoder.encode(os.urandom(32)).decode()})
             self.assertTrue(GCE.is_pq_key(handler.session.cc))
 

@@ -242,6 +242,45 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
                                  errors.InvalidAuthentication)
 
     @inlineCallbacks
+    def test_user_change_password_wrong_current_passwords_within_the_budget(self):
+        # The wrong current passwords are counted with the wrong confirmations,
+        # also if the client disconnects, and at the fifth the session is ended;
+        # the right one, refused as the new password, does not restore the budget
+        self.patch(BaseHandler, 'check_confirmation', BaseHandler.real_check_confirmation)
+
+        session = Sessions.new(1, self.dummyReceiver_1['id'], 1, 'receiver', helpers.USER_PRV_KEY, False,
+                               dpop_jkt=helpers.DPOP_JKT)
+
+        wrong_key = base64.b64encode(b'x' * 32).decode()
+
+        def put(operation, args, confirmation=''):
+            return self.request({'operation': operation, 'args': args},
+                                headers={b'x-session': session.id, 'x-confirmation': confirmation},
+                                uri=b'https://globaleaks.org/api/user/operations').put()
+
+        def change_password(key):
+            return put('change_password', {'current_password': key, 'new_password': key})
+
+        wrong_confirmation = base64.b64encode(wrong_key.encode('utf-16-le')).decode()
+        yield self.assertFailure(put('get_recovery_key', {}, wrong_confirmation), errors.InvalidAuthentication)
+
+        for _ in range(2):
+            yield self.assertFailure(change_password(wrong_key), errors.InvalidAuthentication)
+
+        yield self.assertFailure(change_password(helpers.VALID_KEY), errors.PasswordReuseError)
+
+        # The client disconnecting before the answer
+        d = change_password(wrong_key)
+        d.cancel()
+        yield self.assertFailure(d, CancelledError)
+
+        self.assertIsNotNone(Sessions.get(session.id))
+
+        # Verified after the one left by the client, the two exhaust the budget
+        yield self.assertFailure(change_password(wrong_key), errors.InvalidAuthentication)
+        self.assertIsNone(Sessions.get(session.id))
+
+    @inlineCallbacks
     def test_user_change_password_refuses_invalid_keys(self):
         # Missing, not a string, not base64, not the 32 bytes of a key
         for args in ({},
