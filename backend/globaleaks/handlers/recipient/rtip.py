@@ -15,13 +15,13 @@ from globaleaks import models
 from globaleaks.handlers.admin.context import admin_serialize_context
 from globaleaks.handlers.admin.node import db_admin_serialize_node
 from globaleaks.handlers.admin.notification import db_get_notification
-from globaleaks.handlers.base import BaseHandler
+from globaleaks.handlers.base import BaseHandler, db_tip_key, with_tip_key
 from globaleaks.handlers.operation import OperationHandler
 from globaleaks.handlers.whistleblower.submission import db_create_receivertip, decrypt_tip, MAX_ANSWERS_DEPTH
 from globaleaks.handlers.whistleblower.wbtip import db_file_is_masked, db_notify_report_update
 from globaleaks.handlers.user import user_serialize_user
 from globaleaks.models import serializers
-from globaleaks.orm import db_get, db_del, db_log, transact
+from globaleaks.orm import db_get, db_del, db_log, db_write_lock, transact
 from globaleaks.rest import errors, requests
 from globaleaks.settings import Settings
 from globaleaks.state import State
@@ -64,7 +64,7 @@ def db_notify_grant_access(session, user):
     }))
 
 
-def db_grant_tip_access(session, tid, user_id, user_cc, itip, rtip, receiver_id):
+def db_grant_tip_access(session, tid, user_id, user_cc, itip, rtip, receiver_id, tip_keys=None):
     """
     Transaction for granting a user access to a report
 
@@ -75,6 +75,7 @@ def db_grant_tip_access(session, tid, user_id, user_cc, itip, rtip, receiver_id)
     :param itip: An itip on which to perform operation
     :param rtip: An rtip on which to perform operation
     :param receiver_id: A user ID of the the user to which grant access to the report
+    :param tip_keys: The copies of the key of the report decrypted (see with_tip_key)
     """
     existing = session.query(models.ReceiverTip).filter(models.ReceiverTip.receiver_id == receiver_id,
                                                         models.ReceiverTip.internaltip_id == itip.id).one_or_none()
@@ -95,7 +96,7 @@ def db_grant_tip_access(session, tid, user_id, user_cc, itip, rtip, receiver_id)
 
     _tip_key = b''
     if itip.crypto_tip_pub_key:
-        _tip_key = GCE.asymmetric_decrypt_b64(user_cc, rtip.crypto_tip_prv_key)
+        _tip_key = db_tip_key(tip_keys, rtip.crypto_tip_prv_key)
         if not GCE.check_public_key(_tip_key, itip.crypto_tip_pub_key):
             raise ValueError("The key of the report does not match its public key")
 
@@ -142,7 +143,9 @@ def db_revoke_tip_access(session, tid, user_id, itip, receiver_id):
 
 
 @transact
-def grant_tip_access(session, tid, user_id, user_cc, itip_id, receiver_id):
+def _grant_tip_access(session, tid, user_id, user_cc, itip_id, receiver_id, tip_keys=None):
+    db_write_lock(session)
+
     log_data = {
         'recipient_id': receiver_id
     }
@@ -151,10 +154,17 @@ def grant_tip_access(session, tid, user_id, user_cc, itip_id, receiver_id):
     if user_id == receiver_id or not user.can_grant_access_to_reports:
         raise errors.ForbiddenOperation
 
-    new_receiver, _ = db_grant_tip_access(session, tid, user, user_cc, itip, rtip, receiver_id)
+    new_receiver, _ = db_grant_tip_access(session, tid, user, user_cc, itip, rtip, receiver_id, tip_keys)
     if new_receiver:
         db_notify_grant_access(session, new_receiver)
         db_log(session, tid=tid, type='grant_access', user_id=user_id, object_id=itip.id, data=log_data)
+
+
+def grant_tip_access(tid, user_id, user_cc, itip_id, receiver_id):
+    """
+    Perform _grant_tip_access with the key of the report, decrypted before (see with_tip_key)
+    """
+    return with_tip_key(tid, 'receiver', user_id, itip_id, user_cc, _grant_tip_access, tid, user_id, user_cc, itip_id, receiver_id)
 
 
 @transact
@@ -172,7 +182,9 @@ def revoke_tip_access(session, tid, user_id, itip_id, receiver_id):
 
 
 @transact
-def transfer_tip_access(session, tid, user_id, user_cc, itip_id, receiver_id):
+def _transfer_tip_access(session, tid, user_id, user_cc, itip_id, receiver_id, tip_keys=None):
+    db_write_lock(session)
+
     log_data = {
         'recipient_id': receiver_id
     }
@@ -181,13 +193,20 @@ def transfer_tip_access(session, tid, user_id, user_cc, itip_id, receiver_id):
     if user_id == receiver_id or not user.can_transfer_access_to_reports:
         raise errors.ForbiddenOperation
 
-    new_receiver, _ = db_grant_tip_access(session, tid, user, user_cc, itip, rtip, receiver_id)
+    new_receiver, _ = db_grant_tip_access(session, tid, user, user_cc, itip, rtip, receiver_id, tip_keys)
     if new_receiver:
         if not db_revoke_tip_access(session, tid, user, itip, user_id):
             raise errors.ForbiddenOperation
 
         db_notify_grant_access(session, new_receiver)
         db_log(session, tid=tid, type='transfer_access', user_id=user_id, object_id=itip.id, data=log_data)
+
+
+def transfer_tip_access(tid, user_id, user_cc, itip_id, receiver_id):
+    """
+    Perform _transfer_tip_access with the key of the report, decrypted before (see with_tip_key)
+    """
+    return with_tip_key(tid, 'receiver', user_id, itip_id, user_cc, _transfer_tip_access, tid, user_id, user_cc, itip_id, receiver_id)
 
 
 def db_get_ttl(session, orm_object_model, orm_object_id):
@@ -691,7 +710,7 @@ def db_access_rfile(session, tid, user_id, rfile_id):
 
 
 @transact
-def register_rfile_on_db(session, tid, user_id, itip_id, uploaded_file, user_cc=None):
+def _register_rfile_on_db(session, tid, user_id, itip_id, uploaded_file, tip_keys=None):
     """
     Register a file on the database
 
@@ -701,6 +720,8 @@ def register_rfile_on_db(session, tid, user_id, itip_id, uploaded_file, user_cc=
     :param uploaded_file: A file to be attached
     :return: A descriptor of the file
     """
+    db_write_lock(session)
+
     rtip, itip = session.query(models.ReceiverTip, models.InternalTip) \
                         .filter(models.InternalTip.id == itip_id,
                                 models.ReceiverTip.receiver_id == user_id,
@@ -712,7 +733,9 @@ def register_rfile_on_db(session, tid, user_id, itip_id, uploaded_file, user_cc=
         itip.update_date = rtip.last_access
 
     if itip.crypto_tip_pub_key:
-        tip_prv_key = GCE.unwrap_key(user_cc, rtip.crypto_tip_prv_key)
+        # Encrypted in a copy: the transaction may be performed again
+        uploaded_file = dict(uploaded_file)
+        tip_prv_key = db_tip_key(tip_keys, rtip.crypto_tip_prv_key)
         for k in ['name', 'description', 'type', 'size']:
             if k == 'size':
                 uploaded_file[k] = str(uploaded_file[k])
@@ -735,6 +758,13 @@ def register_rfile_on_db(session, tid, user_id, itip_id, uploaded_file, user_cc=
     return serializers.serialize_rfile(session, new_file), itip.crypto_tip_pub_key
 
 
+def register_rfile_on_db(tid, user_id, itip_id, uploaded_file, user_cc=None):
+    """
+    Perform _register_rfile_on_db with the key of the report, decrypted in a thread (see with_tip_key)
+    """
+    return with_tip_key(tid, 'receiver', user_id, itip_id, user_cc, _register_rfile_on_db, tid, user_id, itip_id, uploaded_file)
+
+
 def db_get_rtip(session, tid, user_id, itip_id, language):
     """
     Transaction retrieving an rtip
@@ -746,6 +776,10 @@ def db_get_rtip(session, tid, user_id, itip_id, language):
     :param language: A language to be used for the serialization
     :return:  The serialized descriptor of the rtip
     """
+    # Under the write lock the key of the report and its content are read
+    # consistently, and never in the middle of an upgrade of the key
+    db_write_lock(session)
+
     _, rtip, itip = db_access_rtip(session, tid, user_id, itip_id)
 
     rtip.last_access = datetime_now()
@@ -1049,7 +1083,7 @@ def set_reminder(session, tid, user_id, itip_id, reminder_date):
 
 
 @transact
-def set_internaltip_variable(session, tid, user_id, itip_id, key, value, user_cc=None):
+def _set_internaltip_variable(session, tid, user_id, itip_id, key, value, tip_keys=None):
     """
     Transaction for setting properties of a submission
 
@@ -1060,13 +1094,22 @@ def set_internaltip_variable(session, tid, user_id, itip_id, key, value, user_cc
     :param key: A key of the property to be set
     :param value: A value to be assigned to the property
     """
+    db_write_lock(session)
+
     _, rtip, itip = db_access_rtip(session, tid, user_id, itip_id)
 
     if itip.crypto_tip_pub_key and value and key in ['label']:
-        tip_prv_key = GCE.unwrap_key(user_cc, rtip.crypto_tip_prv_key)
+        tip_prv_key = db_tip_key(tip_keys, rtip.crypto_tip_prv_key)
         value = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, value, tip_prv_key)
 
     setattr(itip, key, value)
+
+
+def set_internaltip_variable(tid, user_id, itip_id, key, value, user_cc=None):
+    """
+    Perform _set_internaltip_variable with the key of the report, decrypted in a thread (see with_tip_key)
+    """
+    return with_tip_key(tid, 'receiver', user_id, itip_id, user_cc, _set_internaltip_variable, tid, user_id, itip_id, key, value)
 
 
 @transact
@@ -1128,7 +1171,7 @@ def db_create_identityaccessrequest_notifications(session, itip, rtip, iar):
 
 
 @transact
-def create_identityaccessrequest(session, tid, user_id, user_cc, itip_id, request):
+def _create_identityaccessrequest(session, tid, user_id, itip_id, request, tip_keys=None):
     """
     Transaction for the creation of notifications related to identity access requests
     :param session: An ORM session
@@ -1137,6 +1180,8 @@ def create_identityaccessrequest(session, tid, user_id, user_cc, itip_id, reques
     :param itip_id: A itip_id ID of the rtip involved in the request
     :param request: The request data
     """
+    db_write_lock(session)
+
     user, rtip, itip = db_access_rtip(session, tid, user_id, itip_id)
 
     # An authorization to access the whistleblower identity is granted at the
@@ -1149,7 +1194,7 @@ def create_identityaccessrequest(session, tid, user_id, user_cc, itip_id, reques
                       models.IdentityAccessRequest.reply == 'authorized').count():
         raise errors.ForbiddenOperation
 
-    crypto_tip_prv_key = GCE.asymmetric_decrypt_b64(user_cc, rtip.crypto_tip_prv_key)
+    crypto_tip_prv_key = db_tip_key(tip_keys, rtip.crypto_tip_prv_key)
 
     iar = models.IdentityAccessRequest()
     iar.internaltip_id = itip.id
@@ -1180,8 +1225,15 @@ def create_identityaccessrequest(session, tid, user_id, user_cc, itip_id, reques
     return serializers.serialize_identityaccessrequest(session, iar)
 
 
+def create_identityaccessrequest(tid, user_id, user_cc, itip_id, request):
+    """
+    Perform _create_identityaccessrequest with the key of the report, decrypted in a thread (see with_tip_key)
+    """
+    return with_tip_key(tid, 'receiver', user_id, itip_id, user_cc, _create_identityaccessrequest, tid, user_id, itip_id, request)
+
+
 @transact
-def create_comment(session, tid, user_id, itip_id, content, visibility='public', user_cc=None):
+def _create_comment(session, tid, user_id, itip_id, content, visibility='public', tip_keys=None):
     """
     Transaction for registering a new comment
     :param session: An ORM session
@@ -1192,6 +1244,8 @@ def create_comment(session, tid, user_id, itip_id, content, visibility='public',
     :param visibility: The visibility type of the comment
     :return: A serialized descriptor of the comment
     """
+    db_write_lock(session)
+
     _, rtip, itip = db_access_rtip(session, tid, user_id, itip_id)
 
     rtip.last_access = datetime_now()
@@ -1200,7 +1254,7 @@ def create_comment(session, tid, user_id, itip_id, content, visibility='public',
 
     _content = content
     if itip.crypto_tip_pub_key:
-        tip_prv_key = GCE.unwrap_key(user_cc, rtip.crypto_tip_prv_key)
+        tip_prv_key = db_tip_key(tip_keys, rtip.crypto_tip_prv_key)
         _content = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, content, tip_prv_key)
 
     comment = models.Comment()
@@ -1215,6 +1269,13 @@ def create_comment(session, tid, user_id, itip_id, content, visibility='public',
     ret = serializers.serialize_comment(session, comment)
     ret['content'] = content
     return ret
+
+
+def create_comment(tid, user_id, itip_id, content, visibility='public', user_cc=None):
+    """
+    Perform _create_comment with the key of the report, decrypted in a thread (see with_tip_key)
+    """
+    return with_tip_key(tid, 'receiver', user_id, itip_id, user_cc, _create_comment, tid, user_id, itip_id, content, visibility)
 
 
 def validate_redaction_ranges(ranges):
@@ -1306,7 +1367,7 @@ def create_redaction(session, tid, user_id, data):
 
 
 @transact
-def update_redaction(session, tid, user_id, redaction_id, redaction_data, tip_data, user_cc=None):
+def _update_redaction(session, tid, user_id, redaction_id, redaction_data, tip_data, tip_keys=None):
     """
     Transaction for updating tip redaction
 
@@ -1315,6 +1376,8 @@ def update_redaction(session, tid, user_id, redaction_id, redaction_data, tip_da
     :param user_id: A user ID of the user performing the operation
     :param redaction_id: The ID of the mask to be updated
     """
+    db_write_lock(session)
+
     user, rtip, itip = db_access_rtip(session, tid, user_id, redaction_data['internaltip_id'])
 
     redaction = session.query(models.Redaction).get(redaction_id)
@@ -1335,7 +1398,7 @@ def update_redaction(session, tid, user_id, redaction_id, redaction_data, tip_da
                 session.delete(redaction)
 
     elif operation == 'redact' and user.can_redact_information:
-        tip_prv_key = GCE.unwrap_key(user_cc, rtip.crypto_tip_prv_key) if itip.crypto_tip_pub_key else None
+        tip_prv_key = db_tip_key(tip_keys, rtip.crypto_tip_prv_key) if itip.crypto_tip_pub_key else None
 
         if content_type == "answer":
             db_redact_answers_recursively(session, tid, user_id, itip, redaction, redaction_data, tip_data, tip_prv_key)
@@ -1363,6 +1426,13 @@ def update_redaction(session, tid, user_id, redaction_id, redaction_data, tip_da
                 session.delete(redaction)
         elif content_type == 'whistleblower_identity':
             db_redact_whistleblower_identity(session, tid, user_id, itip, redaction, redaction_data, tip_data, tip_prv_key)
+
+
+def update_redaction(tid, user_id, redaction_id, redaction_data, tip_data, user_cc=None):
+    """
+    Perform _update_redaction with the key of the report, decrypted in a thread (see with_tip_key)
+    """
+    return with_tip_key(tid, 'receiver', user_id, redaction_data['internaltip_id'], user_cc, _update_redaction, tid, user_id, redaction_id, redaction_data, tip_data)
 
 
 def db_delete_rfile(session, tid, user_id, file_id):

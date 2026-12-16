@@ -5,11 +5,11 @@ from globaleaks import models
 from globaleaks.handlers.admin.context import admin_serialize_context
 from globaleaks.handlers.admin.node import db_admin_serialize_node
 from globaleaks.handlers.admin.notification import db_get_notification
-from globaleaks.handlers.base import BaseHandler
+from globaleaks.handlers.base import BaseHandler, db_tip_key, with_tip_key
 from globaleaks.handlers.public import db_get_submission_statuses
 from globaleaks.handlers.user import user_serialize_user
 from globaleaks.models import serializers
-from globaleaks.orm import db_log, transact
+from globaleaks.orm import db_log, db_write_lock, transact
 from globaleaks.rest import requests
 from globaleaks.state import State
 from globaleaks.utils.crypto import GCE
@@ -94,7 +94,9 @@ def db_create_identity_access_reply_notifications(session, itip, iar):
 
 
 @transact
-def update_identityaccessrequest(session, tid, user_id, identityaccessrequest_id, request, user_cc=None):
+def _update_identityaccessrequest(session, tid, user_id, identityaccessrequest_id, request, tip_keys=None):
+    db_write_lock(session)
+
     iar, iarc, itip = session.query(models.IdentityAccessRequest, models.IdentityAccessRequestCustodian, models.InternalTip) \
                              .filter(models.IdentityAccessRequest.id == identityaccessrequest_id,
                                      models.IdentityAccessRequestCustodian.identityaccessrequest_id == models.IdentityAccessRequest.id,
@@ -103,7 +105,9 @@ def update_identityaccessrequest(session, tid, user_id, identityaccessrequest_id
                                      models.InternalTip.tid == tid).one()
 
     if request['reply_motivation'] and itip.crypto_tip_pub_key:
-        tip_prv_key = GCE.unwrap_key(user_cc, iarc.crypto_tip_prv_key)
+        # Encrypted in a copy: the transaction may be performed again
+        request = dict(request)
+        tip_prv_key = db_tip_key(tip_keys, iarc.crypto_tip_prv_key)
         request['reply_motivation'] = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, request['reply_motivation'], tip_prv_key)
 
     if iar.reply == 'pending':
@@ -120,6 +124,13 @@ def update_identityaccessrequest(session, tid, user_id, identityaccessrequest_id
         db_create_identity_access_reply_notifications(session, itip, iar)
 
     return serializers.serialize_identityaccessrequest(session, iar)
+
+
+def update_identityaccessrequest(tid, user_id, identityaccessrequest_id, request, user_cc=None):
+    """
+    Perform _update_identityaccessrequest with the key of the report, decrypted in a thread (see with_tip_key)
+    """
+    return with_tip_key(tid, 'custodian', user_id, identityaccessrequest_id, user_cc, _update_identityaccessrequest, tid, user_id, identityaccessrequest_id, request)
 
 
 class IdentityAccessRequestInstance(BaseHandler):

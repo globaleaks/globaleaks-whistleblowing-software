@@ -4,11 +4,12 @@ from types import SimpleNamespace
 from uuid import uuid4
 from sqlalchemy.orm.exc import NoResultFound
 from twisted.internet import reactor, task
-from twisted.internet.defer import DeferredLock, inlineCallbacks
+from twisted.internet.defer import DeferredLock, inlineCallbacks, succeed
 from nacl.encoding import Base64Encoder
 from twisted.trial import unittest
 
 from globaleaks import models
+from globaleaks.handlers import base
 from globaleaks.handlers.recipient import rtip
 from globaleaks.handlers.whistleblower import wbtip
 from globaleaks.jobs.delivery import Delivery
@@ -610,6 +611,34 @@ class TestRTipCommentCollection(helpers.TestHandlerWithPopulatedDB):
         # The comments are encrypted with the content key of the report
         if crypto.PQ_ENABLED:
             self.assertEqual((yield count_content_comments()), content + len(rtip_descs))
+
+    @inlineCallbacks
+    def test_post_decrypts_the_key_of_the_report_outside_of_the_write_lock(self):
+        events = []
+        lock, decrypt = rtip.db_write_lock, crypto._GCE.asymmetric_decrypt
+
+        self.patch(rtip, 'db_write_lock', lambda session: (events.append('lock'), lock(session)))
+        self.addCleanup(setattr, crypto._GCE, 'asymmetric_decrypt', crypto._GCE.__dict__['asymmetric_decrypt'])
+        crypto._GCE.asymmetric_decrypt = staticmethod(lambda *args: (events.append('decrypt'), decrypt(*args))[1])
+
+        rtip_desc = (yield self.get_rtips())[0]
+        comments = yield count_content_comments()
+
+        handler = self.request({'content': 'comment', 'visibility': 'public'}, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield handler.post(rtip_desc['id'])
+        self.assertEqual(events, ['decrypt', 'lock'])
+
+        # A copy replaced meanwhile (e.g. upgraded) aborts the transaction,
+        # performed again with the copy read and decrypted again
+        del events[:]
+        get_tip_key = base.get_tip_key
+        self.patch(base, 'get_tip_key', lambda *args: succeed(('another copy', b'key')) if events.count('lock') == 0 else get_tip_key(*args))
+
+        handler = self.request({'content': 'comment', 'visibility': 'public'}, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield handler.post(rtip_desc['id'])
+        self.assertEqual(events, ['lock', 'decrypt', 'lock'])
+        if crypto.PQ_ENABLED:
+            self.assertEqual((yield count_content_comments()), comments + 2)
 
 
 class TestRedactContent(unittest.TestCase):

@@ -2,15 +2,15 @@
 
 
 from globaleaks import models
-from globaleaks.handlers.base import BaseHandler
+from globaleaks.handlers.base import BaseHandler, db_tip_key, with_tip_key
 from globaleaks.models import serializers
-from globaleaks.orm import db_log, transact
+from globaleaks.orm import db_log, db_write_lock, transact
 from globaleaks.utils.crypto import GCE
 from globaleaks.utils.utility import datetime_now
 
 
 @transact
-def register_ifile_on_db(session, tid, internaltip_id, uploaded_file, user_cc=None):
+def _register_ifile_on_db(session, tid, internaltip_id, uploaded_file, tip_keys=None):
     """
     Register a file on the database
 
@@ -20,6 +20,8 @@ def register_ifile_on_db(session, tid, internaltip_id, uploaded_file, user_cc=No
     :param uploaded_file: A file to be attached
     :return: A descriptor of the file
     """
+    db_write_lock(session)
+
     now = datetime_now()
 
     itip = session.query(models.InternalTip) \
@@ -31,7 +33,9 @@ def register_ifile_on_db(session, tid, internaltip_id, uploaded_file, user_cc=No
     itip.last_access = now
 
     if itip.crypto_tip_pub_key:
-        tip_prv_key = GCE.unwrap_key(user_cc, itip.crypto_tip_prv_key)
+        # Encrypted in a copy: the transaction may be performed again
+        uploaded_file = dict(uploaded_file)
+        tip_prv_key = db_tip_key(tip_keys, itip.crypto_tip_prv_key)
         for k in ['name', 'type', 'size']:
             uploaded_file[k] = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, str(uploaded_file[k]), tip_prv_key)
 
@@ -51,6 +55,13 @@ def register_ifile_on_db(session, tid, internaltip_id, uploaded_file, user_cc=No
     db_log(session, tid=tid, type='whistleblower_upload_file', user_id=internaltip_id, object_id=new_file.id, data={'internaltip_id': internaltip_id})
 
     return serializers.serialize_ifile(session, new_file)
+
+
+def register_ifile_on_db(tid, internaltip_id, uploaded_file, user_cc=None):
+    """
+    Perform _register_ifile_on_db with the key of the report, decrypted in a thread (see with_tip_key)
+    """
+    return with_tip_key(tid, 'whistleblower', internaltip_id, internaltip_id, user_cc, _register_ifile_on_db, tid, internaltip_id, uploaded_file)
 
 
 class SubmissionAttachment(BaseHandler):

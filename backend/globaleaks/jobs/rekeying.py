@@ -1,4 +1,6 @@
-# Implements the upgrade of the escrow keys of the secondary tenants
+# Implements the upgrade of the keys and of the encrypted data
+from twisted.internet.defer import inlineCallbacks
+
 from globaleaks import rekeying
 from globaleaks.jobs.job import LoopingJob
 from globaleaks.utils.log import log
@@ -6,8 +8,8 @@ from globaleaks.utils.log import log
 
 class Rekeying(LoopingJob):
     """
-    Upgrade the escrow keys of the secondary tenants to the current
-    cryptography processing the tasks enqueued at login (see globaleaks.rekeying)
+    Upgrade the keys and the encrypted data to the current cryptography
+    processing the tasks enqueued at login (see globaleaks.rekeying)
     """
     interval = 10
 
@@ -17,6 +19,7 @@ class Rekeying(LoopingJob):
 
     announced = False
 
+    @inlineCallbacks
     def operation(self):
         if not Rekeying.announced:
             Rekeying.announced = True
@@ -25,4 +28,4 @@ class Rekeying(LoopingJob):
             else:
                 log.err("Hybrid encryption ML-KEM-1024 + P-384 not available on this system (support available only starting from Debian 13 and Ubuntu 26.04)")
 
-        return rekeying.run()
+        yield rekeying.run()

@@ -7,21 +7,28 @@ from nacl.encoding import Base64Encoder
 from nacl.public import PrivateKey
 from nacl.secret import SecretBox
 from nacl.utils import random as nacl_random
+from nacl.exceptions import CryptoError
 from twisted.internet.defer import inlineCallbacks, succeed
+from twisted.internet.threads import deferToThread
 import sqlalchemy.exc
 
 from globaleaks import models, rekeying
 from globaleaks.handlers import auth
 from globaleaks.handlers.recipient import rtip as rtip_handler
 from globaleaks.handlers.user import operation as user_operation
+from globaleaks.handlers.whistleblower import wbtip as wbtip_handler
 from globaleaks.jobs.delivery import Delivery
 from globaleaks.jobs.rekeying import Rekeying
-from globaleaks.orm import get_session, transact
+from globaleaks.rest import errors
+from globaleaks.handlers.whistleblower import submission as submission_handler
+from globaleaks.orm import db_write_lock, get_session, transact
 from globaleaks.sessions import Sessions
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
 from globaleaks.utils import crypto
 from globaleaks.utils.crypto import GCE
+
+from sqlalchemy import text
 
 
 def is_content_b64(value):
@@ -53,6 +60,11 @@ def read_file(path, prv_key):
             out += data
             if last:
                 return out
+
+
+def raw_file(path):
+    with open(path, 'rb') as fd:
+        return fd.read()
 
 
 def legacy_public_key(prv_key):
@@ -102,6 +114,7 @@ class RekeyingTestCase(helpers.TestGLWithPopulatedDB):
         self.legacy_prv_key = prv_key
         self.rec_key_plain = rec_key_plain
         self.snapshot = yield self.take_snapshot(prv_key)
+        self.reports = yield self.take_reports_snapshot(prv_key)
         self.assertTrue(self.snapshot['comments'])
         self.assertTrue(self.snapshot['files'])
         self.assertFalse(is_aead_b64(helpers.USER_PRV_KEY_ENC))
@@ -145,6 +158,46 @@ class RekeyingTestCase(helpers.TestGLWithPopulatedDB):
         return ret
 
     @transact
+    def take_reports_snapshot(self, session, user_prv_key):
+        """
+        Decrypt all the content and the files of the tips of the receiver 1
+
+        :return: A dictionary {'tips': {itip id: tip private key},
+                               'content': {(model, row, field): (itip id, plaintext)},
+                               'files': {path: (itip id, plaintext, raw file)}}
+        """
+        ret = {'tips': {}, 'content': {}, 'files': {}}
+
+        for rtip in session.query(models.ReceiverTip).filter(models.ReceiverTip.receiver_id == self.dummyReceiver_1['id']):
+            itip_id = rtip.internaltip_id
+            tip_prv_key = GCE.asymmetric_decrypt_b64(user_prv_key, rtip.crypto_tip_prv_key)
+            ret['tips'][itip_id] = tip_prv_key
+
+            for model, column, fields in rekeying.TIP_ENCRYPTED_FIELDS:
+                for obj in session.query(model).filter(column == itip_id):
+                    for field in fields:
+                        value = getattr(obj, field)
+                        if isinstance(value, (str, bytes)) and value:
+                            key = (model.__name__, str(obj.__mapper__.primary_key_from_instance(obj)), field)
+                            ret['content'][key] = (itip_id, GCE.content_decrypt_b64(tip_prv_key, value))
+
+            ids = [x[0] for x in session.query(models.InternalFile.id).filter(models.InternalFile.internaltip_id == itip_id)]
+            ids += [x[0] for x in session.query(models.ReceiverFile.id).filter(models.ReceiverFile.internaltip_id == itip_id)]
+            for path in [os.path.abspath(os.path.join(Settings.attachments_path, x)) for x in ids]:
+                if os.path.exists(path):
+                    ret['files'][path] = (itip_id, read_file(path, tip_prv_key), raw_file(path))
+
+        return ret
+
+    @transact
+    def get_users(self, session):
+        """
+        Return the usernames of the users of the root tenant having a key
+        """
+        return sorted(x[0] for x in session.query(models.User.username)
+                                           .filter(models.User.tid == 1, models.User.crypto_pub_key != ''))
+
+    @transact
     def get_user(self, session, user_id):
         user = session.query(models.User).filter(models.User.id == user_id).one()
         session.expunge(user)
@@ -163,6 +216,10 @@ class RekeyingTestCase(helpers.TestGLWithPopulatedDB):
         for x in ret:
             session.expunge(x)
         return ret
+
+    @transact
+    def get_comments(self, session, itip_id):
+        return [x.content for x in session.query(models.Comment).filter(models.Comment.internaltip_id == itip_id)]
 
     @transact
     def get_config(self, session, tid, var_name):
@@ -187,9 +244,22 @@ class RekeyingTestCase(helpers.TestGLWithPopulatedDB):
         user = session.query(models.User).filter(models.User.id == user_id).one()
         return rekeying.db_rekey_user(session, user.tid, user, cc, key)
 
+    @transact
+    def set_itip_field(self, session, itip_id, field, value):
+        setattr(session.query(models.InternalTip).filter(models.InternalTip.id == itip_id).one(), field, value)
+
+    @inlineCallbacks
+    def get_itip(self, itip_id):
+        return [x for x in (yield self.get_itips()) if x.id == itip_id][0]
+
     @inlineCallbacks
     def rekey(self, user_id, cc):
         yield rekeying.enqueue_user(1, user_id, cc, True)
+        yield rekeying.run(time_budget=3600)
+
+    @inlineCallbacks
+    def rekey_whistleblower(self, itip_id, cc):
+        yield rekeying.enqueue_whistleblower(1, itip_id, cc)
         yield rekeying.run(time_budget=3600)
 
     def login(self, username):
@@ -382,48 +452,68 @@ class TestRekeying(RekeyingTestCase):
         new_ids = {itip.id for itip in new_itips}
         yield rtip_handler.create_comment(1, receiver_id, new_itips[0].id, 'new report', 'public', session.cc)
 
+        # The new report has a legacy key while a user of the tenant has a
+        # legacy key: a hybrid key could be encrypted with X25519 for it
         for itip in new_itips:
-            self.assertTrue(GCE.is_pq_key(itip.crypto_tip_pub_key))
-
-        # The copy of the receiver having upgraded its key is hybrid
-        for rtip in (yield self.get_user_rtips(receiver_id)):
-            if rtip.internaltip_id in new_ids:
-                self.assertTrue(is_pq_b64(rtip.crypto_tip_prv_key))
-                self.assertTrue(GCE.is_pq_key(GCE.asymmetric_decrypt_b64(session.cc, rtip.crypto_tip_prv_key)))
-
-        # The receivers not upgraded yet read the new reports with their key
-        for rtip in (yield self.get_user_rtips(self.dummyReceiver_2['id'])):
-            if rtip.internaltip_id in new_ids:
-                self.assertTrue(GCE.is_pq_key(GCE.asymmetric_decrypt_b64(self.legacy_prv_key, rtip.crypto_tip_prv_key)))
+            self.assertFalse(GCE.is_pq_key(itip.crypto_tip_pub_key))
 
         snapshot = yield self.take_snapshot(session.cc, new_ids)
         self.assertTrue(snapshot['comments'])
         self.assertTrue(snapshot['files'])
 
+        # Upgraded by the task of a holder once all the users of the tenant
+        # have upgraded their key, as the key of its whistleblower is hybrid:
+        # with a new key and a new content key
+        old_keys = {itip.id: itip.crypto_tip_pub_key for itip in new_itips}
+        for username in (yield self.get_users()):
+            if username not in ('admin', 'receiver1', 'receiver2'):
+                yield self.login(username)
+
+        self.assertFalse((yield rekeying.get_tips_to_rekey(1, user_id=receiver_id)))
+        session2 = yield self.login('receiver2')
+        yield self.rekey(session2.user_id, session2.cc)
+        for itip in (yield self.get_itips()):
+            if itip.id in new_ids:
+                self.assertTrue(GCE.is_pq_key(itip.crypto_tip_pub_key))
+                self.assertNotEqual(itip.crypto_tip_pub_key, old_keys[itip.id])
+                self.assertTrue(is_pq_b64(itip.crypto_tip_prv_key))
+
+        for user_id in (receiver_id, self.dummyReceiver_2['id']):
+            for rtip in (yield self.get_user_rtips(user_id)):
+                if rtip.internaltip_id in new_ids:
+                    self.assertTrue(is_pq_b64(rtip.crypto_tip_prv_key))
+
         for itip_id in new_ids:
             for content in (yield self.get_comments(itip_id)):
                 self.assertTrue(is_content_b64(content))
 
-        # The existing reports keep their key
+        # The content is unchanged, the key of the report is new
+        upgraded = yield self.take_snapshot(session.cc, new_ids)
+        for x in (upgraded, snapshot):
+            del x['tips']
+        self.assertEqual(upgraded, snapshot)
+
+        # The existing reports keep their key until the login of their whistleblowers
         for itip in (yield self.get_itips()):
             if itip.id in old_ids:
                 self.assertFalse(GCE.is_pq_key(itip.crypto_tip_pub_key))
 
-    @transact
-    def get_comments(self, session, itip_id):
-        return [x.content for x in session.query(models.Comment).filter(models.Comment.internaltip_id == itip_id)]
+        # The reports created from now on have a hybrid key, encrypted with
+        # the hybrid KEM for all their holders
+        ids = old_ids | new_ids
+        submission = self.perform_submission_start()
+        yield self.perform_submission_actions(submission.id)
+        for itip in (yield self.get_itips()):
+            if itip.id not in ids:
+                self.assertTrue(GCE.is_pq_key(itip.crypto_tip_pub_key))
+                self.assertTrue(is_pq_b64(itip.crypto_tip_prv_key))
+                ids.add(None)
 
-    @inlineCallbacks
-    def test_whistleblower_key_is_not_changed(self):
-        yield self.login('admin')
-
-        itips = {itip.id: itip for itip in (yield self.get_itips())}
-        session = yield auth.login_whistleblower(1, self.dummySubmission['receipt'], True)
-        self.assertFalse(GCE.is_pq_key(session.cc))
-
-        itip = [x for x in (yield self.get_itips()) if x.id == session.user_id][0]
-        self.assertEqual(itip.crypto_pub_key, itips[itip.id].crypto_pub_key)
-        self.assertEqual(itip.crypto_tip_prv_key, itips[itip.id].crypto_tip_prv_key)
+        self.assertIn(None, ids)
+        for user_id in (receiver_id, self.dummyReceiver_2['id']):
+            for rtip in (yield self.get_user_rtips(user_id)):
+                if rtip.internaltip_id not in ids:
+                    self.assertTrue(is_pq_b64(rtip.crypto_tip_prv_key))
 
     @inlineCallbacks
     def test_secondary_tenant_escrow_upgrade(self):
@@ -514,21 +604,6 @@ class TestRekeying(RekeyingTestCase):
         holder = yield self.get_user(holder_id)
         self.assertTrue(is_pq_b64(holder.crypto_escrow_prv_key))
         self.assertEqual(GCE.asymmetric_decrypt_b64(session.cc, holder.crypto_escrow_prv_key), escrow_prv_key)
-
-    @inlineCallbacks
-    def test_escrow_holder_not_admin_logging_in_first(self):
-        """
-        A holder of the escrow key that is not an administrator upgrades it,
-        with the copies of the other holders, at its login
-        """
-        holder_id = self.dummyReceiver_2['id']
-        yield self.set_user_field(holder_id, 'crypto_escrow_prv_key',
-                                  GCE.asymmetric_encrypt_b64(helpers.USER_PUB_KEY, helpers.ESCROW_PRV_KEY))
-
-        session = yield self.login('receiver2')
-        self.assertTrue(session.ek)
-        self.assertTrue(GCE.is_pq_key(session.cc))
-        self.assertTrue(GCE.is_pq_key((yield self.get_config(1, 'crypto_escrow_pub_key'))))
 
     @inlineCallbacks
     def test_password_change_upgrade(self):
@@ -809,10 +884,13 @@ class TestRekeying(RekeyingTestCase):
         self.assertTrue(is_aead_b64(user.crypto_prv_key))
         self.assertTrue(is_aead_b64(user.crypto_bkp_key))
 
-    def test_sql_prefix(self):
-        """The prefix used by the queries matches the hybrid public keys"""
+    def test_sql_prefixes(self):
+        """The prefixes used by the queries match the keys and the content"""
         _, pub = helpers.GCE_orig_generate_keypair(pq=True)
         self.assertTrue(pub.decode().startswith(rekeying.PQ_PUB_KEY_PREFIX))
+
+        prv, pub = helpers.GCE_orig_generate_keypair(pq=True, content_key=True)
+        self.assertTrue(GCE.content_encrypt_b64(pub, os.urandom(32), prv).startswith(rekeying.CONTENT_B64_PREFIX))
 
     @inlineCallbacks
     def test_secondary_escrow_key_waits_for_the_root_escrow_key(self):
@@ -852,15 +930,15 @@ class TestRekeying(RekeyingTestCase):
         calls = []
         real = rekeying.rekey_secondary_escrow_key
 
-        def rekey_secondary_escrow_key(user_id, cc, tid):
+        def rekey_secondary_escrow_key(user_id, cc, tid, root_keys):
             calls.append(tid)
-            return real(user_id, cc, tid)
+            return real(user_id, cc, tid, root_keys)
 
         self.patch(rekeying, 'rekey_secondary_escrow_key', rekey_secondary_escrow_key)
 
         task = {'id': self.dummyAdmin['id'], 'cc': session.cc, 'failed': set()}
         for _ in range(2):
-            self.assertTrue((yield rekeying.process_task(task, time.monotonic() + 3600)))
+            self.assertTrue((yield rekeying._process_secondary_escrow_keys(task, time.monotonic() + 3600)))
 
         self.assertEqual(calls.count(2), 1)
         self.assertIn(2, task['failed'])
@@ -885,9 +963,9 @@ class TestRekeying(RekeyingTestCase):
         calls = []
         real = rekeying.rekey_secondary_escrow_key
 
-        def rekey_secondary_escrow_key(user_id, cc, tid):
+        def rekey_secondary_escrow_key(user_id, cc, tid, root_keys):
             calls.append(tid)
-            return real(user_id, cc, tid)
+            return real(user_id, cc, tid, root_keys)
 
         self.patch(rekeying, 'rekey_secondary_escrow_key', rekey_secondary_escrow_key)
 
@@ -901,22 +979,39 @@ class TestRekeying(RekeyingTestCase):
         self.assertFalse(rekeying.queue)
 
     @inlineCallbacks
-    def test_root_escrow_key_not_accessible_is_not_a_failure_of_the_tenants(self):
-        """A task whose key does not decrypt the root escrow key leaves the tenants to the other holders"""
-        yield self.add_secondary_escrow(2)
+    def test_has_hybrid_keys(self):
+        """The hybrid keys held by the database are detected, also by the escrow key alone"""
+        self.assertFalse((yield rekeying.has_hybrid_keys()))
+
+        @transact
+        def upgrade_root_escrow(session):
+            escrow_prv_key = GCE.upgrade_private_key(helpers.ESCROW_PRV_KEY)
+            models.config.ConfigFactory(session, 1).set_val('crypto_escrow_pub_key', GCE.get_public_key(escrow_prv_key).decode())
+
+        yield upgrade_root_escrow()
+        self.assertTrue((yield rekeying.has_hybrid_keys()))
+
+        yield self.set_config(1, 'crypto_escrow_pub_key', helpers.ESCROW_PUB_KEY.decode() if isinstance(helpers.ESCROW_PUB_KEY, bytes) else helpers.ESCROW_PUB_KEY)
+        self.assertFalse((yield rekeying.has_hybrid_keys()))
+
+        # A database without hybrid keys starts also without ML-KEM
+        patch = self.patch(crypto, 'PQ_ENABLED', False)
+        yield deferToThread(rekeying.sync_check_cryptography)
+        patch.restore()
+
         yield self.login('admin')
+        self.assertTrue((yield rekeying.has_hybrid_keys()))
 
-        other_cc = helpers.GCE_orig_generate_keypair(pq=False)[0]
-        self.assertIs((yield rekeying.rekey_secondary_escrow_key(self.dummyAdmin['id'], other_cc, 2)), False)
-
-        task = {'id': self.dummyAdmin['id'], 'cc': other_cc, 'failed': set()}
-        self.assertTrue((yield rekeying.process_task(task, time.monotonic() + 3600)))
-        self.assertFalse(rekeying.secondary_escrow['failed'])
-        self.assertIn(2, (yield rekeying.get_secondary_escrow_tids()))
+        # Once it holds hybrid keys it is not started without ML-KEM
+        yield deferToThread(rekeying.sync_check_cryptography)
+        self.patch(crypto, 'PQ_ENABLED', False)
+        yield self.assertFailure(deferToThread(rekeying.sync_check_cryptography), Exception)
 
     @inlineCallbacks
     def test_enqueue_only_root_escrow_holders(self):
+        """Without reports to upgrade, only the holders of the root escrow key are enqueued"""
         self.patch(rekeying, 'has_secondary_escrow_work', lambda: succeed(True))
+        self.patch(rekeying, 'has_work', lambda *args, **kwargs: succeed(False))
         yield rekeying.enqueue_user(1, 'a', b'key')
         yield rekeying.enqueue_user(2, 'b', b'key', True)
         yield rekeying.enqueue_user(1, 'c', b'key', True)
@@ -954,6 +1049,20 @@ class TestRekeying(RekeyingTestCase):
         yield rekeying.run()
         self.assertFalse(rekeying.queue)
         self.assertFalse(GCE.is_pq_key((yield self.get_config(2, 'crypto_escrow_pub_key'))))
+
+    @inlineCallbacks
+    def test_task_expiration_at_login(self):
+        """The expired tasks are discarded at every login, also while no run is performed."""
+        yield self.add_secondary_escrow(2)
+        session = yield self.login('admin')
+        yield rekeying.enqueue_user(1, self.dummyAdmin['id'], session.cc, True)
+        self.assertTrue(rekeying.queue)
+
+        for task in rekeying.queue.values():
+            task['expiration'] = 0
+
+        yield rekeying.enqueue_whistleblower(1, 'none', b'key')
+        self.assertFalse(rekeying.queue)
 
     @inlineCallbacks
     def test_job(self):
@@ -1011,3 +1120,865 @@ class TestRekeying(RekeyingTestCase):
         yield rekeying.enqueue_user(1, 'c', b'key', True)
         yield rekeying.run(time_budget=0)
         self.assertEqual(list(rekeying.queue), [('user', 'c'), ('user', 'a')])
+
+
+class TestReportsRekeying(RekeyingTestCase):
+    """
+    Verifies the upgrade to the current cryptography of the keys, of the
+    content and of the files of the reports of previous versions of the
+    software, performed with the keys of the users and of the whistleblowers
+    at their login
+    """
+    @inlineCallbacks
+    def upgrade_receiver(self, username='receiver1'):
+        """
+        Upgrade the key of a user, after the escrow key holding its escrow
+        backup, and the copies of the keys of the reports it holds
+        """
+        yield self.login('admin')
+        session = yield self.login(username)
+        self.assertTrue(GCE.is_pq_key(session.cc))
+        yield self.rekey(session.user_id, session.cc)
+        return session
+
+    @transact
+    def upgrade_whistleblower_key(self, session, itip_id):
+        """
+        Upgrade the key of a whistleblower as its login does, with a new
+        receipt: the receipts of the reports other than dummySubmission are not known
+
+        :return: The upgraded key of the whistleblower
+        """
+        itip = session.query(models.InternalTip).filter(models.InternalTip.id == itip_id).one()
+        key = os.urandom(32)
+        itip.crypto_prv_key = GCE.symmetric_encrypt_b64(key, self.legacy_prv_key)
+        return rekeying.db_rekey_whistleblower(session, itip, self.legacy_prv_key, key)
+
+    @transact
+    def add_custodian_copy(self, session, itip_id, tip_prv_key):
+        """
+        Add an identity access request whose copy of the key of a report is
+        held by the custodian, with its legacy key
+        """
+        iar = models.IdentityAccessRequest()
+        iar.internaltip_id = itip_id
+        iar.request_user_id = self.dummyReceiver_1['id']
+        session.add(iar)
+        session.flush()
+
+        iarc = models.IdentityAccessRequestCustodian()
+        iarc.identityaccessrequest_id = iar.id
+        iarc.custodian_id = self.dummyCustodian['id']
+        iarc.crypto_tip_prv_key = GCE.asymmetric_encrypt_b64(GCE.get_public_key(self.legacy_prv_key), tip_prv_key)
+        session.add(iarc)
+
+    @inlineCallbacks
+    def login_whistleblowers(self):
+        """
+        Upgrade the keys of the whistleblowers and run their tasks
+
+        :return: A dictionary {itip id: key of the whistleblower}
+        """
+        wb_session = yield auth.login_whistleblower(1, self.dummySubmission['receipt'], True)
+        ret = {wb_session.user_id: wb_session.cc}
+        for itip in (yield self.get_itips()):
+            if itip.id not in ret:
+                ret[itip.id] = yield self.upgrade_whistleblower_key(itip.id)
+
+        for itip_id, cc in ret.items():
+            self.assertTrue(GCE.is_pq_key(cc))
+            yield self.rekey_whistleblower(itip_id, cc)
+
+        return ret
+
+    @inlineCallbacks
+    def upgrade_reports(self):
+        """
+        Upgrade the keys of all the users of the tenant, then the reports
+        with the keys of their whistleblowers
+
+        :return: A tuple (session of the receiver 1, sessions of the users by username, keys of the whistleblowers)
+        """
+        sessions = {}
+        for username in (yield self.get_users()):
+            sessions[username] = yield self.upgrade_receiver(username)
+
+        wb_keys = yield self.login_whistleblowers()
+
+        return sessions['receiver1'], sessions, wb_keys
+
+    @inlineCallbacks
+    def check_reports_upgraded(self, user_cc):
+        """
+        Verify that the reports of the receiver 1 have hybrid keys and their
+        content in the content format, matching the original plaintext
+        """
+        reports = yield self.take_reports_snapshot(user_cc)
+
+        self.assertEqual(set(reports['tips']), set(self.reports['tips']))
+        for itip_id, tip_prv_key in reports['tips'].items():
+            self.assertTrue(GCE.is_pq_key(tip_prv_key))
+
+            # The legacy key of the report is kept, for its files
+            self.assertEqual(GCE.get_legacy_public_key(tip_prv_key), GCE.get_public_key(self.reports['tips'][itip_id]))
+
+        for itip in (yield self.get_itips()):
+            self.assertTrue(GCE.is_pq_key(itip.crypto_tip_pub_key))
+            self.assertTrue(GCE.check_public_key(reports['tips'][itip.id], itip.crypto_tip_pub_key))
+
+        # take_reports_snapshot reads the content with GCE.content_decrypt,
+        # that accepts only the content format for a hybrid key
+        self.assertTrue(self.reports['content'])
+        self.assertEqual({k: v[1] for k, v in reports['content'].items()},
+                         {k: v[1] for k, v in self.reports['content'].items()})
+
+        # The files are not modified and remain readable with the upgraded keys
+        self.assertTrue(self.reports['files'])
+        self.assertEqual(reports['files'], self.reports['files'])
+
+        return reports
+
+    @inlineCallbacks
+    def check_copies_hybrid(self):
+        """
+        Verify that every copy of the keys of the reports is encrypted with the hybrid KEM
+        """
+        copies = [x.crypto_tip_prv_key for x in (yield self.get_itips())]
+        copies += [x.crypto_tip_prv_key for x in (yield self.get_all_rtips())]
+        copies += [x.crypto_tip_prv_key for x in (yield self.get_iarcs())]
+        copies = [x for x in copies if x]
+        self.assertTrue(copies)
+        for x in copies:
+            self.assertTrue(is_pq_b64(x))
+
+    @transact
+    def get_all_rtips(self, session):
+        ret = session.query(models.ReceiverTip).all()
+        for x in ret:
+            session.expunge(x)
+        return ret
+
+    @transact
+    def get_iarcs(self, session):
+        ret = session.query(models.IdentityAccessRequestCustodian).all()
+        for x in ret:
+            session.expunge(x)
+        return ret
+
+    @inlineCallbacks
+    def test_receivers_do_not_upgrade_the_reports(self):
+        """
+        The login of a receiver upgrades its key, not the keys of the
+        reports whose whistleblower has a legacy key: their upgraded key
+        would be encrypted with X25519 for it
+        """
+        for username in (yield self.get_users()):
+            yield self.upgrade_receiver(username)
+
+        for itip in (yield self.get_itips()):
+            self.assertFalse(GCE.is_pq_key(itip.crypto_tip_pub_key))
+
+        self.assertFalse((yield rekeying.get_tips_to_rekey(1, user_id=self.dummyReceiver_1['id'])))
+        self.assertFalse((yield rekeying.has_work(1, user_id=self.dummyReceiver_1['id'])))
+
+    @inlineCallbacks
+    def test_reports_upgrade(self):
+        """
+        Once all the users of the tenant have upgraded their key, the login
+        of the whistleblower upgrades its report; every copy of the upgraded
+        key is encrypted with the hybrid KEM
+        """
+        session, _, _ = yield self.upgrade_reports()
+        yield self.check_reports_upgraded(session.cc)
+        yield self.check_copies_hybrid()
+
+        # Nothing is left to be done for the receiver, the upgrade is idempotent
+        self.assertFalse((yield rekeying.get_tips_to_rekey(1, user_id=self.dummyReceiver_1['id'])))
+        reports = yield self.take_reports_snapshot(session.cc)
+        rekeying.reset_state()
+        yield self.rekey(self.dummyReceiver_1['id'], session.cc)
+        self.assertEqual((yield self.take_reports_snapshot(session.cc)), reports)
+
+    @inlineCallbacks
+    def test_report_waits_for_all_the_users_of_the_tenant(self):
+        """
+        A report is not upgraded while a user of its tenant has a legacy
+        key, also if disabled and not holding a copy of the key of the report
+        """
+        custodian_id = self.dummyCustodian['id']
+        users = yield self.get_users()
+        self.assertIn('custodian', users)
+        yield self.set_user_field(custodian_id, 'enabled', False)
+
+        for username in users:
+            if username != 'custodian':
+                yield self.upgrade_receiver(username)
+
+        wb_session = yield auth.login_whistleblower(1, self.dummySubmission['receipt'], True)
+        self.assertFalse((yield rekeying.get_tips_to_rekey(1, itip_id=wb_session.user_id)))
+        self.assertFalse((yield rekeying.get_tips_to_rekey(1, user_id=self.dummyReceiver_1['id'])))
+        yield self.rekey_whistleblower(wb_session.user_id, wb_session.cc)
+        self.assertFalse(GCE.is_pq_key((yield self.get_itip(wb_session.user_id)).crypto_tip_pub_key))
+
+        # A copy held by the custodian, upgraded with the report
+        yield self.add_custodian_copy(wb_session.user_id, self.reports['tips'][wb_session.user_id])
+
+        rekeying.reset_state()
+        yield self.set_user_field(custodian_id, 'enabled', True)
+        yield self.upgrade_receiver('custodian')
+
+        # Upgraded by the task of the last user upgrading its key, holding a
+        # copy, as the key of the whistleblower is hybrid since its login
+        self.assertFalse((yield rekeying.get_tips_to_rekey(1, itip_id=wb_session.user_id)))
+        itip = yield self.get_itip(wb_session.user_id)
+        self.assertTrue(GCE.is_pq_key(itip.crypto_tip_pub_key))
+
+        iarc = (yield self.get_iarcs())[0]
+        self.assertTrue(is_pq_b64(iarc.crypto_tip_prv_key))
+
+        # The reports whose whistleblower has a legacy key wait for its login
+        self.assertFalse((yield rekeying.get_tips_to_rekey(1, user_id=self.dummyReceiver_1['id'])))
+
+    @inlineCallbacks
+    def test_content_failing_to_decrypt_stops_the_upgrade(self):
+        """
+        A failure not due to the content (e.g. of the memory) stops the
+        upgrade of the report, that would leave the content unreadable, and
+        the report is upgraded at the following attempt
+        """
+        # A staticmethod: restored from the class dictionary
+        asymmetric_decrypt_b64 = crypto._GCE.__dict__['asymmetric_decrypt_b64']
+        self.addCleanup(setattr, crypto._GCE, 'asymmetric_decrypt_b64', asymmetric_decrypt_b64)
+
+        content = set()
+        for itip in (yield self.get_itips()):
+            content.update((yield self.get_comments(itip.id)))
+
+        def failing(prv_key, value):
+            if value in content:
+                raise MemoryError
+
+            return asymmetric_decrypt_b64(prv_key, value)
+
+        crypto._GCE.asymmetric_decrypt_b64 = staticmethod(failing)
+        session, _, _ = yield self.upgrade_reports()
+        for itip in (yield self.get_itips()):
+            self.assertFalse(GCE.is_pq_key(itip.crypto_tip_pub_key))
+
+        crypto._GCE.asymmetric_decrypt_b64 = asymmetric_decrypt_b64
+        yield self.rekey(session.user_id, session.cc)
+        yield self.check_reports_upgraded(session.cc)
+
+    @inlineCallbacks
+    def test_content_after_the_upgrade(self):
+        """
+        The content written after the upgrade of the key of a report is in
+        the content format, the only one accepted; every party having access
+        to the report reads it
+        """
+        receiver_id = self.dummyReceiver_1['id']
+        session, sessions, _ = yield self.upgrade_reports()
+        wb_session = yield auth.login_whistleblower(1, self.dummySubmission['receipt'], True)
+        itip_id = wb_session.user_id
+
+        yield rtip_handler.create_comment(1, receiver_id, itip_id, 'receiver', 'public', session.cc)
+        yield wbtip_handler.create_comment(1, itip_id, 'whistleblower', wb_session.cc)
+        yield rtip_handler.set_internaltip_variable(1, receiver_id, itip_id, 'label', 'a label', session.cc)
+
+        rtip = [x for x in (yield self.get_user_rtips(receiver_id)) if x.internaltip_id == itip_id][0]
+        tip_prv_key = GCE.asymmetric_decrypt_b64(session.cc, rtip.crypto_tip_prv_key)
+        itip = yield self.get_itip(itip_id)
+
+        # The parties read the content with their copy of the key of the report
+        self.assertEqual(GCE.asymmetric_decrypt_b64(wb_session.cc, itip.crypto_tip_prv_key), tip_prv_key)
+        rtip2 = [x for x in (yield self.get_user_rtips(self.dummyReceiver_2['id'])) if x.internaltip_id == itip_id][0]
+        self.assertEqual(GCE.asymmetric_decrypt_b64(sessions['receiver2'].cc, rtip2.crypto_tip_prv_key), tip_prv_key)
+
+        comments = [GCE.content_decrypt_b64(tip_prv_key, x) for x in (yield self.get_comments(itip_id))]
+        self.assertIn(b'receiver', comments)
+        self.assertIn(b'whistleblower', comments)
+        self.assertTrue(is_content_b64(itip.label))
+        self.assertEqual(GCE.content_decrypt_b64(tip_prv_key, itip.label), b'a label')
+
+        # Content that anyone can produce with the public keys of the report is rejected
+        for pub_key in (itip.crypto_tip_pub_key, GCE.get_legacy_public_key(tip_prv_key)):
+            forged = GCE.asymmetric_encrypt_b64(pub_key, 'forged')
+            self.assertRaises(CryptoError, GCE.content_decrypt_b64, tip_prv_key, forged)
+
+    @inlineCallbacks
+    def test_whistleblower_login_upgrade(self):
+        receipt = self.dummySubmission['receipt']
+
+        session = yield auth.login_whistleblower(1, receipt, True)
+        self.assertTrue(GCE.is_pq_key(session.cc))
+        self.assertEqual(GCE.get_legacy_public_key(session.cc), GCE.get_public_key(self.legacy_prv_key))
+
+        itip = yield self.get_itip(session.user_id)
+        self.assertTrue(GCE.check_public_key(session.cc, itip.crypto_pub_key))
+        self.assertTrue(is_pq_b64(itip.crypto_tip_prv_key))
+        self.assertTrue(is_aead_b64(itip.crypto_prv_key))
+
+        # The key of the report waits for the upgrade of the users of the tenant
+        yield self.rekey_whistleblower(session.user_id, session.cc)
+        itip = yield self.get_itip(session.user_id)
+        self.assertFalse(GCE.is_pq_key(itip.crypto_tip_pub_key))
+
+        sessions = {}
+        for username in (yield self.get_users()):
+            sessions[username] = yield self.upgrade_receiver(username)
+
+        # A new login with the same receipt works with the upgraded key and upgrades the report
+        session2 = yield auth.login_whistleblower(1, receipt, True)
+        self.assertEqual(session2.cc, session.cc)
+        yield self.rekey_whistleblower(session.user_id, session.cc)
+
+        itip = yield self.get_itip(session.user_id)
+        self.assertTrue(GCE.is_pq_key(itip.crypto_tip_pub_key))
+        tip_prv_key = GCE.asymmetric_decrypt_b64(session.cc, itip.crypto_tip_prv_key)
+        self.assertTrue(GCE.check_public_key(tip_prv_key, itip.crypto_tip_pub_key))
+
+        # Its content is readable with the upgraded key
+        for itip_id, plaintext in self.reports['content'].values():
+            if itip_id == itip.id:
+                self.assertIn(plaintext, [GCE.content_decrypt_b64(tip_prv_key, x) for x in (yield self.get_all_values(itip.id))])
+
+        # The receivers read it with their hybrid key
+        rtips = [x for x in (yield self.get_user_rtips(self.dummyReceiver_1['id'])) if x.internaltip_id == itip.id]
+        self.assertTrue(is_pq_b64(rtips[0].crypto_tip_prv_key))
+        self.assertEqual(GCE.asymmetric_decrypt_b64(sessions['receiver1'].cc, rtips[0].crypto_tip_prv_key), tip_prv_key)
+
+        # Nothing is left to be done for the whistleblower
+        self.assertFalse((yield rekeying.has_work(1, itip_id=session.user_id)))
+
+    @transact
+    def remove_keys(self, session, user_id):
+        """
+        Make a user as created without keys and never logged in
+        """
+        def remove(session):
+            session.query(models.ReceiverTip).filter(models.ReceiverTip.receiver_id == user_id).delete()
+            user = session.query(models.User).filter(models.User.id == user_id).one()
+            for k in ('crypto_pub_key', 'crypto_prv_key', 'crypto_bkp_key', 'crypto_rec_key',
+                      'crypto_escrow_bkp1_key', 'crypto_escrow_bkp2_key', 'crypto_escrow_prv_key'):
+                setattr(user, k, '')
+
+        remove(session)
+
+    @transact
+    def pq_tip_key(self, session):
+        return rekeying.db_pq_tip_key(session, 1)
+
+    @inlineCallbacks
+    def test_first_key_of_a_user_follows_the_upgrade_of_the_tenant(self):
+        """
+        The key of a user generated at its first login while the escrow key
+        was legacy is created hybrid by the password change that follows
+        the upgrade: the tenant keeps the condition for hybrid reports
+        """
+        self.patch(GCE, 'generate_keypair', helpers.GCE_orig_generate_keypair)
+        receiver_id = self.dummyReceiver_2['id']
+        yield self.remove_keys(receiver_id)
+
+        session = yield self.login('receiver2')
+        self.assertFalse(GCE.is_pq_key(session.cc))
+        self.assertTrue(session.properties['password_change_needed'])
+
+        for username in (yield self.get_users()):
+            yield self.upgrade_receiver(username)
+
+        self.assertTrue((yield self.pq_tip_key()))
+
+        cc = yield user_operation.change_password(1, session, Base64Encoder.encode(os.urandom(32)).decode(), '')
+        user = yield self.get_user(receiver_id)
+        self.assertTrue(GCE.is_pq_key(cc))
+        self.assertTrue(GCE.is_pq_key(user.crypto_pub_key))
+        self.assertTrue(GCE.check_public_key(cc, user.crypto_pub_key))
+        self.assertTrue((yield self.pq_tip_key()))
+
+    @inlineCallbacks
+    def test_submission_during_the_upgrade_of_the_last_user(self):
+        """
+        A report created while the last user of the tenant upgrades its key
+        gets a legacy key if the key of a recipient has been read before
+        the upgrade: a hybrid key would be encrypted with X25519 for it
+        """
+        self.patch(GCE, 'generate_keypair', helpers.GCE_orig_generate_keypair)
+        receiver_id = self.dummyReceiver_1['id']
+        for username in (yield self.get_users()):
+            if username != 'receiver1':
+                yield self.upgrade_receiver(username)
+
+        self.assertFalse((yield self.pq_tip_key()))
+
+        real = submission_handler.db_pq_tip_key
+        done = []
+
+        def db_pq_tip_key(session, tid):
+            # The receiver 1 logs in between the read of the recipients and this one
+            if not done:
+                done.append(True)
+                other = get_session()
+                try:
+                    user = other.query(models.User).filter(models.User.id == receiver_id).one()
+                    cc = GCE.symmetric_decrypt_b64(helpers.USER_KEY, user.crypto_prv_key)
+                    self.assertTrue(GCE.is_pq_key(rekeying.db_rekey_user(other, 1, user, cc, helpers.USER_KEY)))
+                    other.commit()
+                finally:
+                    other.close()
+
+            return real(session, tid)
+
+        self.patch(submission_handler, 'db_pq_tip_key', db_pq_tip_key)
+        ids = {x.id for x in (yield self.get_itips())}
+        yield self.perform_minimal_submission_actions()
+        self.assertTrue(done)
+        self.assertTrue((yield self.pq_tip_key()))
+
+        new = [x for x in (yield self.get_itips()) if x.id not in ids]
+        self.assertEqual(len(new), 1)
+        self.assertFalse(GCE.is_pq_key(new[0].crypto_tip_pub_key))
+
+        # Upgraded by the following login of a holder, with hybrid copies
+        session = yield self.login('receiver1')
+        rekeying.reset_state()
+        yield self.rekey(receiver_id, session.cc)
+        itip = yield self.get_itip(new[0].id)
+        self.assertTrue(GCE.is_pq_key(itip.crypto_tip_pub_key))
+        for rtip in (yield self.get_all_rtips()):
+            if rtip.internaltip_id == itip.id:
+                self.assertTrue(is_pq_b64(rtip.crypto_tip_prv_key))
+
+    @inlineCallbacks
+    def test_receipt_change_with_a_key_preceding_the_upgrade(self):
+        """
+        A session opened before the upgrade of the key of the whistleblower
+        does not replace the upgraded key with its own
+        """
+        receipt = self.dummySubmission['receipt']
+        new_receipt = Base64Encoder.encode(os.urandom(32)).decode()
+        session = yield auth.login_whistleblower(1, receipt, True)
+
+        yield self.assertFailure(wbtip_handler.change_receipt(session.user_id, self.legacy_prv_key, new_receipt),
+                                 errors.ForbiddenOperation)
+
+        session2 = yield auth.login_whistleblower(1, receipt, True)
+        self.assertEqual(session2.cc, session.cc)
+
+        yield wbtip_handler.change_receipt(session.user_id, session.cc, new_receipt)
+        session3 = yield auth.login_whistleblower(1, new_receipt, True)
+        self.assertEqual(session3.cc, session.cc)
+
+    @transact
+    def get_all_values(self, session, itip_id):
+        ret = []
+        for model, column, fields in rekeying.TIP_ENCRYPTED_FIELDS:
+            for obj in session.query(model).filter(column == itip_id):
+                for field in fields:
+                    value = getattr(obj, field)
+                    if isinstance(value, (str, bytes)) and value:
+                        ret.append(value)
+        return ret
+
+    @inlineCallbacks
+    def test_downgraded_tip_public_key_is_restored(self):
+        """
+        The public key of a report replaced with the legacy key it upgraded
+        is restored from the copy of the private key held by the whistleblower
+        """
+        session, _, wb_keys = yield self.upgrade_reports()
+
+        itip = (yield self.get_itips())[0]
+        pub_key = itip.crypto_tip_pub_key
+        tip_prv_key = (yield self.take_reports_snapshot(session.cc))['tips'][itip.id]
+
+        yield self.set_itip_field(itip.id, 'crypto_tip_pub_key', legacy_public_key(tip_prv_key))
+        rekeying.reset_state()
+        yield self.rekey_whistleblower(itip.id, wb_keys[itip.id])
+        itip = yield self.get_itip(itip.id)
+        self.assertEqual(itip.crypto_tip_pub_key, pub_key)
+
+    @inlineCallbacks
+    def test_content_is_written_with_the_current_key_of_the_tip(self):
+        """
+        The transactions writing the content of a report acquire the write
+        lock before reading its key: the content written right after an
+        upgrade of the key performed by another login remains readable
+        """
+        sessions = {}
+        for username in (yield self.get_users()):
+            sessions[username] = yield self.upgrade_receiver(username)
+
+        session = sessions['receiver1']
+        wb_session = yield auth.login_whistleblower(1, self.dummySubmission['receipt'], True)
+        receiver_id = self.dummyReceiver_1['id']
+        wb_itip_id = wb_session.user_id
+        itip_id = [x.internaltip_id for x in (yield self.get_user_rtips(receiver_id)) if x.internaltip_id != wb_itip_id][0]
+        wb_cc = yield self.upgrade_whistleblower_key(itip_id)
+
+        # The key is upgraded once, after the key of the report has been
+        # decrypted: the transaction is performed again with the upgraded key
+        def upgrade_before_the_lock(handler, itip_id, source):
+            def lock(s):
+                if itip_id not in upgraded:
+                    other = get_session()
+                    try:
+                        prepared = rekeying.prepare_tip_rekey.method(other, itip_id, source)
+                        rekeying.apply_tip_rekey.method(other, itip_id, prepared)
+                        other.commit()
+                    finally:
+                        other.close()
+
+                    upgraded.append(itip_id)
+
+                db_write_lock(s)
+
+            self.patch(handler, 'db_write_lock', lock)
+
+        upgraded = []
+        upgrade_before_the_lock(wbtip_handler, wb_itip_id, ('whistleblower', wb_session.cc))
+        yield wbtip_handler.create_comment(1, wb_itip_id, 'whistleblower comment', wb_session.cc)
+        upgrade_before_the_lock(rtip_handler, itip_id, ('whistleblower', wb_cc))
+        yield rtip_handler.create_comment(1, receiver_id, itip_id, 'receiver comment', 'public', session.cc)
+        self.assertEqual(upgraded, [wb_itip_id, itip_id])
+
+        reports = yield self.take_reports_snapshot(session.cc)
+        for x in (wb_itip_id, itip_id):
+            self.assertTrue(GCE.is_pq_key(reports['tips'][x]))
+
+        plaintexts = [x[1] for x in reports['content'].values()]
+        self.assertIn(b'whistleblower comment', plaintexts)
+        self.assertIn(b'receiver comment', plaintexts)
+
+    @inlineCallbacks
+    def test_upgrade_is_incremental(self):
+        """Once completed, the upgrade does not read again the content."""
+        session, _, _ = yield self.upgrade_reports()
+
+        calls = []
+        real = GCE.asymmetric_decrypt_b64
+
+        def asymmetric_decrypt_b64(*args):
+            calls.append(args)
+            return real(*args)
+
+        self.patch(GCE, 'asymmetric_decrypt_b64', asymmetric_decrypt_b64)
+
+        # A new login, also after a restart: nothing to do, not even a task
+        for _ in range(2):
+            yield rekeying.enqueue_user(1, self.dummyReceiver_1['id'], session.cc)
+            self.assertFalse(rekeying.queue)
+            rekeying.reset_state()
+
+        self.assertEqual(calls, [])
+
+    @inlineCallbacks
+    def test_reports_not_accessible_are_not_retried(self):
+        """
+        A report whose copy of the key does not decrypt with the key of the
+        task is skipped, without stopping the upgrade of the others, and
+        attempted once, and not at every login of the holder
+        """
+        sessions = {}
+        for username in (yield self.get_users()):
+            sessions[username] = yield self.upgrade_receiver(username)
+
+        for itip in (yield self.get_itips()):
+            yield self.upgrade_whistleblower_key(itip.id)
+
+        session = sessions['receiver1']
+        receiver_id = self.dummyReceiver_1['id']
+        rtip = (yield self.get_user_rtips(receiver_id))[0]
+
+        @transact
+        def corrupt(session):
+            session.query(models.ReceiverTip).filter(models.ReceiverTip.id == rtip.id) \
+                   .update({'crypto_tip_prv_key': GCE.asymmetric_encrypt_b64(GCE.get_public_key(other_cc), os.urandom(32))})
+
+        other_cc = helpers.GCE_orig_generate_keypair(pq=False)[0]
+        yield corrupt()
+
+        calls = []
+        real = rekeying.prepare_tip_rekey
+
+        def prepare_tip_rekey(itip_id, source):
+            calls.append(itip_id)
+            return real(itip_id, source)
+
+        self.patch(rekeying, 'prepare_tip_rekey', prepare_tip_rekey)
+
+        yield self.rekey(receiver_id, session.cc)
+        for itip in (yield self.get_itips()):
+            self.assertEqual(GCE.is_pq_key(itip.crypto_tip_pub_key), itip.id != rtip.internaltip_id)
+
+        self.assertEqual(calls.count(rtip.internaltip_id), 1)
+        self.assertEqual(rekeying.tips_failed, {(receiver_id, rtip.internaltip_id)})
+        self.assertEqual((yield rekeying.get_tips_to_rekey(1, user_id=receiver_id)), [])
+        self.assertFalse((yield rekeying.has_work(1, user_id=receiver_id)))
+
+        # The following logins of the holder do not even enqueue a task
+        yield self.rekey(receiver_id, session.cc)
+        self.assertEqual(calls.count(rtip.internaltip_id), 1)
+        self.assertFalse(rekeying.queue)
+
+        # The other holders, and the holder after a restart, attempt it
+        self.assertEqual((yield rekeying.get_tips_to_rekey(1, itip_id=rtip.internaltip_id)), [rtip.internaltip_id])
+        rekeying.reset_state()
+        self.assertEqual((yield rekeying.get_tips_to_rekey(1, user_id=receiver_id)), [rtip.internaltip_id])
+
+    @inlineCallbacks
+    def test_failures_of_the_database_are_retried(self):
+        """Only the failures that do not change by themselves are remembered"""
+        self.patch(rekeying, 'rekey_tip', lambda *args: (_ for _ in ()).throw(Exception("database is locked")))
+        yield rekeying._rekey_tip('itip', ('user', 'user', b'key'))
+        self.assertFalse(rekeying.tips_failed)
+
+        self.patch(rekeying, 'rekey_tip', lambda *args: (_ for _ in ()).throw(rekeying.TipChanged()))
+        yield rekeying._rekey_tip('itip', ('user', 'user', b'key'))
+        self.assertFalse(rekeying.tips_failed)
+
+        self.patch(rekeying, 'rekey_tip', lambda *args: (_ for _ in ()).throw(CryptoError()))
+        yield rekeying._rekey_tip('itip', ('user', 'user', b'key'))
+        yield rekeying._rekey_tip('itip', ('whistleblower', b'key'))
+        self.assertEqual(rekeying.tips_failed, {('user', 'itip'), ('itip', 'itip')})
+
+    @inlineCallbacks
+    def test_secondary_escrow_key_failing_is_not_retried(self):
+        """
+        The escrow key of a secondary tenant failing to be upgraded for a
+        reason that does not change by itself is not found by the following logins
+        """
+        yield self.add_secondary_escrow(2)
+        yield self.add_secondary_escrow(3)
+        yield self.login('admin')
+
+        def rekey_secondary_escrow_key(user_id, cc, tid, root_keys):
+            raise ValueError("Invalid public key") if tid == 2 else Exception("database is locked")
+
+        self.patch(rekeying, 'rekey_secondary_escrow_key', rekey_secondary_escrow_key)
+
+        task = {'id': self.dummyAdmin['id'], 'cc': b'key', 'failed': set()}
+        self.assertTrue((yield rekeying._process_secondary_escrow_keys(task, time.monotonic() + 3600)))
+        self.assertEqual(task['failed'], {2, 3})
+        self.assertEqual(rekeying.secondary_escrow['failed'], {2})
+        self.assertEqual((yield rekeying.get_secondary_escrow_tids()), [3])
+
+    @inlineCallbacks
+    def test_root_escrow_key_not_accessible_is_not_a_failure_of_the_tenants(self):
+        """A task whose key does not decrypt the root escrow key leaves the tenants to the other holders"""
+        yield self.add_secondary_escrow(2)
+        yield self.login('admin')
+
+        other_cc = helpers.GCE_orig_generate_keypair(pq=False)[0]
+        self.assertIs((yield rekeying.rekey_secondary_escrow_key(self.dummyAdmin['id'], other_cc, 2)), False)
+
+        task = {'id': self.dummyAdmin['id'], 'cc': other_cc, 'failed': set()}
+        self.assertTrue((yield rekeying._process_secondary_escrow_keys(task, time.monotonic() + 3600)))
+        self.assertFalse(rekeying.secondary_escrow['failed'])
+        self.assertIn(2, (yield rekeying.get_secondary_escrow_tids()))
+
+    @inlineCallbacks
+    def test_report_is_prepared_before_the_lock(self):
+        """
+        The upgraded key of a report and its copies are computed without the
+        write lock, and written only if the report has not changed meanwhile
+        """
+        sessions = {}
+        for username in (yield self.get_users()):
+            sessions[username] = yield self.upgrade_receiver(username)
+
+        receiver_id = self.dummyReceiver_1['id']
+        rtip = (yield self.get_user_rtips(receiver_id))[0]
+        itip_id = rtip.internaltip_id
+        source = ('whistleblower', (yield self.upgrade_whistleblower_key(itip_id)))
+
+        @transact
+        def replace_copy(session):
+            pub_key = session.query(models.User.crypto_pub_key).filter(models.User.id == receiver_id).one()[0]
+            session.query(models.ReceiverTip).filter(models.ReceiverTip.id == rtip.id) \
+                   .update({'crypto_tip_prv_key': GCE.asymmetric_encrypt_b64(pub_key, self.reports['tips'][itip_id])})
+
+        # Nothing is written by the preparation
+        prepared = yield rekeying.prepare_tip_rekey(itip_id, source)
+        self.assertEqual((yield self.take_reports_snapshot(sessions['receiver1'].cc))['tips'][itip_id], self.reports['tips'][itip_id])
+
+        # A copy replaced meanwhile (e.g. an access revoked and given again)
+        yield replace_copy()
+        yield self.assertFailure(rekeying.apply_tip_rekey(itip_id, prepared), rekeying.TipChanged)
+        self.assertFalse(GCE.is_pq_key((yield self.get_itip(itip_id)).crypto_tip_pub_key))
+
+        # No key is generated, derived or encapsulated under the lock
+        prepared = yield rekeying.prepare_tip_rekey(itip_id, source)
+
+        calls = []
+        for name in ['asymmetric_encrypt', 'asymmetric_encrypt_b64', 'upgrade_private_key', 'get_public_key']:
+            self.patch(GCE, name, lambda *args, **kwargs: calls.append(args))
+
+        yield rekeying.apply_tip_rekey(itip_id, prepared)
+        self.assertEqual(calls, [])
+
+        for name in ['asymmetric_encrypt', 'asymmetric_encrypt_b64', 'upgrade_private_key', 'get_public_key']:
+            self.patch(GCE, name, getattr(crypto._GCE, name))
+
+        self.assertTrue(GCE.is_pq_key((yield self.get_itip(itip_id)).crypto_tip_pub_key))
+        reports = yield self.take_reports_snapshot(sessions['receiver1'].cc)
+        self.assertEqual(rekeying._str(reports['tips'][itip_id]), rekeying._str(prepared['new_prv_key']))
+        self.assertEqual({k: v[1] for k, v in reports['content'].items()},
+                         {k: v[1] for k, v in self.reports['content'].items()})
+
+        # An upgrade prepared for the previous key is not written
+        yield self.assertFailure(rekeying.apply_tip_rekey(itip_id, prepared), rekeying.TipChanged)
+        self.assertIsNone((yield rekeying.prepare_tip_rekey(itip_id, source)))
+
+    @inlineCallbacks
+    def test_report_changed_meanwhile_is_prepared_again(self):
+        sessions = {}
+        for username in (yield self.get_users()):
+            sessions[username] = yield self.upgrade_receiver(username)
+
+        itip_id = (yield self.get_user_rtips(self.dummyReceiver_1['id']))[0].internaltip_id
+        source = ('whistleblower', (yield self.upgrade_whistleblower_key(itip_id)))
+
+        calls = []
+        real = rekeying.apply_tip_rekey
+
+        def apply_tip_rekey(itip_id, prepared):
+            calls.append(itip_id)
+            if len(calls) == 1:
+                raise rekeying.TipChanged
+
+            return real(itip_id, prepared)
+
+        self.patch(rekeying, 'apply_tip_rekey', apply_tip_rekey)
+        yield rekeying.rekey_tip(itip_id, source)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(GCE.is_pq_key((yield self.get_itip(itip_id)).crypto_tip_pub_key))
+
+        # A report that keeps changing is left to a following task
+        self.patch(rekeying, 'prepare_tip_rekey', lambda *args: succeed({}))
+        self.patch(rekeying, 'apply_tip_rekey', lambda *args: (_ for _ in ()).throw(rekeying.TipChanged()))
+        yield self.assertFailure(rekeying.rekey_tip(itip_id, source), rekeying.TipChanged)
+        yield rekeying._rekey_tip(itip_id, source)
+        self.assertFalse(rekeying.tips_failed)
+
+    @inlineCallbacks
+    def test_holders_without_work_are_remembered(self):
+        """
+        A holder found without work is not looked up again at every login,
+        until work may arise for the holders of its tenant
+        """
+        sessions = {}
+        for username in (yield self.get_users()):
+            sessions[username] = yield self.upgrade_receiver(username)
+
+        session = sessions['receiver1']
+        receiver_id = self.dummyReceiver_1['id']
+
+        calls = []
+        real = rekeying.has_work
+
+        def has_work(*args, **kwargs):
+            calls.append(kwargs)
+            return real(*args, **kwargs)
+
+        self.patch(rekeying, 'has_work', has_work)
+
+        # The whistleblowers have not upgraded their key: nothing to do
+        rekeying.idle.clear()
+        for _ in range(3):
+            yield rekeying.enqueue_user(1, receiver_id, session.cc)
+
+        self.assertFalse(rekeying.queue)
+        self.assertEqual(calls, [{'user_id': receiver_id}])
+        self.assertIn(receiver_id, rekeying.idle[1])
+
+        # The holders of the other tenants are not affected
+        yield rekeying.enqueue_user(2, receiver_id, session.cc)
+        self.assertEqual(len(calls), 2)
+
+        # The upgrade of the key of a whistleblower gives work to the holders of its tenant
+        itip_id = (yield self.get_user_rtips(receiver_id))[0].internaltip_id
+        wb_cc = yield self.upgrade_whistleblower_key(itip_id)
+        self.assertNotIn(1, rekeying.idle)
+        self.assertIn(receiver_id, rekeying.idle[2])
+        yield rekeying.enqueue_user(1, receiver_id, session.cc)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(list(rekeying.queue), [('user', receiver_id)])
+
+        rekeying.queue.clear()
+
+        # A holder looked up while the holders of its tenant are forgotten is not remembered
+        def has_work_meanwhile(*args, **kwargs):
+            rekeying.idle.pop(1, None)
+            return succeed(False)
+
+        self.patch(rekeying, 'has_work', has_work_meanwhile)
+        yield rekeying.enqueue_whistleblower(1, 'other', wb_cc)
+        self.assertNotIn(1, rekeying.idle)
+
+        # Remembered for a limited time
+        self.patch(rekeying, 'has_work', has_work)
+        self.patch(rekeying, 'IDLE_LIFETIME', -1)
+        del calls[:]
+        for _ in range(2):
+            yield rekeying.enqueue_whistleblower(1, 'other', wb_cc)
+
+        self.assertEqual(len(calls), 2)
+        rekeying._remove_expired_tasks()
+        self.assertEqual(rekeying.idle[1], {})
+
+    @transact
+    def get_query_plans(self, session, user_id, itip_id):
+        ITip = models.InternalTip
+        files = session.query(ITip.id).filter(rekeying._sql_tid(1, user_id),
+                                              ITip.id.in_(session.query(models.ReceiverTip.internaltip_id)
+                                                                 .filter(models.ReceiverTip.receiver_id == user_id)))
+
+        ret = []
+        for query in [rekeying.db_get_tips_to_rekey(session, 1, user_id=user_id),
+                      rekeying.db_get_tips_to_rekey(session, 1, itip_id=itip_id),
+                      files]:
+            sql = str(query.statement.compile(session.get_bind(), compile_kwargs={'literal_binds': True}))
+            ret.append(' / '.join(x[3] for x in session.execute(text('EXPLAIN QUERY PLAN ' + sql))))
+
+        return ret
+
+    @inlineCallbacks
+    def test_reports_are_looked_up_from_their_holder(self):
+        """
+        The reports to be upgraded are looked up from the ones of the holder,
+        without reading all the reports of its tenant at every login
+        """
+        for username in (yield self.get_users()):
+            yield self.upgrade_receiver(username)
+
+        receiver_id = self.dummyReceiver_1['id']
+        rtips = yield self.get_user_rtips(receiver_id)
+        for itip in (yield self.get_itips()):
+            yield self.upgrade_whistleblower_key(itip.id)
+
+        for plan in (yield self.get_query_plans(receiver_id, rtips[0].internaltip_id)):
+            self.assertIn('SEARCH internaltip USING INDEX sqlite_autoindex_internaltip_1 (id=?)', plan)
+            self.assertNotIn('(tid=?)', plan)
+
+        # The reports found are the ones of the tenant of the holder
+        self.assertEqual(set((yield rekeying.get_tips_to_rekey(1, user_id=receiver_id))), {x.internaltip_id for x in rtips})
+        self.assertEqual((yield rekeying.get_tips_to_rekey(2, user_id=receiver_id)), [])
+        self.assertEqual((yield rekeying.get_tips_to_rekey(2, itip_id=rtips[0].internaltip_id)), [])
+
+    @inlineCallbacks
+    def test_enqueue_failure_is_not_raised(self):
+        """
+        A failure looking for the work of a holder does not fail the login,
+        or the change of the password, already performed
+        """
+        def has_work(*args, **kwargs):
+            raise Exception("database is locked")
+
+        self.patch(rekeying, 'has_work', has_work)
+        yield rekeying.enqueue_user(1, self.dummyReceiver_1['id'], self.legacy_prv_key)
+        yield rekeying.enqueue_whistleblower(1, 'itip', self.legacy_prv_key)
+
+        self.patch(rekeying, 'has_secondary_escrow_work', has_work)
+        yield rekeying.enqueue_user(1, self.dummyAdmin['id'], self.legacy_prv_key, True)
+        self.assertFalse(rekeying.queue)
+        self.assertFalse(rekeying.idle.get(1))

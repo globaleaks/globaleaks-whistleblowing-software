@@ -15,7 +15,7 @@ from globaleaks.handlers.recipient.rtip import db_update_submission_status, reda
 from globaleaks.handlers.whistleblower.submission import decrypt_tip
 from globaleaks.handlers.user import user_serialize_user
 from globaleaks.models import serializers
-from globaleaks.orm import db_log, transact
+from globaleaks.orm import db_log, db_write_lock, transact
 from globaleaks.rest import errors
 from globaleaks.settings import Settings
 from globaleaks.utils.crypto import GCE
@@ -97,6 +97,10 @@ def serialize_rtip_export(session, user, itip, rtip, context, language):
 
 @transact
 def get_tip_export(session, tid, user_id, itip_id, language):
+    # Under the write lock the key of the report and its content are read
+    # consistently, and never in the middle of an upgrade of the key
+    db_write_lock(session)
+
     row = session.query(models.User, models.Context, models.InternalTip, models.ReceiverTip) \
                  .filter(models.User.id == user_id,
                          models.User.tid == tid,

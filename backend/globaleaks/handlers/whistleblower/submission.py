@@ -15,6 +15,7 @@ from globaleaks.handlers.admin.questionnaire import db_get_questionnaire
 from globaleaks.handlers.auth import db_set_receipt_hash
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.orm import db_get, db_log, transact
+from globaleaks.rekeying import db_pq_tip_key
 from globaleaks.rest import errors, requests
 from globaleaks.state import State
 from globaleaks.utils.crypto import sha256, GCE
@@ -48,8 +49,12 @@ def index_answers(answers, parent_index='', depth=0):
             index_answers(answer, str_index, depth + 1)
 
 
-def decrypt_tip(user_key, tip_prv_key, tip):
-    tip_key = GCE.asymmetric_decrypt_b64(user_key, tip_prv_key)
+def decrypt_tip(user_key, tip_prv_key, tip, tip_key=None):
+    """
+    :param tip_key: The key of the report, if already decrypted by the caller
+    """
+    if tip_key is None:
+        tip_key = GCE.asymmetric_decrypt_b64(user_key, tip_prv_key)
 
     if 'label' in tip and tip['label']:
         tip['label'] = GCE.content_decrypt_b64(tip_key, tip['label']).decode()
@@ -726,7 +731,6 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
     # client cannot have a trigger-hidden field counted. The original answers are
     # kept for storage (the whistleblower identity handling reads them).
     steps, enabled_answers = db_validate_answers(session, tid, questionnaire.id, answers, request['identity_provided'])
-    questionnaire_hash = db_archive_questionnaire_schema(session, steps)
 
     db_validate_submission_receivers(session, context, steps, enabled_answers, set(request['receivers']))
 
@@ -752,7 +756,34 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
     if not receivers:
         raise errors.InputValidationError("Unable to deliver the submission to at least one recipient")
 
+    # The key of the report is generated and encrypted for its holders before
+    # the first write of the transaction: the hybrid encapsulations, one for
+    # each recipient, are not performed while holding the write lock.
+    #
+    # The key is hybrid only once all the users of the tenant have a hybrid
+    # key: it would be otherwise encrypted, now or with an access given
+    # later, with X25519 for some of them. A legacy key is upgraded, with a
+    # new key and a new content key, afterwards (see
+    # globaleaks.rekeying.db_pq_tip_key). The keys of the recipients, read
+    # before, are verified as well: a recipient may have upgraded its key
+    # meanwhile, completing the condition
+    tip_keys = {}
+    if crypto_is_available:
+        pq = db_pq_tip_key(session, tid) and all(GCE.is_pq_key(user.crypto_pub_key) for user in receivers)
+        crypto_tip_prv_key, crypto_tip_pub_key = GCE.generate_keypair(pq=pq, content_key=True)
+        crypto_pub_key = GCE.get_public_key(user_session.cc)
+        tip_keys[None] = GCE.asymmetric_encrypt_b64(crypto_pub_key, crypto_tip_prv_key)
+        for user in receivers:
+            tip_keys[user.id] = GCE.asymmetric_encrypt(user.crypto_pub_key, crypto_tip_prv_key)
+
     itip = models.InternalTip()
+
+    # The key derivation of the receipts of the previous kind takes seconds
+    key = db_set_receipt_hash(session, tid, itip, request['receipt'])
+
+    # The first write of the transaction, when the schema is not yet archived
+    questionnaire_hash = db_archive_questionnaire_schema(session, steps)
+
     itip.tid = tid
     itip.status = 'new'
 
@@ -786,8 +817,6 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
     if whistleblower_identity is not None:
         itip.enable_whistleblower_identity = True
 
-    key = db_set_receipt_hash(session, tid, itip, request['receipt'])
-
     session.add(itip)
     session.flush()
 
@@ -795,10 +824,13 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
 
     # Evaluate if the whistleblower tip should be encrypted
     if crypto_is_available:
-        crypto_tip_prv_key, itip.crypto_tip_pub_key = GCE.generate_keypair(content_key=True)
-        itip.crypto_pub_key = GCE.get_public_key(user_session.cc)
+        itip.crypto_tip_pub_key = crypto_tip_pub_key
+        itip.crypto_pub_key = crypto_pub_key
         itip.crypto_prv_key = GCE.symmetric_encrypt_b64(key, user_session.cc)
-        itip.crypto_tip_prv_key = GCE.asymmetric_encrypt_b64(itip.crypto_pub_key, crypto_tip_prv_key)
+        itip.crypto_tip_prv_key = tip_keys[None]
+
+    # The answers and the files are encrypted in copies: the transaction may be performed again
+    answers = dict(answers)
 
     # Apply special handling to the whistleblower identity question
     if itip.enable_whistleblower_identity and request['identity_provided'] and answers[whistleblower_identity.id]:
@@ -818,6 +850,7 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
 
     for uploaded_file in user_session.files:
         if crypto_is_available:
+            uploaded_file = dict(uploaded_file)  # noqa: PLW2901
             for k in ['name', 'type', 'size']:
                 uploaded_file[k] = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, str(uploaded_file[k]), crypto_tip_prv_key)
 
@@ -835,12 +868,7 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
     operator_id = user_session.properties.get('operator_session', '')
 
     for user in receivers:
-        if crypto_is_available:
-            _tip_key = GCE.asymmetric_encrypt(user.crypto_pub_key, crypto_tip_prv_key)
-        else:
-            _tip_key = b''
-
-        rtip = db_create_receivertip(session, user, itip, _tip_key)
+        rtip = db_create_receivertip(session, user, itip, tip_keys.get(user.id, b''))
 
         # the operator that loaded the report is not reminded of it as unread
         if user.id == operator_id:
