@@ -10,10 +10,27 @@
       <label>
         <span>{{'Username'|translate}}</span>: </label> {{preferenceResolver.dataModel.username}}
       </div>
-      <div id="Role">
-        <label>
-          <span>{{'Role'|translate}}</span>: </label>
-          <span>{{role}}</span>
+        <div id="Role">
+          <label>
+            <span>{{'Default Role'|translate}}</span>:
+          </label>
+          @if (preferenceResolver.dataModel.profile.roles && preferenceResolver.dataModel.profile.roles.length > 1) {
+           <ng-select
+             [items]="roleOptions"
+             bindLabel="role"
+             bindValue="value"
+             [(ngModel)]="userRole"
+             [placeholder]="'Change default role' | translate"
+             (ngModelChange)="onDefaultRoleChange($event)">
+           </ng-select>
+          }
+          @else {
+            <span>
+              {{ preferenceResolver.dataModel.role === 'receiver'
+                ? 'Recipient'
+                : (preferenceResolver.dataModel.role.charAt(0).toUpperCase() + preferenceResolver.dataModel.role.slice(1)) }}
+            </span>
+          }
         </div>
         <div id="Name">
           <label for="pref-name-input">
@@ -31,7 +48,7 @@
               </div>
             } @else {
               <span>{{preferenceResolver.dataModel.name}}</span>
-              @if (authenticationService.session.role === 'admin' || preferenceResolver.dataModel.can_edit_general_settings) {
+              @if (authenticationService.session.role === 'admin' || preferenceResolver.dataModel.profile.permissions.can_edit_general_settings) {
                 <button id="pref-name-edit" type="button" class="btn btn-sm btn-link" (click)="startEditing('name')" [attr.aria-label]="'Edit'|translate" [title]="'Edit'|translate">
                   <i class="fa-solid fa-pen-to-square" aria-hidden="true"></i>
                 </button>
@@ -54,7 +71,7 @@
                 </div>
               } @else {
                 <span>{{preferenceResolver.dataModel.public_name}}</span>
-                @if (authenticationService.session.role === 'admin' || preferenceResolver.dataModel.can_edit_general_settings) {
+                @if (authenticationService.session.role === 'admin' || preferenceResolver.dataModel.profile.permissions.can_edit_general_settings) {
                   <button id="pref-public-name-edit" type="button" class="btn btn-sm btn-link" (click)="startEditing('public_name')" [attr.aria-label]="'Edit'|translate" [title]="'Edit'|translate">
                     <i class="fa-solid fa-pen-to-square" aria-hidden="true"></i>
                   </button>

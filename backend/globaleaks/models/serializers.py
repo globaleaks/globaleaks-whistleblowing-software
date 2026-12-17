@@ -305,9 +305,6 @@ def serialize_rtip(session, itip, rtip, language):
     ret['enable_notifications'] = rtip.enable_notifications
     ret['itip_last_access'] = ret['last_access']
     ret['last_access'] = rtip.last_access
-
-    # An authorization is definitive: an authorized request prevails over
-    # the ones replied to or issued afterwards
     iar = session.query(models.IdentityAccessRequest) \
                  .filter(models.IdentityAccessRequest.internaltip_id == itip.id) \
                  .order_by((models.IdentityAccessRequest.reply == 'authorized').desc(),
@@ -367,6 +364,9 @@ def serialize_rtip(session, itip, rtip, language):
     user_map = {user.id: user for user in users}
     for uid in receiver_ids:
         user = user_map.get(uid)
+        if user and user.tid != itip.tid:
+            continue
+
         rtip_obj = rtip_map.get(uid)
         ret['receivers'].append({
             'id': uid,

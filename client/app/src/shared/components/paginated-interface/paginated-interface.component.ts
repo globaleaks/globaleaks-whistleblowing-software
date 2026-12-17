@@ -28,13 +28,12 @@ export class PaginatedInterfaceComponent<T> implements AfterViewInit, OnChanges 
   readonly orderBy = input<keyof T>();
   readonly orderDesc = input(false);
 
-  /** Optional: the ids of the items matching the search on contents the
-   *  items do not carry (e.g. searched by the server), matched in addition
-   *  to the search in the items */
-  readonly searchMatches = input<ReadonlySet<string> | null>(null);
-
-  /** The search text, at every change */
-  readonly searchChange = output<string>();
+  /**
+   * Optional: what a row is known by across the updates of the list. A row is
+   * the object itself by default, so a list rebuilding its items on every
+   * update rebuilds every row, and what the reader had open closes under it.
+   */
+  readonly trackKey = input<(item: T) => unknown>();
 
   /** Templates (auto-detected if mode not set) */
   readonly header = contentChild<TemplateRef<any>>('header');
@@ -67,6 +66,12 @@ export class PaginatedInterfaceComponent<T> implements AfterViewInit, OnChanges 
       this.currentPage = 1;
       this.update();
     }
+  }
+
+  identity(item: T): unknown {
+    const key = this.trackKey();
+
+    return key ? key(item) : item;
   }
 
   update(): void {

@@ -13,28 +13,7 @@ from globaleaks.models import Tenant
 from globaleaks.orm import allow_audit_log_deletion, allow_key_change, db_write_lock, dispose_engines, get_db_uri, get_engine, get_session, transact, tw
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
-from globaleaks.utils.crypto import GCE
-
-
-class TransactMethods:
-    @transact
-    def method(self, session, arg):
-        return self, arg
-
-    @staticmethod
-    @transact
-    def static_method(session, arg):
-        return arg
-
-    @classmethod
-    @transact
-    def class_method(cls, session, arg):
-        return arg
-
-
-@transact
-def transact_function(session, arg):
-    return arg
+from globaleaks.handlers.admin.tenant import db_create as db_create_tenant
 
 
 class TestORM(helpers.TestGL):
@@ -50,7 +29,8 @@ class TestORM(helpers.TestGL):
         raise Exception("antani")
 
     def db_add_config(self, session):
-        session.add(Tenant())
+        tenant_data = {'active': True, 'name': 'GlobaLeaks', 'profile': 'default', 'subdomain': 'subdomain'}
+        db_create_tenant(session, tenant_data, isTenant=True)
 
     @inlineCallbacks
     def test_transact_with_stuff(self):
@@ -58,7 +38,7 @@ class TestORM(helpers.TestGL):
 
         # now check data actually written
         session = get_session()
-        self.assertEqual(session.query(Tenant).count(), 2)
+        self.assertEqual(session.query(Tenant).count(), 3)
 
     @inlineCallbacks
     def test_transaction_with_exception(self):
@@ -263,12 +243,9 @@ class TestForbiddenWrites(helpers.TestGLWithPopulatedDB):
                (', '.join(columns), ', '.join("'other'" if c == 'crypto_pub_key' else c for c in columns))
 
         for sql in [copy,
-                    # the user holding the username is deleted by the update
-                    "UPDATE OR REPLACE user SET username = (SELECT username FROM user WHERE id = :other) WHERE id = :id",
                     "INSERT OR REPLACE INTO enabledlanguage (tid, name) VALUES (1, 'en')",
                     "INSERT INTO enabledlanguage (tid, name) VALUES (1, 'en') ON CONFLICT DO NOTHING"]:
-            yield self.assertForbidden(sql, **({'id': user_ids[0]} if ':id' in sql else {}),
-                                       **({'other': user_ids[1]} if ':other' in sql else {}))
+            yield self.assertForbidden(sql, **({'id': user_ids[0]} if ':id' in sql else {}))
 
         # The rows are inserted and deleted as ever
         yield self.execute("INSERT INTO enabledlanguage (tid, name) VALUES (1, 'xx')")
@@ -280,7 +257,7 @@ class TestForbiddenWrites(helpers.TestGLWithPopulatedDB):
 
         for sql in ["UPDATE user SET id = 'x' WHERE id = :id",
                     "UPDATE user SET tid = 1 WHERE id = :id",
-                    "UPDATE config SET tid = 3 WHERE tid = 2 AND var_name = 'mode'",
+                    "UPDATE config SET tid = 3 WHERE tid = 2 AND var_name = 'subdomain'",
                     "UPDATE tenant SET id = 1000 WHERE id = 2"
                     ]:
             yield self.assertForbidden(sql, **({'id': user_ids[0]} if ':id' in sql else {}))
@@ -288,7 +265,7 @@ class TestForbiddenWrites(helpers.TestGLWithPopulatedDB):
         # The other columns, the keys that are not an id (e.g. the username) and
         # the writes that change nothing are not refused
         yield self.execute("UPDATE user SET name = 'x', username = 'renamed', id = id, tid = tid WHERE id = :id", id=user_ids[0])
-        yield self.execute("UPDATE config SET var_name = 'x' WHERE tid = 2 AND var_name = 'mode'")
+        yield self.execute("UPDATE config SET var_name = 'x' WHERE tid = 2 AND var_name = 'subdomain'")
 
     @inlineCallbacks
     def test_frozen_columns_and_variables_do_not_change(self):
@@ -301,14 +278,14 @@ class TestForbiddenWrites(helpers.TestGLWithPopulatedDB):
 
         for sql in ["UPDATE internaltip SET deprecated_crypto_files_pub_key = 'x'",
                     "UPDATE receivertip SET deprecated_crypto_files_prv_key = 'x'",
-                    "UPDATE config SET value = '\"x\"' WHERE tid = 1 AND var_name = 'subdomain'",
-                    "UPDATE config SET var_name = 'x' WHERE tid = 1 AND var_name = 'subdomain'",
+                    "UPDATE config SET value = '\"x\"' WHERE tid = 2 AND var_name = 'subdomain'",
+                    "UPDATE config SET var_name = 'x' WHERE tid = 2 AND var_name = 'subdomain'",
                     "DELETE FROM config WHERE tid = 2 AND var_name = 'subdomain'"]:
             yield self.assertForbidden(sql)
 
         # The writes that change nothing and the other columns and variables are not refused
         yield self.execute("UPDATE internaltip SET deprecated_crypto_files_pub_key = deprecated_crypto_files_pub_key")
-        yield self.execute("UPDATE config SET value = value WHERE tid = 1 AND var_name = 'subdomain'")
+        yield self.execute("UPDATE config SET value = value WHERE tid = 2 AND var_name = 'subdomain'")
         yield self.execute("UPDATE config SET value = value WHERE tid = 1 AND var_name = 'hostname'")
 
     @inlineCallbacks

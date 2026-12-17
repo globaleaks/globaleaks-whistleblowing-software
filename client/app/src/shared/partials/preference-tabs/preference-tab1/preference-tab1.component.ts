@@ -18,6 +18,7 @@ import {
   ConfirmationWithPasswordComponent
 } from "@app/shared/modals/confirmation-with-password/confirmation-with-password.component";
 import {FormsModule} from "@angular/forms";
+import {NgSelectComponent} from "@ng-select/ng-select";
 
 type InlineField = "name" | "public_name" | "mail_address";
 
@@ -25,7 +26,7 @@ type InlineField = "name" | "public_name" | "mail_address";
     selector: "src-preference-tab1",
     templateUrl: "./preference-tab1.component.html",
     standalone: true,
-    imports: [FormsModule, TranslatePipe]
+    imports: [FormsModule, NgSelectComponent, DatePipe, TranslatePipe]
 })
 export class PreferenceTab1Component implements OnInit {
   private cdr = inject(ChangeDetectorRef);
@@ -46,6 +47,9 @@ export class PreferenceTab1Component implements OnInit {
   draft: Record<InlineField, string> = {name: "", public_name: "", mail_address: ""};
   languageModel = "";
   role = "";
+  readonly uploaderInput = viewChild<ElementRef<HTMLInputElement>>('uploader');
+  userRole: string;
+  roleOptions: { value: string, role: string }[] = [];
 
   constructor() {
     this.languageModel = this.preferenceResolver.dataModel.language;
@@ -58,6 +62,9 @@ export class PreferenceTab1Component implements OnInit {
       this.languageModel = this.preferenceResolver.dataModel.language;
       this.cdr.markForCheck();
     }, 150);
+    const roles = this.preferenceResolver.dataModel.profile.roles || [];
+    this.roleOptions = roles.map(role => ({value: role, role: role === 'receiver' ? 'Recipient' : (role.charAt(0).toUpperCase() + role.slice(1))}));
+    this.userRole = this.preferenceResolver.dataModel.role;
   }
 
   startEditing(field: InlineField) {
@@ -124,14 +131,9 @@ export class PreferenceTab1Component implements OnInit {
     return false;
   }
 
-  showEncryptionRecoveryKey(text: string) {
-    this.preferenceResolver.dataModel.clicked_recovery_key = true;
-    const modalRef = this.modalService.open(EncryptionRecoveryKeyComponent, {
-      backdrop: 'static',
-      keyboard: false,
-      ariaLabelledBy: 'modal-title'
-    });
-    modalRef.componentInstance.erk = text.match(/.{1,4}/g)!.join("-");
+  onDefaultRoleChange(role: string) {
+    this.preferenceResolver.dataModel.role = role;
+    this.preferenceResolver.dataModel.profile.role = role;
   }
 
   getEncryptionRecoveryKeyTrigger(result: any, event: Event) {

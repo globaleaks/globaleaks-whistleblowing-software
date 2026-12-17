@@ -195,7 +195,7 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
 
         wrong = base64.b64encode(base64.b64encode(b'x' * 32).decode().encode('utf-16-le')).decode()
 
-        session = Sessions.new(1, self.dummyReceiver_1['id'], 1, 'receiver', helpers.USER_PRV_KEY, False,
+        session = Sessions.new(1, self.dummy_receiver_1['id'], 1, 'receiver', 'receiver', helpers.USER_PRV_KEY, False,
                                dpop_jkt=helpers.DPOP_JKT)
 
         requests = []
@@ -258,7 +258,7 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
                                      ('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', 'abcdef', errors.InvalidTwoFactorAuthCode)):
             yield tw(set_two_factor_secret, secret)
 
-            session = Sessions.new(1, self.dummyReceiver_1['id'], 1, 'receiver', helpers.USER_PRV_KEY, False,
+            session = Sessions.new(1, self.dummy_receiver_1['id'], 1, 'receiver', 'receiver', helpers.USER_PRV_KEY, False,
                                    dpop_jkt=helpers.DPOP_JKT)
 
             def put(operation, confirmation, session=session):
@@ -299,7 +299,7 @@ class TestUserOperations(helpers.TestHandlerWithPopulatedDB):
         # the right one, refused as the new password, does not restore the budget
         self.patch(BaseHandler, 'check_confirmation', BaseHandler.real_check_confirmation)
 
-        session = Sessions.new(1, self.dummyReceiver_1['id'], 1, 'receiver', helpers.USER_PRV_KEY, False,
+        session = Sessions.new(1, self.dummy_receiver_1['id'], 1, 'receiver', 'receiver', helpers.USER_PRV_KEY, False,
                                dpop_jkt=helpers.DPOP_JKT)
 
         wrong_key = base64.b64encode(b'x' * 32).decode()

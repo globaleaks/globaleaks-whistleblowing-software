@@ -20,6 +20,8 @@ uuid_regexp_or_empty = r'^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0
 # The questions of the identity of the whistleblower have an id that is not a UUID
 field_id_regexp = uuid_regexp + r'|^[a-z_]{1,128}$'
 user_role_regexp = r'^(admin|analyst|custodian|receiver)$'
+default_user_profile_regexp = r'^(admin|analyst|custodian|recipient)$|^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$|^$'
+profile_regexp = r'^default$|^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$'
 email_regexp = r'^(([\w+-\.]){0,100}[\w]{1,100}@([\w+-\.]){0,100}[\w]{2,})$'
 email_regexp_or_empty = r'^(([\w+-\.]){0,100}[\w]{1,100}@([\w+-\.]){0,100}[\w]{2,})$|^$'
 hostname_regexp = r'^[0-9a-z\-\.]+$'
@@ -86,9 +88,15 @@ ContentType = r'(.*)'
 
 AdminTenantDesc = {
     'name': str,
-    'mode': str,
     'active': bool,
-    'subdomain': subdomain_regexp_or_empty
+    'subdomain': subdomain_regexp_or_empty,
+    'profile': profile_regexp,
+}
+
+AdminTenantDeleteDesc = {
+    'total_reports': int,
+    'open_reports': int,
+    'last_update': DateType
 }
 
 FileDesc = {
@@ -127,6 +135,13 @@ SubmissionDesc = {
     'receipt': str
 }
 
+AdminUserProfileDesc = {
+    'name': str,
+    'role': user_role_regexp,
+    'roles': [user_role_regexp],
+    'permissions': dict,
+}
+
 AdminUserDesc = {
     'username': str,
     'name': str,
@@ -138,15 +153,16 @@ AdminUserDesc = {
     'mail_address': email_regexp,
     'language': str,
     'notification': bool,
-    'can_edit_general_settings': bool,
-    'can_delete_submission': bool,
-    'can_postpone_expiration': bool,
-    'can_grant_access_to_reports': bool,
-    'can_redact_information': bool,
-    'can_mask_information': bool,
-    'can_transfer_access_to_reports': bool,
     'forcefully_selected': bool,
+    'profile_id': str,
+    'profile': dict,
     'send_activation_link': bool
+}
+
+AdminUserDeleteDesc = {
+    'total_reports': int,
+    'exclusive_reports': int,
+    'last_update': DateType
 }
 
 UserUserDesc = {
@@ -158,6 +174,7 @@ UserUserDesc = {
     'password_change_needed': bool,
     'mail_address': email_regexp,
     'language': str,
+    'profile': dict,
     'notification': bool
 }
 
@@ -231,7 +248,9 @@ AdminNodeDesc = {
     'simplified_login': bool,
     'enable_scoring_system': bool,
     'enable_signup': bool,
-    'mode': str,
+    'enable_onion': bool,
+    'default_tip_timetolive': int,
+    'demo': bool,
     'signup_tos1_enable': bool,
     'signup_tos1_title': str,
     'signup_tos1_text': str,
@@ -266,6 +285,7 @@ AdminNodeDesc = {
     'backup_time': str,
     'backup_period': int,
     'backup_retention': int,
+    'default_user_profile': default_user_profile_regexp,
     'antivirus_enabled': bool,
     'antivirus_clamd_ip': str,
     'antivirus_clamd_port': int,
@@ -393,6 +413,8 @@ AdminQuestionnaireDescRaw['steps'] = list
 AdminContextDesc = {
     'id': uuid_regexp_or_empty,
     'name': str,
+    'profiles': [uuid_regexp],
+    'slug': str,
     'hidden': bool,
     'description': str,
     'maximum_selectable_receivers': int,
