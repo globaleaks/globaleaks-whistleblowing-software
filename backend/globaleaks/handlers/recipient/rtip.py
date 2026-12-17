@@ -420,26 +420,14 @@ def validate_ranges(current_mask, new_mask):
 
 
 def merge_and_sort_ranges(list1, list2):
-    list2_merged = []
-    current_range = None
-
-    if not list1 and not list2:
+    """
+    Merge the ranges of two lists, in whatever order they are given: a range
+    preceding the one it follows in a request was lost, and its content was
+    neither masked nor redacted
+    """
+    combined_ranges = sorted((dict(x) for x in list1 + list2), key=lambda x: x['start'])
+    if not combined_ranges:
         return []
-
-    for range_item in list2:
-        if current_range is None:
-            current_range = range_item
-        elif range_item['start'] <= current_range['end'] + 1:
-            current_range['end'] = max(current_range['end'], range_item['end'])
-        else:
-            list2_merged.append(current_range)
-            current_range = range_item
-
-    if current_range:
-        list2_merged.append(current_range)
-
-    combined_ranges = list1 + list2_merged
-    combined_ranges.sort(key=lambda x: x['start'])
 
     merged_ranges = []
     current_range = combined_ranges[0]
@@ -489,14 +477,15 @@ def get_new_temporary_redaction(current_mask, new_mask):
 
 
 def db_redact_comment(session, tid, user_id, itip_id, redaction, redaction_data, tip_data, tip_prv_key=None):
+    # The redaction is the one loaded by its id: the ones sent are not considered
     currentMaskedData = next((masked_content for masked_content in tip_data['redactions'] if
-                              masked_content['id'] == redaction_data['id']), None)
+                              masked_content['id'] == redaction.id), None)
 
     if not currentMaskedData or not validate_ranges(currentMaskedData['temporary_redaction'], redaction_data['permanent_redaction']):
         return
 
     currentMaskedContent = next((masked_content for masked_content in tip_data.get('comments', []) if
-                                 masked_content['id'] == redaction_data['reference_id']), None)
+                                 masked_content['id'] == redaction.reference_id), None)
 
     if not currentMaskedContent:
         return
@@ -507,17 +496,28 @@ def db_redact_comment(session, tid, user_id, itip_id, redaction, redaction_data,
     new_permanent_redaction = merge_and_sort_ranges(currentMaskedData['permanent_redaction'],
                                                     redaction_data['permanent_redaction'])
 
+    comment = session.query(models.Comment).get(redaction.reference_id)
+    if comment is None:
+        return
+
     db_redact_data(session, tid, user_id, redaction, new_temporary_redaction, new_permanent_redaction)
 
     content = redact_content(currentMaskedContent.get('content'), new_permanent_redaction)
 
-    comment = session.query(models.Comment).get(redaction_data['reference_id'])
     comment.content = GCE.content_encrypt_b64(itip_id.crypto_tip_pub_key, content, tip_prv_key)
 
 
-def db_redact_answers(answers, redaction, depth=0):
+def db_redact_answers(answers, redaction, ranges=None, depth=0):
+    """
+    Redact the answer a redaction refers to
+
+    :return: True if the answer has been found and redacted
+    """
     if depth >= MAX_ANSWERS_DEPTH:
-        return
+        return False
+
+    if ranges is None:
+        ranges = redaction.permanent_redaction
 
     for key in answers:
         if not re.match(requests.uuid_regexp, key) or \
@@ -527,10 +527,12 @@ def db_redact_answers(answers, redaction, depth=0):
         for inner_idx, answer in enumerate(answers[key]):
             if 'value' in answer:
                 if key == redaction.reference_id and answer['index'] == redaction.entry:
-                    answer['value'] = redact_content(answer['value'], redaction.permanent_redaction)
-                    return
-            else:
-                db_redact_answers(answer, redaction, depth + 1)
+                    answer['value'] = redact_content(answer['value'], ranges)
+                    return True
+            elif db_redact_answers(answer, redaction, ranges, depth + 1):
+                return True
+
+    return False
 
 
 def db_redact_whistleblower_identities(whistleblower_identities, redaction, ranges=None, character='0x2588', depth=0):
@@ -539,8 +541,10 @@ def db_redact_whistleblower_identities(whistleblower_identities, redaction, rang
     # therefore matched by reference id only (never by entry/index). The write
     # path masks it destructively with the permanent redaction; the consumption
     # path passes the temporary redaction and the lighter mask character.
+    #
+    # Returns True if the identity field has been found and redacted.
     if depth >= MAX_ANSWERS_DEPTH:
-        return
+        return False
 
     if ranges is None:
         ranges = redaction.permanent_redaction
@@ -558,14 +562,17 @@ def db_redact_whistleblower_identities(whistleblower_identities, redaction, rang
             if 'value' in whistleblower_identity:
                 if key == redaction.reference_id:
                     whistleblower_identity['value'] = redact_content(whistleblower_identity['value'], ranges, character)
-                    return
-            else:
-                db_redact_whistleblower_identities(whistleblower_identity, redaction, ranges, character, depth + 1)
+                    return True
+            elif db_redact_whistleblower_identities(whistleblower_identity, redaction, ranges, character, depth + 1):
+                return True
+
+    return False
 
 
 def db_redact_answers_recursively(session, tid, user_id, itip_id, redaction, redaction_data, tip_data, tip_prv_key=None):
+    # The redaction is the one loaded by its id: the ones sent are not considered
     currentMaskedData = next((masked_content for masked_content in tip_data['redactions'] if
-                              masked_content['id'] == redaction_data['id']), None)
+                              masked_content['id'] == redaction.id), None)
 
     if not currentMaskedData or not validate_ranges(currentMaskedData['temporary_redaction'], redaction_data['permanent_redaction']):
         return
@@ -581,11 +588,14 @@ def db_redact_answers_recursively(session, tid, user_id, itip_id, redaction, red
     new_permanent_redaction = merge_and_sort_ranges(currentMaskedData['permanent_redaction'],
                                                     redaction_data['permanent_redaction'])
 
-    db_redact_data(session, tid, user_id, redaction, new_temporary_redaction, new_permanent_redaction)
-
     answers = tip_data['questionnaires'][index]['answers']
 
-    db_redact_answers(answers, redaction)
+    # The ranges become permanent only if the content has been redacted: a
+    # mask turned into a deletion that never happened would show the content
+    if not db_redact_answers(answers, redaction, new_permanent_redaction):
+        return
+
+    db_redact_data(session, tid, user_id, redaction, new_temporary_redaction, new_permanent_redaction)
 
     _content = answers
 
@@ -593,7 +603,7 @@ def db_redact_answers_recursively(session, tid, user_id, itip_id, redaction, red
         _content = GCE.content_encrypt_b64(itip_id.crypto_tip_pub_key, json.dumps(_content, cls=JSONEncoder).encode(), tip_prv_key)
 
     itip_answers = session.query(models.InternalTipAnswers) \
-                          .filter_by(internaltip_id=currentMaskedData['internaltip_id']) \
+                          .filter_by(internaltip_id=itip_id.id) \
                           .order_by(models.InternalTipAnswers.creation_date.asc()) \
                           .offset(index).limit(1).one_or_none()
 
@@ -602,10 +612,16 @@ def db_redact_answers_recursively(session, tid, user_id, itip_id, redaction, red
 
 
 def db_redact_whistleblower_identity(session, tid, user_id, itip_id, redaction, redaction_data, tip_data, tip_prv_key=None):
+    # The redaction is the one loaded by its id: the ones sent are not considered
     currentMaskedData = next((masked_content for masked_content in tip_data['redactions'] if
-                              masked_content['id'] == redaction_data['id']), None)
+                              masked_content['id'] == redaction.id), None)
 
     if not currentMaskedData or not validate_ranges(currentMaskedData['temporary_redaction'], redaction_data['permanent_redaction']):
+        return
+
+    # The identity may be missing, or not disclosed to the recipients
+    whistleblower_identity = tip_data['data'].get('whistleblower_identity')
+    if not isinstance(whistleblower_identity, dict):
         return
 
     new_temporary_redaction = get_new_temporary_redaction(currentMaskedData['temporary_redaction'],
@@ -614,17 +630,18 @@ def db_redact_whistleblower_identity(session, tid, user_id, itip_id, redaction, 
     new_permanent_redaction = merge_and_sort_ranges(currentMaskedData['permanent_redaction'],
                                                     redaction_data['permanent_redaction'])
 
-    db_redact_data(session, tid, user_id, redaction, new_temporary_redaction, new_permanent_redaction)
+    # As for the answers: no content redacted, no range made permanent
+    if not db_redact_whistleblower_identities(whistleblower_identity, redaction, new_permanent_redaction):
+        return
 
-    whistleblower_identity = tip_data['data']['whistleblower_identity']
-    db_redact_whistleblower_identities(whistleblower_identity, redaction)
+    db_redact_data(session, tid, user_id, redaction, new_temporary_redaction, new_permanent_redaction)
 
     _content = whistleblower_identity
     if itip_id.crypto_tip_pub_key:
         _content = GCE.content_encrypt_b64(itip_id.crypto_tip_pub_key, json.dumps(_content, cls=JSONEncoder).encode(), tip_prv_key)
 
     itip_whistleblower_identity = session.query(models.InternalTipData) \
-                        .filter_by(internaltip_id=currentMaskedData['internaltip_id'],
+                        .filter_by(internaltip_id=itip_id.id,
                                    key='whistleblower_identity').first()
     if itip_whistleblower_identity:
         itip_whistleblower_identity.value = _content
@@ -1307,11 +1324,82 @@ def validate_redaction_ranges(ranges):
 
 
 def validate_redaction_request(data):
-    # An empty field ('' or []) carries no range and is left to the callee.
     for key in ('temporary_redaction', 'permanent_redaction'):
-        ranges = data.get(key)
-        if ranges:
-            validate_redaction_ranges(ranges)
+        if key in data:
+            validate_redaction_ranges(data[key])
+
+
+def is_file_range(r):
+    return r.get('start') == '-inf' and r.get('end') == 'inf'
+
+
+def is_text_range(r):
+    return isinstance(r.get('start'), int) and isinstance(r.get('end'), int)
+
+
+def check_redaction_ranges(content_type, *args):
+    # The ranges of a file (the '-inf'/'inf' sentinel) and the ones of a text
+    # are not comparable: the ones sent and the ones stored (a JSON column
+    # with no descriptor) are of the kind of the content, or the range math
+    # (validate_ranges/merge_and_sort_ranges/get_new_temporary_redaction) fails.
+    check = is_file_range if content_type == 'file' else is_text_range
+
+    for ranges in args:
+        if not isinstance(ranges, list) or \
+                not all(isinstance(r, dict) and check(r) for r in ranges) or \
+                (content_type == 'file' and len(ranges) > 1):
+            raise errors.InputValidationError
+
+
+def has_identity_field(data, field_id, depth=0):
+    """
+    Return True if the identity of the whistleblower has an answer for a field
+    """
+    if depth >= MAX_ANSWERS_DEPTH or not isinstance(data, dict):
+        return False
+
+    for key, entries in data.items():
+        if not isinstance(entries, list):
+            continue
+
+        if key == field_id:
+            return True
+
+        if any(has_identity_field(entry, field_id, depth + 1) for entry in entries):
+            return True
+
+    return False
+
+
+def db_get_redaction_type(session, itip, redaction, tip_data):
+    """
+    Return the type of the content a redaction refers to.
+
+    The type is the one of what the reference of the redaction points at in
+    the report, and not the one sent with a request: a deletion performed as
+    of another type would find no content to delete.
+    """
+    reference_id = redaction.reference_id
+
+    if session.query(models.Comment.id) \
+              .filter(models.Comment.id == reference_id,
+                      models.Comment.internaltip_id == itip.id).count():
+        return 'comment'
+
+    # The ranges tell a file even when it does not exist anymore
+    if any(isinstance(r, dict) and is_file_range(r) for r in redaction.temporary_redaction or []) or \
+            session.query(models.ReceiverFile.id) \
+                   .filter(models.ReceiverFile.id == reference_id,
+                           models.ReceiverFile.internaltip_id == itip.id).count() or \
+            session.query(models.InternalFile.id) \
+                   .filter(models.InternalFile.id == reference_id,
+                           models.InternalFile.internaltip_id == itip.id).count():
+        return 'file'
+
+    if has_identity_field(tip_data.get('data', {}).get('whistleblower_identity'), reference_id):
+        return 'whistleblower_identity'
+
+    return 'answer'
 
 
 @transact
@@ -1353,8 +1441,19 @@ def create_redaction(session, tid, user_id, data):
                                      models.Comment.author_id != user_id))).first()):
         raise errors.InputValidationError
 
+    # The ranges are of the kind of the content, as checked at every change
+    # (see _update_redaction): stored of another kind, or mixed, the
+    # redaction could never be changed nor removed
+    is_file = session.query(models.ReceiverFile.id) \
+                     .filter(models.ReceiverFile.id == reference_id,
+                             models.ReceiverFile.internaltip_id == itip.id).count() or \
+              session.query(models.InternalFile.id) \
+                     .filter(models.InternalFile.id == reference_id,
+                             models.InternalFile.internaltip_id == itip.id).count()
+
+    check_redaction_ranges('file' if is_file else 'text', data['temporary_redaction'])
+
     redaction = models.Redaction()
-    redaction.id = data.get('id')
     redaction.reference_id = data.get('reference_id')
     redaction.entry = data.get('entry', '0')
     redaction.internaltip_id = itip.id
@@ -1392,10 +1491,19 @@ def _update_redaction(session, tid, user_id, redaction_id, redaction_data, tip_d
     redaction = session.query(models.Redaction).get(redaction_id)
 
     operation = redaction_data['operation']
-    content_type = redaction_data['content_type']
 
     if not redaction or redaction.internaltip_id != itip.id:
         return
+
+    content_type = db_get_redaction_type(session, itip, redaction, tip_data)
+    if redaction_data['content_type'] != content_type:
+        raise errors.InputValidationError
+
+    check_redaction_ranges(content_type,
+                           redaction_data['temporary_redaction'],
+                           redaction_data['permanent_redaction'],
+                           redaction.temporary_redaction or [],
+                           redaction.permanent_redaction or [])
 
     if operation.endswith('mask') and user.can_mask_information:
         db_update_temporary_redaction(session, tid, user_id, redaction, redaction_data)
@@ -1485,16 +1593,24 @@ class RTipRedactionCollection(BaseHandler):
         }
 
     def post(self):
-        payload = self.request.content.read().decode('utf-8')
-        data = json.loads(payload)
+        try:
+            request = json.loads(self.request.content.read())
+        except Exception:
+            raise errors.InputValidationError
+
+        # The entry is not sent for the answers of the identity of the
+        # whistleblower, that are not indexed: they are the entry '0'
+        if isinstance(request, dict):
+            request.setdefault('entry', '0')
+
+        data = self.validate_request(request, requests.RedactionDesc)
         validate_redaction_request(data)
 
         return create_redaction(self.request.tid, self.session.user_id, data)
 
     @inlineCallbacks
     def put(self, redaction_id):
-        payload = self.request.content.read().decode('utf-8')
-        data = json.loads(payload)
+        data = self.validate_request(self.request.content.read(), requests.RedactionUpdateDesc)
         validate_redaction_request(data)
 
         tip, crypto_tip_prv_key = yield get_rtip(self.request.tid, self.session.user_id, data['internaltip_id'], self.request.language)

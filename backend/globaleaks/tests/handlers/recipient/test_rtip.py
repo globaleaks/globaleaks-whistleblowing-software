@@ -706,6 +706,9 @@ class TestRedactionHelpers(unittest.TestCase):
         self.assertEqual(rtip.merge_and_sort_ranges([{'start': 0, 'end': 5}],
                                                     [{'start': 3, 'end': 8}]),
                          [{'start': 0, 'end': 8}])
+        # The ranges of a request are merged in whatever order they are sent
+        self.assertEqual(rtip.merge_and_sort_ranges([], [{'start': 10, 'end': 20}, {'start': 0, 'end': 2}]),
+                         [{'start': 0, 'end': 2}, {'start': 10, 'end': 20}])
 
     def test_get_new_temporary_redaction(self):
         # Redacting the middle of a temporary range splits it in two
@@ -761,6 +764,23 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
         yield self.perform_full_submission_actions()
 
     @inlineCallbacks
+    def test_post_on_the_identity_of_the_whistleblower(self):
+        # The questions of the identity have an id that is not a UUID
+        field_id = 'question_whistleblower_identity_alternative_contact_method'
+        rtip_desc = (yield self.get_rtips())[0]
+        body = {
+            'internaltip_id': rtip_desc['id'],
+            'reference_id': field_id,
+            'entry': '0',
+            'temporary_redaction': [{'start': 0, 'end': 1}]
+        }
+
+        yield self.request(body, role='receiver', user_id=rtip_desc['receiver_id']).post()
+
+        rtip_desc = (yield self.get_rtips())[0]
+        self.assertEqual([r['reference_id'] for r in rtip_desc['redactions']], [field_id])
+
+    @inlineCallbacks
     def test_post_and_put(self):
         rtip_descs = yield self.get_rtips()
         for rtip_desc in rtip_descs:
@@ -768,7 +788,7 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
                 'internaltip_id': rtip_desc['id'],
                 'reference_id': rtip_desc['questionnaires'][0]['steps'][0]['id'],
                 'entry': '0',
-                'permanent_redaction': '',
+                'permanent_redaction': [],
                 'temporary_redaction': [{"start": 0, "end": 0}]
             }
 
@@ -784,7 +804,7 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
                 'internaltip_id': rtip_desc['id'],
                 'reference_id': '',
                 'entry': '0',
-                'permanent_redaction': '',
+                'permanent_redaction': [],
                 'temporary_redaction': [{"start": 0, "end": 1}]
             }
 
@@ -816,8 +836,8 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
                 'internaltip_id': rtip_desc['id'],
                 'reference_id': '',
                 'entry': '0',
-                'permanent_redaction': '',
-                'temporary_redaction': ''
+                'permanent_redaction': [],
+                'temporary_redaction': []
             }
 
             handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
@@ -838,7 +858,7 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
             'internaltip_id': rtip_desc['id'],
             'reference_id': reference_id,
             'entry': '0',
-            'permanent_redaction': '',
+            'permanent_redaction': [],
             'temporary_redaction': temporary_redaction
         }
 
@@ -936,7 +956,7 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
             'internaltip_id': itip_id,
             'reference_id': None,
             'entry': '0',
-            'permanent_redaction': '',
+            'permanent_redaction': [],
             'temporary_redaction': [{'start': 0, 'end': 5}]
         }
 
@@ -946,9 +966,12 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
             handler = self.request(body, role='receiver', user_id=self.dummyReceiver_1['id'])
             yield self.assertFailure(handler.post(), errors.InputValidationError)
 
-        # Public objects of the same kinds stay referenceable.
-        for reference_id in references['public']:
+        # Public objects of the same kinds stay referenceable, the file with
+        # the range of a file
+        for reference_id, ranges in zip(references['public'], ([{'start': 0, 'end': 5}],
+                                                               [{'start': '-inf', 'end': 'inf'}])):
             body['reference_id'] = reference_id
+            body['temporary_redaction'] = ranges
             handler = self.request(body, role='receiver', user_id=self.dummyReceiver_1['id'])
             yield handler.post()
 
@@ -958,10 +981,10 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
 
         rtip_descs = yield self.get_rtips()
         for rtip_desc in rtip_descs:
-            wbfile_ids = yield self.get_wbfiles(rtip_desc['rtip_id'])
+            ifile_ids = yield self.get_ifiles_by_wbtip_id(rtip_desc['id'])
             # The 'file' redaction path triggers deletion of the referenced file
             # and is keyed by the sentinel temporary range [-inf, inf].
-            yield self.post_redaction(rtip_desc, wbfile_ids[0],
+            yield self.post_redaction(rtip_desc, ifile_ids[0],
                                       [{'start': '-inf', 'end': 'inf'}])
 
         rtip_descs = yield self.get_rtips()
@@ -969,6 +992,229 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
             redaction = rtip_desc['redactions'][0]
             yield self.put_redaction(rtip_desc, redaction['id'], 'file',
                                      redaction['reference_id'], [], [{'start': '-inf', 'end': 'inf'}])
+
+            # The file is removed
+            self.assertNotIn(redaction['reference_id'], (yield self.get_ifiles_by_wbtip_id(rtip_desc['id'])))
+
+    @inlineCallbacks
+    def test_post_without_entry_and_with_ranges_of_another_kind(self):
+        yield Delivery().run()
+
+        rtip_desc = (yield self.get_rtips())[0]
+        ifile_id = (yield self.get_ifiles_by_wbtip_id(rtip_desc['id']))[0]
+        wbfile_id = (yield self.get_wbfiles(rtip_desc['rtip_id']))[0]
+        answer_id = rtip_desc['questionnaires'][0]['steps'][0]['id']
+
+        def post(reference_id, ranges, **extra):
+            body = {'internaltip_id': rtip_desc['id'], 'reference_id': reference_id,
+                    'temporary_redaction': ranges, **extra}
+            return self.request(body, role='receiver', user_id=rtip_desc['receiver_id']).post()
+
+        # A redaction stored with ranges of another kind than its content, or
+        # mixed, could never be changed nor removed; a file has one range, and
+        # is addressed by the id that masks it and removes it (not the one of
+        # its copy for a recipient)
+        for reference_id, ranges in [(ifile_id, [{'start': '-inf', 'end': 5}]),
+                                     (ifile_id, [{'start': 0, 'end': 5}]),
+                                     (ifile_id, [{'start': '-inf', 'end': 'inf'}] * 2),
+                                     (wbfile_id, [{'start': '-inf', 'end': 'inf'}]),
+                                     (answer_id, [{'start': 0, 'end': 5}, {'start': '-inf', 'end': 'inf'}])]:
+            yield self.assertFailure(post(reference_id, ranges, entry='0'), errors.InputValidationError)
+
+        # The entry is not sent for the answers of the identity of the
+        # whistleblower, that are not indexed: taken as the first one
+        yield post(answer_id, [{'start': 0, 'end': 5}])
+
+        redactions = (yield self.get_rtips())[0]['redactions']
+        self.assertEqual([(r['reference_id'], r['entry']) for r in redactions], [(answer_id, '0')])
+
+    @inlineCallbacks
+    def read_rtip(self, rtip_desc):
+        tip, tip_prv_key = yield rtip.get_rtip(1, rtip_desc['receiver_id'], rtip_desc['id'], 'en')
+        return rtip.decrypt_tip(helpers.USER_PRV_KEY, tip_prv_key, tip)
+
+    @inlineCallbacks
+    def test_redact_applies_only_to_the_content_of_the_redaction(self):
+        # The redaction updated is the one of the URL: the id and the reference
+        # sent in the body must not move the deletion onto content that has
+        # not been masked (here, another comment of the same report).
+        rtip_desc = (yield self.get_rtips())[0]
+
+        masked = yield rtip.create_comment(1, rtip_desc['receiver_id'], rtip_desc['id'],
+                                           'masked comment', user_cc=helpers.USER_PRV_KEY)
+        other = yield rtip.create_comment(1, rtip_desc['receiver_id'], rtip_desc['id'],
+                                          'other comment', user_cc=helpers.USER_PRV_KEY)
+
+        yield self.post_redaction(rtip_desc, masked['id'], [{'start': 0, 'end': 5}])
+
+        rtip_desc = (yield self.get_rtips())[0]
+        redaction_id = rtip_desc['redactions'][0]['id']
+
+        yield self.put_redaction(rtip_desc, redaction_id, 'comment', other['id'],
+                                 [{'start': 0, 'end': 5}], [])
+
+        tip = yield self.read_rtip(rtip_desc)
+        contents = {c['id']: c['content'] for c in tip['comments']}
+        self.assertEqual(contents[other['id']], 'other comment')
+        self.assertEqual(contents[masked['id']], chr(0x2588) * 6 + ' comment')
+
+        # The ranges validated are the ones of the redaction of the URL, not
+        # the ones of the redaction named in the body
+        yield self.post_redaction(rtip_desc, other['id'], [{'start': 0, 'end': 12}])
+        rtip_desc = (yield self.get_rtips())[0]
+        second_id = [r['id'] for r in rtip_desc['redactions'] if r['reference_id'] == other['id']][0]
+
+        body = {
+            'id': second_id,
+            'operation': 'redact',
+            'content_type': 'comment',
+            'internaltip_id': rtip_desc['id'],
+            'reference_id': masked['id'],
+            'entry': '0',
+            'permanent_redaction': [{'start': 7, 'end': 12}],
+            'temporary_redaction': []
+        }
+
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield handler.put(redaction_id)
+
+        tip = yield self.read_rtip(rtip_desc)
+        contents = {c['id']: c['content'] for c in tip['comments']}
+        self.assertEqual(contents[other['id']], 'other comment')
+        self.assertEqual(contents[masked['id']], chr(0x2588) * 6 + ' comment')
+
+    @inlineCallbacks
+    def get_answered_field_id(self, rtip_desc):
+        # A field of the questionnaire that the report has an answer for
+        tip = yield self.read_rtip(rtip_desc)
+        for field_id, entries in tip['questionnaires'][0]['answers'].items():
+            if isinstance(entries, list) and entries and isinstance(entries[0].get('value'), str) and entries[0]['value']:
+                return field_id
+
+    @inlineCallbacks
+    def test_redact_of_another_type_of_content_is_refused(self):
+        # The type of the content is the one of what the redaction refers to:
+        # a deletion asked as of another type finds nothing to delete, and
+        # must not turn the mask into a deletion that never happened.
+        rtip_desc = (yield self.get_rtips())[0]
+        field_id = yield self.get_answered_field_id(rtip_desc)
+
+        comment = yield rtip.create_comment(1, rtip_desc['receiver_id'], rtip_desc['id'],
+                                            'masked comment', user_cc=helpers.USER_PRV_KEY)
+
+        yield self.post_redaction(rtip_desc, field_id, [{'start': 0, 'end': 5}])
+        yield self.post_redaction(rtip_desc, comment['id'], [{'start': 0, 'end': 5}])
+
+        rtip_desc = (yield self.get_rtips())[0]
+        redactions = {r['reference_id']: r['id'] for r in rtip_desc['redactions']}
+
+        before = yield self.read_rtip(rtip_desc)
+
+        for reference_id, content_types in [(field_id, ['comment', 'whistleblower_identity', 'file']),
+                                            (comment['id'], ['answer', 'whistleblower_identity', 'file'])]:
+            for content_type in content_types:
+                yield self.assertFailure(self.put_redaction(rtip_desc, redactions[reference_id], content_type,
+                                                            reference_id, [{'start': 0, 'end': 5}], []),
+                                         errors.InputValidationError)
+
+        after = yield self.read_rtip(rtip_desc)
+        self.assertEqual(after['questionnaires'], before['questionnaires'])
+        self.assertEqual(after['comments'], before['comments'])
+
+        rtip_desc = (yield self.get_rtips())[0]
+        for redaction in rtip_desc['redactions']:
+            self.assertEqual(redaction['temporary_redaction'], [{'start': 0, 'end': 5}])
+            self.assertEqual(redaction['permanent_redaction'], [])
+
+    @inlineCallbacks
+    def test_redact_finding_no_content_keeps_the_mask(self):
+        # A redaction of an entry that the answers do not have: nothing is
+        # deleted and the mask stays
+        rtip_desc = (yield self.get_rtips())[0]
+        field_id = yield self.get_answered_field_id(rtip_desc)
+
+        body = {
+            'internaltip_id': rtip_desc['id'],
+            'reference_id': field_id,
+            'entry': '7',
+            'permanent_redaction': [],
+            'temporary_redaction': [{'start': 0, 'end': 5}]
+        }
+
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield handler.post()
+
+        rtip_desc = (yield self.get_rtips())[0]
+        redaction_id = rtip_desc['redactions'][0]['id']
+
+        yield self.put_redaction(rtip_desc, redaction_id, 'answer', field_id, [{'start': 0, 'end': 5}], [])
+
+        rtip_desc = (yield self.get_rtips())[0]
+        self.assertEqual(rtip_desc['redactions'][0]['temporary_redaction'], [{'start': 0, 'end': 5}])
+        self.assertEqual(rtip_desc['redactions'][0]['permanent_redaction'], [])
+
+    @inlineCallbacks
+    def test_malformed_requests_are_rejected(self):
+        rtip_desc = (yield self.get_rtips())[0]
+        receiver_id = rtip_desc['receiver_id']
+        field_id = yield self.get_answer_field_id()
+
+        valid = {
+            'internaltip_id': rtip_desc['id'],
+            'reference_id': field_id,
+            'entry': '0',
+            'temporary_redaction': [{'start': 0, 'end': 3}]
+        }
+
+        for key, value in [('internaltip_id', None),
+                           ('internaltip_id', 'invalid'),
+                           ('reference_id', 1),
+                           ('temporary_redaction', ''),
+                           ('temporary_redaction', [1]),
+                           ('temporary_redaction', [{'start': 0}]),
+                           ('temporary_redaction', [{'start': 0.5, 'end': 1}])]:
+            body = dict(valid)
+            if value is None:
+                del body[key]
+            else:
+                body[key] = value
+
+            handler = self.request(body, role='receiver', user_id=receiver_id)
+            self.assertRaises(errors.InputValidationError, handler.post)
+
+        for body in ['not json', [], 'null']:
+            handler = self.request(body, role='receiver', user_id=receiver_id)
+            self.assertRaises(errors.InputValidationError, handler.post)
+
+        # The id of a redaction is assigned by the backend
+        body = dict(valid)
+        body['id'] = rtip_desc['id']
+        handler = self.request(body, role='receiver', user_id=receiver_id)
+        redaction = yield handler.post()
+        self.assertNotEqual(redaction['id'], rtip_desc['id'])
+
+        valid = {
+            'operation': 'mask',
+            'content_type': 'answer',
+            'internaltip_id': rtip_desc['id'],
+            'permanent_redaction': [],
+            'temporary_redaction': [{'start': 0, 'end': 1}]
+        }
+
+        for key in valid:
+            body = dict(valid)
+            del body[key]
+            handler = self.request(body, role='receiver', user_id=receiver_id)
+            yield self.assertFailure(handler.put(redaction['id']), errors.InputValidationError)
+
+        # The ranges of a file are not accepted on a text
+        for ranges in [[{'start': '-inf', 'end': 'inf'}], [{'start': 0, 'end': 'inf'}]]:
+            for key in ['temporary_redaction', 'permanent_redaction']:
+                body = dict(valid)
+                body['content_type'] = 'answer'
+                body[key] = ranges
+                handler = self.request(body, role='receiver', user_id=receiver_id)
+                yield self.assertFailure(handler.put(redaction['id']), errors.InputValidationError)
 
 
 class TestReportTemporaryRedaction(helpers.TestHandlerWithPopulatedDB):
@@ -1071,7 +1317,7 @@ class TestReportTemporaryRedaction(helpers.TestHandlerWithPopulatedDB):
         # indexed at read time, so it is matched by reference id only -- masking
         # it as a plain answer (which requires an 'index') would raise KeyError.
         mask = chr(0x2591)
-        identity_field_id = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+        identity_field_id = 'question_whistleblower_identity_name'
 
         def build_report(itip_id):
             return {
