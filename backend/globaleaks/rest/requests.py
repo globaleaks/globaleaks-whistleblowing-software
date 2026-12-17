@@ -17,6 +17,8 @@ key_regexp = r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$|^[
 key_regexp_or_empty = r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$|^[a-z_]{0,100}$|^$'
 uuid_regexp = r'^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$'
 uuid_regexp_or_empty = r'^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$|^$'
+# The questions of the identity of the whistleblower have an id that is not a UUID
+field_id_regexp = uuid_regexp + r'|^[a-z_]{1,128}$'
 user_role_regexp = r'^(admin|analyst|custodian|receiver)$'
 email_regexp = r'^(([\w+-\.]){0,100}[\w]{1,100}@([\w+-\.]){0,100}[\w]{2,})$'
 email_regexp_or_empty = r'^(([\w+-\.]){0,100}[\w]{1,100}@([\w+-\.]){0,100}[\w]{2,})$|^$'
@@ -175,6 +177,21 @@ InsertedReportDesc = {
     'context_id': uuid_regexp,
     'answers': dict,
     'receipt': str
+}
+
+RedactionDesc = {
+    'internaltip_id': uuid_regexp,
+    'reference_id': field_id_regexp,
+    'entry': str,
+    'temporary_redaction': list
+}
+
+RedactionUpdateDesc = {
+    'internaltip_id': uuid_regexp,
+    'operation': str,
+    'content_type': str,
+    'temporary_redaction': list,
+    'permanent_redaction': list
 }
 
 OpsDesc = {
