@@ -11,8 +11,16 @@ describe("recipient admin tip actions", () => {
     cy.get('body').then(($body) => {
       if ($body.find('#tip-action-filter-channel').length) {
         cy.get('#tip-action-filter-channel').click();
-        cy.get('.multiselect-item-checkbox').eq(1).click();
-        cy.get('.multiselect-item-checkbox').eq(0).click();
+        cy.get('#tip-action-filter-channel').parent().find('.multiselect-item-checkbox').as('channelItems');
+        cy.get('@channelItems').eq(1).click();
+        cy.get('@channelItems').eq(1).find('input[type=checkbox]').should('be.checked');
+        cy.get('#tip-action-filter-channel').should('have.class', 'filterSelected');
+        cy.get('@channelItems').eq(1).invoke('text').then((channel) => {
+          cy.get('td.TipInfoContext').each(($cell) => {
+            expect($cell.text().trim()).to.equal(channel.trim());
+          });
+        });
+        cy.get('@channelItems').eq(0).click();
       }
     });
     cy.get('#tip-action-filter-report-date').click();

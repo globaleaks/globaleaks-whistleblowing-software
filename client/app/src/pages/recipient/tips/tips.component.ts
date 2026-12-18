@@ -228,29 +228,24 @@ export class TipsComponent implements OnInit {
   }
 
   processTips() {
-    const uniqueKeys: string[] = [];
+    const statuses = new Set<string>();
+    const channels = new Set<string>();
+    const scores = new Set<number>();
 
     for (const tip of this.RTips.dataModel) {
       tip.context = this.appDataService.contexts_by_id[tip.context_id];
       tip.context_name = tip.context?.name ?? '';
       tip.submissionStatusStr = this.utils.getSubmissionStatusText(tip.status, tip.substatus, this.appDataService.submissionStatuses);
       tip.lastUpdateRead = tip.last_access >= tip.update_date;
-      if (!uniqueKeys.includes(tip.submissionStatusStr)) {
-        uniqueKeys.push(tip.submissionStatusStr);
-        this.dropdownStatusData.push({id: this.dropdownStatusData.length + 1, label: tip.submissionStatusStr});
-      }
-      if (!uniqueKeys.includes(tip.context_name)) {
-        uniqueKeys.push(tip.context_name);
-        this.dropdownContextData.push({id: this.dropdownContextData.length + 1, label: tip.context_name});
-      }
 
-      const scoreLabel = this.maskScore(tip.score);
-
-      if (!uniqueKeys.includes(scoreLabel)) {
-        uniqueKeys.push(scoreLabel);
-        this.dropdownScoreData.push({id: this.dropdownScoreData.length + 1, label: scoreLabel});
-      }
+      statuses.add(tip.submissionStatusStr);
+      channels.add(tip.context_name);
+      scores.add(tip.score);
     }
+
+    this.dropdownStatusData = Array.from(statuses, (status, index) => ({id: index + 1, label: status}));
+    this.dropdownContextData = Array.from(channels, (channel, index) => ({id: index + 1, label: channel}));
+    this.dropdownScoreData = Array.from(scores, (score, index) => ({id: index + 1, label: this.maskScore(score)}));
   }
 
   maskScore(score: number) {
@@ -276,7 +271,7 @@ export class TipsComponent implements OnInit {
         this.dropdownScoreModel = model;
       } else if (type === "Status") {
         this.dropdownStatusModel = model;
-      } else if (type === "Context") {
+      } else if (type === "Channel") {
         this.dropdownContextModel = model;
       }
     }

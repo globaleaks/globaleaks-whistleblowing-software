@@ -1067,6 +1067,11 @@ body .dropdown-visible > div.multiselect-dropdown > div > span.dropdown-btn {
   border-radius: 5px !important;
 }
 
+#TipList th .dropdown-list {
+  min-width: 16rem;
+  white-space: normal;
+}
+
 .ngb-datepicker-container-inner {
   box-shadow: 0 0 10px #b3b3b3;
   border-radius: 6px !important;
