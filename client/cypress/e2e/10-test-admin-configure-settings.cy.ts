@@ -30,7 +30,7 @@ const OFFICIAL_LIGHT = {
   "--gl-footer": "#F2F4F7",
   "--gl-band": "#1F1F1F",
   "--gl-button": "#025A9F",
-  "--gl-button-hover": "#002445",
+  "--gl-button-hover": "#002242",
   "--gl-on-button": "#FFF",
   "--gl-link": "#025A9F",
   "--gl-surface-subtle": "#ECF5FE",
@@ -39,7 +39,7 @@ const OFFICIAL_LIGHT = {
   "--gl-border": "#A5ACB6",
   "--gl-border-input": "#6E7783",
   "--gl-surface-subtle-border": "transparent",
-  "--gl-focus": "#002445",
+  "--gl-focus": "#002242",
   "--gl-warning": "#FE3",
   "--gl-danger": "#E30310"
 };
@@ -48,8 +48,8 @@ const OFFICIAL_DARK = {
   "--gl-bg": "#1F1F1F",
   "--gl-surface": "#1F1F1F",
   "--gl-header": "#1F1F1F",
-  "--gl-footer": "#002445",
-  "--gl-surface-subtle": "#002445",
+  "--gl-footer": "#002242",
+  "--gl-surface-subtle": "#002242",
   "--gl-text": "#F2F4F7",
   "--gl-text-secondary": "#A5ACB6",
   "--gl-link": "#7BBBFE",
