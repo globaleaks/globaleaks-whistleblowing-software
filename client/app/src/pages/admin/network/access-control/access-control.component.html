@@ -32,12 +32,12 @@
                 <td>{{ 'Analyst' | translate }}</td>
                 <td>
                   <label for="ip-filter-analyst-enable" class="visually-hidden">{{ 'Enable' | translate }}</label>
-                  <input id="ip-filter-analyst-enable" class="form-check-input" [(ngModel)]="networkData().ip_filter_analyst_enable" type="checkbox" name="ip_filter_list" />
+                  <input id="ip-filter-analyst-enable" class="form-check-input" [(ngModel)]="networkData().ip_filter_analyst_enable" type="checkbox" name="ip_filter_analyst_enable" />
                 </td>
                 <td>
                   @if (networkData().ip_filter_analyst_enable) {
                     <label for="ip-filter-analyst" class="visually-hidden">{{ 'Allowed IP addresses' | translate }}</label>
-                    <input id="ip-filter-analyst" class="form-control" name="ip_filter_list" [(ngModel)]="networkData().ip_filter_analyst" type="text" autocomplete="off" />
+                    <input id="ip-filter-analyst" class="form-control" name="ip_filter_analyst" [(ngModel)]="networkData().ip_filter_analyst" type="text" autocomplete="off" />
                   }
                 </td>
               </tr>
