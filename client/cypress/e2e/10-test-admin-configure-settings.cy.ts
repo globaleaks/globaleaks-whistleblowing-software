@@ -4,7 +4,9 @@ import {computePalette} from "../../app/src/shared/theme/palette";
 // read again until it is the expected one, as the palette arrives with the public data
 const expectRoot = (name: string, value: string) =>
   cy.document().should(doc => {
-    expect(getComputedStyle(doc.documentElement).getPropertyValue(name).trim().toUpperCase(), name).to.eq(value.toUpperCase());
+    // the minified stylesheet writes a transparent color as #0000
+    const actual = getComputedStyle(doc.documentElement).getPropertyValue(name).trim().toUpperCase();
+    expect(actual === "#0000" ? "TRANSPARENT" : actual, name).to.eq(value.toUpperCase());
   });
 
 const expectRoles = (roles: Record<string, string>) => {
@@ -146,7 +148,7 @@ describe("admin configure settings", () => {
       }
     });
     cy.get("#save_settings").click();
-    cy.wait("@saveNode");
+    cy.wait("@saveNode").then(({response}) => expect(response?.body.name).to.eq(original["#project-name-input"]));
     cy.logout();
   });
 

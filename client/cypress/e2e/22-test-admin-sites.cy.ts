@@ -191,7 +191,7 @@ describe("admin configure, add, configure and delete tenants", () => {
   const upload_logo = (tenantUrl = "") => {
     cy.visit(`${tenantUrl}/#/admin/settings`);
     cy.intercept("POST", "**/api/admin/files/logo*").as("uploadLogo");
-    cy.get("#projectImageLoader[type='file']").selectFile({
+    cy.get("#projectImageLoader[type='file']").first().selectFile({
       contents: Cypress.Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVQYV2NgYAAAAAMAAWgmWQ0AAAAASUVORK5CYII=", "base64"),
       fileName: "site-logo.png",
       mimeType: "image/png"
@@ -218,7 +218,9 @@ describe("admin configure, add, configure and delete tenants", () => {
       upload_logo(tenantUrl);
       configure_transmitting_recipient(tenantUrl, `${name} Storage Profile`, recipientName);
 
-      pages.WhistleblowerPage.performSubmission(1, `${tenantUrl}/#/`);
+      // a query makes the visit a new page: the one left on the login of the site is not reloaded
+      // by a change of the hash alone, and keeps the session it has just closed
+      pages.WhistleblowerPage.performSubmission(1, `${tenantUrl}/?site=${encodeURIComponent(name)}#/`);
       cy.login_receiver(recipientName, Cypress.expose("user_password"), `${tenantUrl}/#/login`);
       cy.visit(`${tenantUrl}/#/recipient/reports`);
       cy.get("#tip-0").first().click();
@@ -619,7 +621,8 @@ describe("admin configure exchanges", () => {
       cy.get("[data-action='edit']").click();
       cy.get(".add-receiver-btn").click();
       cy.get('ng-select[name="selected.value"]').click();
-      cy.get('ng-select[name="selected.value"]').contains("Profile1").click();
+      // "Recipient" is a piece of "Recipient2": the option is matched whole
+      cy.get('ng-select[name="selected.value"] .ng-option').contains(/^\s*Recipient\s*$/).click();
       cy.get("[data-action='save']").click();
     });
 

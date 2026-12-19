@@ -265,10 +265,22 @@ describe("transmission workflow upon a request", function () {
     // revealed questions
     cy.wait(200);
     cy.get("body").then(($body) => {
+      // the questions with options are drop-downs: the second option of each is chosen
+      $body.find("#TransmitForm ng-select:visible:not(.ng-select-multiple):not(.ng-select-disabled)").each((_, el) => {
+        if (!el.querySelector(".ng-value")) {
+          cy.wrap(el).click().find(".ng-option").eq(1).click();
+        }
+      });
+
       const fields = $body.find("#TransmitForm input:visible, #TransmitForm select:visible, #TransmitForm textarea:visible") as unknown as JQuery<HTMLElement>;
 
       fields.each((_, el) => {
         const tag = el.tagName.toLowerCase();
+
+        // a drop-down holds an input of its own, which is not an answer to type
+        if (el.closest("ng-select")) {
+          return;
+        }
 
         if (tag === "select") {
           if (!(el as HTMLSelectElement).value) {

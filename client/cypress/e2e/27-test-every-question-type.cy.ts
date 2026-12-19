@@ -65,15 +65,17 @@ describe("every type of question is asked, answered and read", () => {
       cy.contains(".ng-option", "Choice A").click();
       cy.contains(".ng-option", "Choice B").click();
     });
+    // the multiple choice stays open after its last pick and covers the next question
+    cy.get("body").type("{esc}");
     cy.get("#step-0-field-4-0-input-0").click().contains(".ng-option", "Choice D").click();
     cy.get("#step-0-field-5-0-input-0").click().contains(".ng-option", "Choice E").click();
 
-    pickADay(cy.get("#step-0-field-6-0-input-0").siblings("span"), "first");
+    pickADay(cy.get("#step-0-field-6-0-input-0"), "first");
     cy.get("#step-0-field-6-0-input-0").should("not.have.value", "");
 
     // the two bounds of the period share the id of the question: first the start, then the end
-    pickADay(cy.get("input#step-0-field-7-0-input-0").eq(0).siblings("span"), "first");
-    pickADay(cy.get("input#step-0-field-7-0-input-0").eq(1).siblings("span"), "last");
+    pickADay(cy.get("input#step-0-field-7-0-input-0").eq(0), "first");
+    pickADay(cy.get("input#step-0-field-7-0-input-0").eq(1), "last");
     cy.get("input#step-0-field-7-0-input-0").eq(1).should("not.have.value", "");
 
     cy.contains("Please read the terms.").should("be.visible");

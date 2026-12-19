@@ -7,7 +7,7 @@ describe("preferences of the account", () => {
     cy.visit("/#/admin/preferences");
     cy.get("#PreferencesForm").should("be.visible");
 
-    cy.get("#Name > span > span").first().invoke("text").then(text => {
+    cy.get("#Name > span").first().invoke("text").then(text => {
       originalName = text.trim();
     });
 
@@ -26,8 +26,11 @@ describe("preferences of the account", () => {
     cy.takeScreenshot("user/preferences_editing");
     cy.takeScreenshot("user/preferences_editing_detail", "#PreferencesForm");
 
+    // each datum has its own Save, and is written on its own
     cy.intercept("PUT", "**/api/user/preferences").as("savePreferences");
-    cy.get("#PreferencesForm button[type='submit']").click();
+    cy.get("#pref-name-save").click();
+    cy.wait("@savePreferences").its("response.statusCode").should("be.within", 200, 299);
+    cy.get("#pref-public-name-save").click();
     cy.wait("@savePreferences").its("response.statusCode").should("be.within", 200, 299);
 
     // what was saved is what a fresh read returns
@@ -49,7 +52,7 @@ describe("preferences of the account", () => {
     cy.get("#pref-email-input").clear().type("renamed@example.org");
 
     cy.intercept("PUT", "**/api/user/preferences").as("savePreferences");
-    cy.get("#PreferencesForm button[type='submit']").click();
+    cy.get("#pref-email-save").click();
     cy.wait("@savePreferences").its("response.statusCode").should("be.within", 200, 299);
 
     // the address changes once the message sent to it is followed: until then it is pending
@@ -97,11 +100,15 @@ describe("preferences of the account", () => {
 
     cy.get("#Name button").click();
     cy.get("#pref-name-input").clear().type(originalName);
+    cy.intercept("PUT", "**/api/user/preferences").as("savePreferences");
+    cy.get("#pref-name-save").click();
+    cy.wait("@savePreferences").its("response.statusCode").should("be.within", 200, 299);
     cy.get("#PublicName button").click();
     cy.get("#pref-public-name-input").clear().type(originalName);
+    cy.get("#pref-public-name-save").click();
+    cy.wait("@savePreferences").its("response.statusCode").should("be.within", 200, 299);
     cy.get("#pref-notification-checkbox").click();
 
-    cy.intercept("PUT", "**/api/user/preferences").as("savePreferences");
     cy.get("#PreferencesForm button[type='submit']").click();
     cy.wait("@savePreferences").its("response.statusCode").should("be.within", 200, 299);
     cy.logout();
