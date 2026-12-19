@@ -116,7 +116,10 @@ export class TipComponent implements OnInit {
     this.tip_id = tipId;
     const requestObservable: Observable<any> = this.httpService.receiverTip(this.tip_id);
     this.loading = true;
-    this.RTipService.reset();
+    // Kept while the same report is read again: it stays on screen and its actions act on it
+    if (this.RTipService.tip.id !== tipId) {
+      this.RTipService.reset();
+    }
     requestObservable.subscribe(
       {
         next: (response: RecieverTipData) => {
