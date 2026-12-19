@@ -746,7 +746,11 @@ def serialize_tenant(session, tenant, config=None):
     ret = {
       'id': tenant.id,
       'creation_date': tenant.creation_date,
-      'active': tenant.active
+      'active': tenant.active,
+      # a profile holds neither: it is given their neutral values, so that what is read of it
+      # can be saved back as it is, as for a site
+      'subdomain': '',
+      'profile': 'default'
     }
 
     if config:

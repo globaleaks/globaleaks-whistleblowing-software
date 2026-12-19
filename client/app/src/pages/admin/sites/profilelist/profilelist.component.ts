@@ -40,7 +40,6 @@ export class ProfilelistComponent {
   }
 
   saveTenant() {
-    this.tenant.profile = 'default';
     const url = "api/admin/tenants/" + this.tenant.id;
     this.httpService.requestUpdateTenant(url, this.tenant).subscribe();
   }
