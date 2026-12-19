@@ -2730,3 +2730,12 @@ msgstr "Role: {Role}"
 
 msgid "Password: {Password}"
 msgstr "Password: {Password}"
+
+msgid "Default"
+msgstr "Default"
+
+msgid "Multiple choice"
+msgstr "Multiple choice"
+
+msgid "Single choice"
+msgstr "Single choice"

@@ -2721,3 +2721,60 @@ msgstr "Navigazione principale"
 
 msgid "Copied to clipboard"
 msgstr "Copiato negli appunti"
+
+msgid "After the change the current key will be invalidated and a new key will be generated."
+msgstr "Dopo la modifica la chiave attuale sarà invalidata e ne sarà generata una nuova."
+
+msgid "Change"
+msgstr "Cambia"
+
+msgid "Clone"
+msgstr "Clona"
+
+msgid "Default"
+msgstr "Predefinito"
+
+msgid "Filters"
+msgstr "Filtri"
+
+msgid "Multiple choice"
+msgstr "Scelta multipla"
+
+msgid "Single choice"
+msgstr "Scelta singola"
+
+msgid "Request"
+msgstr "Richiesta"
+
+msgid "Upload completed successfully."
+msgstr "Caricamento completato."
+
+msgid "Average messages per report"
+msgstr "Messaggi medi per segnalazione"
+
+msgid "Customizable"
+msgstr "Personalizzabile"
+
+msgid "Not customizable"
+msgstr "Non personalizzabile"
+
+msgid "Enable login by access code"
+msgstr "Abilita l'accesso con il codice di accesso"
+
+msgid "Not in use"
+msgstr "Non in uso"
+
+msgid "The search on the contents of the reports is not available."
+msgstr "La ricerca sul contenuto delle segnalazioni non è disponibile."
+
+msgid "A reply to your support request is available. Log in to read it."
+msgstr "È disponibile una risposta alla tua richiesta di supporto. Accedi per leggerla."
+
+msgid "Support request reply"
+msgstr "Risposta alla richiesta di supporto"
+
+msgid "A support request has been received or updated. Log in to read it."
+msgstr "Una richiesta di supporto è stata ricevuta o aggiornata. Accedi per leggerla."
+
+msgid "Support request"
+msgstr "Richiesta di supporto"
