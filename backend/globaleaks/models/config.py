@@ -381,7 +381,9 @@ class ConfigFactory:
         reset = value is None or value in ('', [])
 
         inherited, inherited_value = self.inherited_value(k, p_result, d_result)
-        matches = inherited and value == inherited_value
+
+        # A protected key belongs to the site alone: equal to the default it is written all the same
+        matches = k not in protected_keys and inherited and value == inherited_value
 
         if k not in t_result:
             if not reset and not matches:

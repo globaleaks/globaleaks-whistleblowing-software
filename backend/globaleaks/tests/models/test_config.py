@@ -88,6 +88,11 @@ def update_profile(session, filter_name, data):
 
 
 @transact
+def update_site(session, tid, filter_name, data):
+    config.ConfigFactory(session, tid).update(filter_name, data)
+
+
+@transact
 def update_node_l10n(session, tid, lang, data):
     config.ConfigL10NFactory(session, tid).update('node', data, lang)
 
@@ -147,6 +152,16 @@ class TestConfigInheritance(helpers.TestGLWithPopulatedDB):
         yield write(2, 'encryption', inherited)
 
         self.assertEqual((yield own_rows(2, 'encryption')), 1)
+
+    @inlineCallbacks
+    def test_a_protected_key_is_written_back_to_the_default(self):
+        inherited = yield read(config.DEFAULT_PROFILE_ID, 'name')
+
+        yield update_site(1, 'node', {'name': 'Another name'})
+        self.assertEqual((yield read(1, 'name')), 'Another name')
+
+        yield update_site(1, 'node', {'name': inherited})
+        self.assertEqual((yield read(1, 'name')), inherited)
 
     @inlineCallbacks
     def test_a_text_follows_the_same_rule(self):
