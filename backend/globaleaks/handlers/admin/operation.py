@@ -16,7 +16,7 @@ from globaleaks.handlers.user.operation import decode_password_key, disable_2fa
 from globaleaks.models import Config, InternalTip, User
 from globaleaks.models.config import db_get_protected_users, db_set_config_variable, ConfigFactory, ConfigL10NFactory
 from globaleaks.orm import allow_key_change, db_del, db_get, db_log, db_write_lock, transact, tw
-from globaleaks.rekeying import db_pq_escrow_key, db_pq_user_key, is_current_key
+from globaleaks.utils.rekeying import db_pq_escrow_key, db_pq_user_key, is_current_key
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.state import State

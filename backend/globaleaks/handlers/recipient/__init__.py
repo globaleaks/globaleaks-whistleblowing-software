@@ -266,7 +266,7 @@ def search_receivertips(session, tid, receiver_id, user_key, term, cache=None):
     I, R, A = models.InternalTip, models.ReceiverTip, models.InternalTipAnswers
 
     # The copies of the keys and the contents are read by one statement: read
-    # apart, a key upgraded in between (see globaleaks.rekeying) would be the
+    # apart, a key upgraded in between (see globaleaks.utils.rekeying) would be the
     # previous one of contents already encrypted with the new one
     rows, answers = {}, {}
     for row in session.query(R.id, R.crypto_tip_prv_key,

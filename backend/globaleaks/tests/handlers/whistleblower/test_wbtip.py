@@ -5,7 +5,7 @@ from twisted.internet import reactor
 from twisted.internet.defer import DeferredList, inlineCallbacks
 from twisted.internet.task import deferLater
 
-from globaleaks import models, orm, rekeying
+from globaleaks import models, orm
 from globaleaks.handlers import auth
 from globaleaks.handlers.whistleblower import wbtip
 from globaleaks.jobs.delivery import Delivery
@@ -14,7 +14,7 @@ from globaleaks.rest import errors
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
 from globaleaks.tests.helpers import VALID_SALT
-from globaleaks.utils import crypto
+from globaleaks.utils import crypto, rekeying
 from globaleaks.utils.crypto import GCE
 from globaleaks.tests.handlers.recipient.test_rtip import count_content_comments
 

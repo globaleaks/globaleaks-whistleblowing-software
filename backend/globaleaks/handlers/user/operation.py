@@ -7,7 +7,7 @@ from twisted.internet.threads import deferToThread
 from globaleaks import models
 from globaleaks.handlers.operation import OperationHandler
 from globaleaks.orm import db_log, db_write_lock, transact
-from globaleaks.rekeying import db_pq_user_key, db_rekey_user, enqueue_user
+from globaleaks.utils.rekeying import db_pq_user_key, db_rekey_user, enqueue_user
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.state import State
@@ -89,7 +89,7 @@ def change_password(session, tid, user_session, new_password, current_password):
             # The key of the session, generated at the login, may precede
             # the upgrade of the escrow keys: the key of a user is created
             # hybrid whenever it can be, as the hybrid keys of the reports
-            # rely on it (see globaleaks.rekeying.db_pq_tip_key)
+            # rely on it (see globaleaks.utils.rekeying.db_pq_tip_key)
             if db_pq_user_key(session, tid) and not GCE.is_pq_key(cc):
                 cc = GCE.upgrade_private_key(cc)
 

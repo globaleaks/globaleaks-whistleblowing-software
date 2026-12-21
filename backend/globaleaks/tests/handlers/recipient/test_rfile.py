@@ -1,12 +1,13 @@
 from twisted.internet.defer import inlineCallbacks
 
-from globaleaks import models, rekeying
+from globaleaks import models
 from globaleaks.handlers.recipient import rtip
 from globaleaks.handlers.whistleblower import attachment, wbtip
 from globaleaks.jobs.delivery import Delivery
 from globaleaks.orm import transact
 from globaleaks.rest import errors
 from globaleaks.tests import helpers
+from globaleaks.utils import rekeying
 
 file_content = b'Hello World'
 

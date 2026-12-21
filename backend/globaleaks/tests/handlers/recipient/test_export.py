@@ -3,13 +3,14 @@ import os
 import sqlite3
 import zipfile
 
-from globaleaks import models, rekeying
+from globaleaks import models
 from globaleaks.handlers.recipient import export, rtip
 from globaleaks.jobs.delivery import Delivery
 from globaleaks.orm import transact
 from globaleaks.settings import Settings
 from globaleaks.state import State
 from globaleaks.tests import helpers
+from globaleaks.utils import rekeying
 from globaleaks.utils.crypto import GCE
 from twisted.internet.defer import DeferredList, inlineCallbacks
 from twisted.trial.unittest import SkipTest

@@ -22,7 +22,7 @@ from globaleaks.handlers.whistleblower.wbtip import db_file_is_masked, db_notify
 from globaleaks.handlers.user import user_serialize_user
 from globaleaks.models import serializers
 from globaleaks.orm import db_get, db_del, db_log, db_write_lock, transact
-from globaleaks.rekeying import check_pq_access, is_current_key, release_tip_files, use_tip_files
+from globaleaks.utils.rekeying import check_pq_access, is_current_key, release_tip_files, use_tip_files
 from globaleaks.rest import errors, requests
 from globaleaks.sessions import Sessions
 from globaleaks.settings import Settings

@@ -13,7 +13,7 @@ from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.user import user_serialize_user
 from globaleaks.models.config import db_get_protected_users
 from globaleaks.orm import db_log, db_write_lock, transact
-from globaleaks.rekeying import db_has_escrow_key, db_pq_user_key
+from globaleaks.utils.rekeying import db_has_escrow_key, db_pq_user_key
 from globaleaks.rest import requests
 from globaleaks.sessions import Sessions
 from globaleaks.state import State

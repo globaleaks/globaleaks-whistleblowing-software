@@ -12,13 +12,14 @@ from twisted.internet.defer import inlineCallbacks, succeed
 from twisted.internet.threads import deferToThread
 import sqlalchemy.exc
 
-from globaleaks import models, rekeying
+from globaleaks import models
 from globaleaks.handlers import auth
 from globaleaks.handlers.admin import operation as admin_operation
 from globaleaks.handlers.recipient import rtip as rtip_handler
 from globaleaks.handlers.user import operation as user_operation
 from globaleaks.handlers.whistleblower import wbtip as wbtip_handler
 from globaleaks.jobs.delivery import Delivery
+from globaleaks.jobs import rekeying as rekeying_job
 from globaleaks.jobs.rekeying import Rekeying
 from globaleaks.rest import errors
 from globaleaks.handlers.whistleblower import submission as submission_handler
@@ -26,7 +27,7 @@ from globaleaks.orm import allow_key_change, db_write_lock, get_session, transac
 from globaleaks.sessions import Sessions
 from globaleaks.settings import Settings
 from globaleaks.tests import helpers
-from globaleaks.utils import crypto
+from globaleaks.utils import crypto, rekeying
 from globaleaks.utils.crypto import GCE
 
 from sqlalchemy import text
@@ -259,12 +260,12 @@ class RekeyingTestCase(helpers.TestGLWithPopulatedDB):
     @inlineCallbacks
     def rekey(self, user_id, cc):
         yield rekeying.enqueue_user(1, user_id, cc, True)
-        yield rekeying.run(time_budget=3600)
+        yield rekeying_job.run(time_budget=3600)
 
     @inlineCallbacks
     def rekey_whistleblower(self, itip_id, cc):
         yield rekeying.enqueue_whistleblower(1, itip_id, cc)
-        yield rekeying.run(time_budget=3600)
+        yield rekeying_job.run(time_budget=3600)
 
     def login(self, username):
         return auth.login(1, username, helpers.VALID_KEY, '', False, '127.0.0.1')
@@ -940,11 +941,11 @@ class TestRekeying(RekeyingTestCase):
             calls.append(tid)
             return real(user_id, cc, tid, root_keys)
 
-        self.patch(rekeying, 'rekey_secondary_escrow_key', rekey_secondary_escrow_key)
+        self.patch(rekeying_job, 'rekey_secondary_escrow_key', rekey_secondary_escrow_key)
 
         task = {'id': self.dummyAdmin['id'], 'cc': session.cc, 'failed': set()}
         for _ in range(2):
-            self.assertTrue((yield rekeying._process_secondary_escrow_keys(task, time.monotonic() + 3600)))
+            self.assertTrue((yield rekeying_job._process_secondary_escrow_keys(task, time.monotonic() + 3600)))
 
         self.assertEqual(calls.count(2), 1)
         self.assertIn(2, task['failed'])
@@ -973,12 +974,12 @@ class TestRekeying(RekeyingTestCase):
             calls.append(tid)
             return real(user_id, cc, tid, root_keys)
 
-        self.patch(rekeying, 'rekey_secondary_escrow_key', rekey_secondary_escrow_key)
+        self.patch(rekeying_job, 'rekey_secondary_escrow_key', rekey_secondary_escrow_key)
 
         for _ in range(3):
             session = yield self.login('admin')
             yield rekeying.enqueue_user(1, session.user_id, session.cc, True)
-            yield rekeying.run(time_budget=3600)
+            yield rekeying_job.run(time_budget=3600)
 
         self.assertEqual(calls.count(2), 1)
         self.assertIn(2, rekeying.secondary_escrow['failed'])
@@ -1053,7 +1054,7 @@ class TestRekeying(RekeyingTestCase):
         session = yield self.login('admin')
         self.patch(rekeying, 'TASK_LIFETIME', -1)
         yield rekeying.enqueue_user(1, self.dummyAdmin['id'], session.cc, True)
-        yield rekeying.run()
+        yield rekeying_job.run()
         self.assertFalse(rekeying.queue)
         self.assertFalse(GCE.is_pq_key((yield self.get_config(2, 'crypto_escrow_pub_key'))))
 
@@ -1103,16 +1104,16 @@ class TestRekeying(RekeyingTestCase):
 
         # One tenant per run
         for i in range(1, len(tids) + 1):
-            yield rekeying.run(time_budget=0)
+            yield rekeying_job.run(time_budget=0)
             self.assertEqual((yield rekeying.get_secondary_escrow_tids()), tids[i:])
             self.assertTrue(rekeying.queue)
 
-        yield rekeying.run(time_budget=0)
+        yield rekeying_job.run(time_budget=0)
         self.assertFalse(rekeying.queue)
 
     @inlineCallbacks
     def test_queue_expiration_and_fairness(self):
-        self.patch(rekeying, 'process_task', lambda task, deadline: False)
+        self.patch(rekeying_job, 'process_task', lambda task, deadline: False)
         self.patch(rekeying, 'has_secondary_escrow_work', lambda: succeed(True))
 
         for user_id in ['a', 'b']:
@@ -1120,12 +1121,12 @@ class TestRekeying(RekeyingTestCase):
 
         # expired tasks are removed, with their keys, even if not reached
         rekeying.queue[('user', 'b')]['expiration'] = 0
-        yield rekeying.run(time_budget=0)
+        yield rekeying_job.run(time_budget=0)
         self.assertEqual(list(rekeying.queue), [('user', 'a')])
 
         # an incomplete task does not starve the following ones
         yield rekeying.enqueue_user(1, 'c', b'key', True)
-        yield rekeying.run(time_budget=0)
+        yield rekeying_job.run(time_budget=0)
         self.assertEqual(list(rekeying.queue), [('user', 'c'), ('user', 'a')])
 
 
@@ -1763,7 +1764,7 @@ class TestReportsRekeying(RekeyingTestCase):
 
         task = {}
         for _ in range(3):
-            yield rekeying._for_each_tip(task, ('files', step), ['a', 'b'], time.monotonic() + 3600)
+            yield rekeying_job._for_each_tip(task, ('files', step), ['a', 'b'], time.monotonic() + 3600)
 
         self.assertEqual(calls, ['a', 'b', 'a'])
 
@@ -1966,17 +1967,17 @@ class TestReportsRekeying(RekeyingTestCase):
     @inlineCallbacks
     def test_failures_of_the_database_are_retried(self):
         """Only the failures that do not change by themselves are remembered"""
-        self.patch(rekeying, 'rekey_tip', lambda *args: (_ for _ in ()).throw(Exception("database is locked")))
-        yield rekeying._rekey_tip('itip', ('user', 'user', b'key'))
+        self.patch(rekeying_job, 'rekey_tip', lambda *args: (_ for _ in ()).throw(Exception("database is locked")))
+        yield rekeying_job._rekey_tip('itip', ('user', 'user', b'key'))
         self.assertFalse(rekeying.tips_failed)
 
-        self.patch(rekeying, 'rekey_tip', lambda *args: (_ for _ in ()).throw(rekeying.TipChanged()))
-        yield rekeying._rekey_tip('itip', ('user', 'user', b'key'))
+        self.patch(rekeying_job, 'rekey_tip', lambda *args: (_ for _ in ()).throw(rekeying.TipChanged()))
+        yield rekeying_job._rekey_tip('itip', ('user', 'user', b'key'))
         self.assertFalse(rekeying.tips_failed)
 
-        self.patch(rekeying, 'rekey_tip', lambda *args: (_ for _ in ()).throw(CryptoError()))
-        yield rekeying._rekey_tip('itip', ('user', 'user', b'key'))
-        yield rekeying._rekey_tip('itip', ('whistleblower', b'key'))
+        self.patch(rekeying_job, 'rekey_tip', lambda *args: (_ for _ in ()).throw(CryptoError()))
+        yield rekeying_job._rekey_tip('itip', ('user', 'user', b'key'))
+        yield rekeying_job._rekey_tip('itip', ('whistleblower', b'key'))
         self.assertEqual(rekeying.tips_failed, {('user', 'itip'), ('itip', 'itip')})
 
     @inlineCallbacks
@@ -1992,10 +1993,10 @@ class TestReportsRekeying(RekeyingTestCase):
         def rekey_secondary_escrow_key(user_id, cc, tid, root_keys):
             raise ValueError("Invalid public key") if tid == 2 else Exception("database is locked")
 
-        self.patch(rekeying, 'rekey_secondary_escrow_key', rekey_secondary_escrow_key)
+        self.patch(rekeying_job, 'rekey_secondary_escrow_key', rekey_secondary_escrow_key)
 
         task = {'id': self.dummyAdmin['id'], 'cc': b'key', 'failed': set()}
-        self.assertTrue((yield rekeying._process_secondary_escrow_keys(task, time.monotonic() + 3600)))
+        self.assertTrue((yield rekeying_job._process_secondary_escrow_keys(task, time.monotonic() + 3600)))
         self.assertEqual(task['failed'], {2, 3})
         self.assertEqual(rekeying.secondary_escrow['failed'], {2})
         self.assertEqual((yield rekeying.get_secondary_escrow_tids()), [3])
@@ -2010,7 +2011,7 @@ class TestReportsRekeying(RekeyingTestCase):
         self.assertIs((yield rekeying.rekey_secondary_escrow_key(self.dummyAdmin['id'], other_cc, 2)), False)
 
         task = {'id': self.dummyAdmin['id'], 'cc': other_cc, 'failed': set()}
-        self.assertTrue((yield rekeying._process_secondary_escrow_keys(task, time.monotonic() + 3600)))
+        self.assertTrue((yield rekeying_job._process_secondary_escrow_keys(task, time.monotonic() + 3600)))
         self.assertFalse(rekeying.secondary_escrow['failed'])
         self.assertIn(2, (yield rekeying.get_secondary_escrow_tids()))
 
@@ -2095,7 +2096,7 @@ class TestReportsRekeying(RekeyingTestCase):
         self.patch(rekeying, 'prepare_tip_rekey', lambda *args: succeed({}))
         self.patch(rekeying, 'apply_tip_rekey', lambda *args: (_ for _ in ()).throw(rekeying.TipChanged()))
         yield self.assertFailure(rekeying.rekey_tip(itip_id, source), rekeying.TipChanged)
-        yield rekeying._rekey_tip(itip_id, source)
+        yield rekeying_job._rekey_tip(itip_id, source)
         self.assertFalse(rekeying.tips_failed)
 
     @inlineCallbacks

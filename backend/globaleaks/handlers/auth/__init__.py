@@ -16,7 +16,7 @@ from globaleaks.handlers.base import connection_check, BaseHandler
 from globaleaks.models import InternalTip, User
 from globaleaks.models.config import ConfigFactory
 from globaleaks.orm import db_log, db_write_lock, transact, tw
-from globaleaks.rekeying import db_has_escrow_key, db_pq_user_key, db_rekey_user, db_rekey_whistleblower, \
+from globaleaks.utils.rekeying import db_has_escrow_key, db_pq_user_key, db_rekey_user, db_rekey_whistleblower, \
     enqueue_user, enqueue_whistleblower
 from globaleaks.rest import errors, requests
 from globaleaks.sessions import initialize_submission_session, Sessions

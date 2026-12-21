@@ -17,7 +17,7 @@ from globaleaks.handlers.whistleblower.submission import decrypt_tip, \
 from globaleaks.handlers.user import user_serialize_user
 from globaleaks.models import serializers
 from globaleaks.orm import db_get, db_log, db_write_lock, transact
-from globaleaks.rekeying import release_tip_files, use_tip_files
+from globaleaks.utils.rekeying import release_tip_files, use_tip_files
 from globaleaks.rest import errors, requests
 from globaleaks.state import State
 from globaleaks.utils.crypto import GCE, sha256

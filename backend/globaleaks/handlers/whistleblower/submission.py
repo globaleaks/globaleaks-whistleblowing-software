@@ -16,7 +16,7 @@ from globaleaks.handlers.admin.questionnaire import db_get_questionnaire
 from globaleaks.handlers.auth import db_set_receipt_hash, legacy_derive_receipt_keys
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.orm import db_get, db_log, db_write_lock, transact
-from globaleaks.rekeying import db_pq_tip_key
+from globaleaks.utils.rekeying import db_pq_tip_key
 from globaleaks.rest import errors, requests
 from globaleaks.state import State
 from globaleaks.utils.crypto import sha256, GCE
@@ -785,7 +785,7 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
     # key: it would be otherwise encrypted, now or with an access given
     # later, with X25519 for some of them. A legacy key is upgraded, with a
     # new key and a new content key, afterwards (see
-    # globaleaks.rekeying.db_pq_tip_key). The keys of the recipients, read
+    # globaleaks.utils.rekeying.db_pq_tip_key). The keys of the recipients, read
     # before, are verified as well: a recipient may have upgraded its key
     # meanwhile, completing the condition
     tip_keys = {}

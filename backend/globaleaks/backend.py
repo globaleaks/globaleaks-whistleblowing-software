@@ -14,7 +14,7 @@ from globaleaks.services import tor
 
 from globaleaks.db import create_db, initialize_db, update_db, \
     sync_refresh_tenant_cache, sync_initialize_snimap
-from globaleaks.rekeying import sync_check_cryptography
+from globaleaks.utils.rekeying import sync_check_cryptography
 from globaleaks.rest.api import APIResourceWrapper
 from globaleaks.sessions import Sessions
 from globaleaks.settings import Settings
