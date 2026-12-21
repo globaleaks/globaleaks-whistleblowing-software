@@ -986,6 +986,51 @@ class TestRekeying(RekeyingTestCase):
         self.assertFalse(rekeying.queue)
 
     @inlineCallbacks
+    def test_secondary_escrow_keys_require_the_root_escrow_key_of_a_root_user(self):
+        """
+        The escrow keys of the secondary tenants are upgraded only by a user of
+        the root tenant holding a copy matching the root escrow public key
+        """
+        _, user_id, user_prv_key = yield self.add_secondary_escrow(2)
+        session = yield self.login('admin')
+        root_escrow_prv_key = yield self.root_escrow_key(session)
+        pub_key = yield self.get_config(2, 'crypto_escrow_pub_key')
+
+        # A copy able to decrypt the ones of the tenants, not matching the public key
+        other_prv_key = GCE.upgrade_private_key(helpers.ESCROW_PRV_KEY)
+
+        for holder_id, holder_prv_key, copy in [(user_id, user_prv_key, root_escrow_prv_key),
+                                                (self.dummyAdmin['id'], session.cc, other_prv_key)]:
+            user = yield self.get_user(holder_id)
+            yield self.set_user_field(holder_id, 'crypto_escrow_prv_key',
+                                      GCE.asymmetric_encrypt_b64(user.crypto_pub_key, copy))
+
+            self.assertIs((yield rekeying.rekey_secondary_escrow_key(holder_id, holder_prv_key, 2)), False)
+            self.assertEqual((yield self.get_config(2, 'crypto_escrow_pub_key')), pub_key)
+
+    @inlineCallbacks
+    def test_failure_of_a_task_does_not_stop_the_others(self):
+        """A task failing unexpectedly is dropped and the following ones are performed"""
+        calls = []
+
+        def process_task(task, deadline):
+            calls.append(task['id'])
+            if task['id'] == 'first':
+                raise Exception("unexpected")
+
+            return succeed(True)
+
+        self.patch(rekeying_job, 'process_task', process_task)
+
+        for key in ['first', 'second']:
+            rekeying.queue[key] = {'id': key, 'expiration': time.monotonic() + 3600}
+
+        yield rekeying_job.run(time_budget=3600)
+
+        self.assertEqual(calls, ['first', 'second'])
+        self.assertFalse(rekeying.queue)
+
+    @inlineCallbacks
     def test_has_hybrid_keys(self):
         """The hybrid keys held by the database are detected, also by the escrow key alone"""
         self.assertFalse((yield rekeying.has_hybrid_keys()))
@@ -1834,6 +1879,18 @@ class TestReportsRekeying(RekeyingTestCase):
         self.assertTrue(rekeying.rekey_files(tip_prv_key, tip_pub_key, ['other'], []))
         self.assertEqual(raw_file(path), raw)
 
+        # An error of the storage is waited for, unlike any other failure
+        path = os.path.join(Settings.attachments_path, 'legacy')
+        with GCE.streaming_encryption_open('ENCRYPT', GCE.get_public_key(self.legacy_prv_key), path) as f:
+            f.encrypt_chunk(b'data', 1)
+
+        for exception, expected in [(OSError("no space left"), False), (Exception("unexpected"), True)]:
+            def upgrade_key(*args, e=exception):
+                raise e
+
+            self.patch(GCE, 'streaming_encryption_upgrade_key', upgrade_key)
+            self.assertIs(rekeying.rekey_files(tip_prv_key, tip_pub_key, ['legacy'], []), expected)
+
         # Without the key of the report: the missing files are waited for
         # as with it, the key of a file encrypted for an X25519 key requires it
         self.assertFalse(rekeying.rekey_files(None, None, ['missing'], []))
@@ -1965,6 +2022,39 @@ class TestReportsRekeying(RekeyingTestCase):
         self.assertEqual((yield rekeying.get_tips_to_rekey(1, user_id=receiver_id)), [rtip.internaltip_id])
 
     @inlineCallbacks
+    def test_report_key_not_matching_is_not_used(self):
+        """
+        A copy of the key of a report not matching its public key is used
+        neither to upgrade the report nor on its files
+        """
+        sessions = {}
+        for username in (yield self.get_users()):
+            sessions[username] = yield self.upgrade_receiver(username)
+
+        receiver_id = self.dummyReceiver_1['id']
+        rtip = (yield self.get_user_rtips(receiver_id))[0]
+        yield self.upgrade_whistleblower_key(rtip.internaltip_id)
+        source = ('user', receiver_id, sessions['receiver1'].cc)
+        user = yield self.get_user(receiver_id)
+
+        @transact
+        def set_copy(session, value):
+            session.query(models.ReceiverTip).filter(models.ReceiverTip.id == rtip.id) \
+                   .update({'crypto_tip_prv_key': value})
+
+        def other_copy(pq):
+            return GCE.asymmetric_encrypt_b64(user.crypto_pub_key, helpers.GCE_orig_generate_keypair(pq=pq)[0])
+
+        yield set_copy(other_copy(False))
+        yield self.assertFailure(rekeying.prepare_tip_rekey(rtip.internaltip_id, source), ValueError)
+
+        # The files are read only once the key of the report is upgraded
+        yield set_copy(rtip.crypto_tip_prv_key)
+        yield rekeying.rekey_tip(rtip.internaltip_id, source)
+        yield set_copy(other_copy(True))
+        yield self.assertFailure(rekeying.get_tip_files(rtip.internaltip_id, source), ValueError)
+
+    @inlineCallbacks
     def test_failures_of_the_database_are_retried(self):
         """Only the failures that do not change by themselves are remembered"""
         self.patch(rekeying_job, 'rekey_tip', lambda *args: (_ for _ in ()).throw(Exception("database is locked")))
@@ -1979,6 +2069,15 @@ class TestReportsRekeying(RekeyingTestCase):
         yield rekeying_job._rekey_tip('itip', ('user', 'user', b'key'))
         yield rekeying_job._rekey_tip('itip', ('whistleblower', b'key'))
         self.assertEqual(rekeying.tips_failed, {('user', 'itip'), ('itip', 'itip')})
+
+        # The same applies to the files, never marked as verified on a failure
+        rekeying.reset_state()
+        for exception, expected in [(Exception("database is locked"), set()), (CryptoError(), {('user', 'itip')})]:
+            self.patch(rekeying_job, 'rekey_tip_files', lambda *args, e=exception: (_ for _ in ()).throw(e))
+            yield rekeying_job._rekey_files_of_tip('itip', ('user', 'user', b'key'))
+            self.assertEqual(rekeying.tips_failed, expected)
+
+        self.assertFalse(rekeying.files_done)
 
     @inlineCallbacks
     def test_secondary_escrow_key_failing_is_not_retried(self):
