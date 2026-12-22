@@ -1208,6 +1208,135 @@ class TestReportsRekeying(RekeyingTestCase):
         return rekeying.db_rekey_whistleblower(session, itip, self.legacy_prv_key, key)
 
     @transact
+    def add_identity_request(self, session, itip_id, tip_prv_key, reply='pending', replier='', custodian=True):
+        """
+        Add an identity access request on a report, held by the custodian of
+        the tests unless none was able to receive it
+        """
+        iar = models.IdentityAccessRequest()
+        iar.internaltip_id = itip_id
+        iar.request_user_id = self.dummyReceiver_1['id']
+        iar.reply = reply
+        iar.reply_user_id = replier
+        session.add(iar)
+        session.flush()
+
+        if custodian:
+            iarc = models.IdentityAccessRequestCustodian()
+            iarc.identityaccessrequest_id = iar.id
+            iarc.custodian_id = self.dummyCustodian['id']
+            pub_key = session.query(models.User.crypto_pub_key).filter(models.User.id == iarc.custodian_id).scalar()
+            iarc.crypto_tip_prv_key = GCE.asymmetric_encrypt_b64(pub_key, tip_prv_key)
+            session.add(iarc)
+
+        return iar.id
+
+    @transact
+    def add_custodian(self, session, username):
+        """
+        Add a second custodian, with the key of the first one
+        """
+        source = session.query(models.User).filter(models.User.id == self.dummyCustodian['id']).one()
+        user = models.User()
+        for column in models.User.__table__.columns:
+            setattr(user, column.name, getattr(source, column.name))
+
+        user.id = user.username = username
+        session.add(user)
+
+    @transact
+    def get_request_holders(self, session):
+        ret = {}
+        for iarc in session.query(models.IdentityAccessRequestCustodian):
+            ret.setdefault(iarc.identityaccessrequest_id, {})[iarc.custodian_id] = iarc.crypto_tip_prv_key
+
+        return ret
+
+    @inlineCallbacks
+    def prepare_requests(self):
+        """
+        Perform on a report a pending, a denied and an automatically
+        authorized identity access request, then add a second custodian
+        """
+        for username in (yield self.get_users()):
+            yield self.upgrade_receiver(username)
+
+        wb_session = yield auth.login_whistleblower(1, self.dummySubmission['receipt'], True)
+        yield self.rekey_whistleblower(wb_session.user_id, wb_session.cc)
+
+        session = yield self.login('receiver1')
+        itip_id = wb_session.user_id
+        rtip = [x for x in (yield self.get_user_rtips(session.user_id)) if x.internaltip_id == itip_id][0]
+        tip_prv_key = GCE.asymmetric_decrypt_b64(session.cc, rtip.crypto_tip_prv_key)
+
+        pending = yield self.add_identity_request(itip_id, tip_prv_key)
+        denied = yield self.add_identity_request(itip_id, tip_prv_key, 'denied', self.dummyCustodian['id'])
+        automatic = yield self.add_identity_request(itip_id, tip_prv_key, 'authorized',
+                                                    self.dummyReceiver_1['id'], custodian=False)
+
+        yield self.add_custodian('custodian2')
+        rekeying.reset_state()
+
+        return tip_prv_key, pending, denied, automatic
+
+    @inlineCallbacks
+    def assert_shared(self, tip_prv_key, pending, denied, automatic):
+        holders = yield self.get_request_holders()
+        cc = (yield self.login('custodian')).cc
+        for iar_id in [pending, denied]:
+            self.assertIn('custodian2', holders[iar_id])
+            self.assertEqual(GCE.asymmetric_decrypt_b64(cc, holders[iar_id]['custodian2']), tip_prv_key)
+
+        self.assertNotIn(automatic, holders)
+
+    @inlineCallbacks
+    def test_identity_requests_given_to_a_new_custodian_by_a_custodian(self):
+        requests = yield self.prepare_requests()
+
+        session = yield self.login('custodian')
+        yield self.rekey(session.user_id, session.cc)
+
+        yield self.assert_shared(*requests)
+
+    @inlineCallbacks
+    def test_identity_requests_given_to_a_new_custodian_by_a_recipient(self):
+        """
+        The recipients of the reports give the requests also when no
+        custodian holding them is left
+        """
+        requests = yield self.prepare_requests()
+        yield self.set_user_field(self.dummyCustodian['id'], 'enabled', False)
+
+        session = yield self.login('receiver1')
+        yield self.rekey(session.user_id, session.cc)
+
+        yield self.set_user_field(self.dummyCustodian['id'], 'enabled', True)
+        yield self.assert_shared(*requests)
+
+    @inlineCallbacks
+    def test_identity_requests_of_hybrid_reports_not_given_to_legacy_keys(self):
+        requests = yield self.prepare_requests()
+        legacy_pub_key = GCE.get_public_key(self.legacy_prv_key)
+        yield self.set_user_field('custodian2', 'crypto_pub_key', legacy_pub_key)
+
+        session = yield self.login('custodian')
+        yield self.rekey(session.user_id, session.cc)
+
+        self.assertNotIn('custodian2', (yield self.get_request_holders())[requests[1]])
+
+    @inlineCallbacks
+    def test_identity_requests_shared_without_hybrid_keys(self):
+        requests = yield self.prepare_requests()
+        self.patch(crypto, 'PQ_ENABLED', False)
+
+        session = yield self.login('custodian')
+        yield rekeying.enqueue_user(1, session.user_id, session.cc)
+        yield rekeying_job.run(time_budget=3600)
+
+        # The keys of the report are hybrid and the one of the new custodian too
+        self.assertEqual(len((yield self.get_request_holders())[requests[1]]), 2)
+
+    @transact
     def upgradable(self, session, itip_id):
         itip = session.query(models.InternalTip).filter(models.InternalTip.id == itip_id).one()
         return rekeying._db_upgradable_tip(session, itip)

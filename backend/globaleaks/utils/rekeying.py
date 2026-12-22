@@ -1385,6 +1385,130 @@ def rekey_tip_files(itip_id, source, deadline=None):
 
 
 #
+# Identity access requests
+#
+def db_get_identity_requests_to_share(session, tid, user_id, iar_id=None):
+    """
+    Return the identity access requests, pending and replied, that a user can
+    give to the custodians of its site still missing them: the ones held by a
+    custodian or performed on the reports of a recipient. The custodians miss
+    the requests performed before they could receive them.
+
+    :param iar_id: Restrict to this request
+    :return: {request id: (public key of the report, copy of its key held by
+             the user, {custodian id: public key})}
+    """
+    IAR = models.IdentityAccessRequest
+    IARC = models.IdentityAccessRequestCustodian
+
+    role = session.query(models.User.role).filter(models.User.id == user_id).scalar()
+    if role == 'custodian':
+        holder = IARC
+        held_by_user = (IARC.custodian_id == user_id, IARC.identityaccessrequest_id == IAR.id)
+    elif role == 'receiver':
+        holder = models.ReceiverTip
+        held_by_user = (holder.receiver_id == user_id, holder.internaltip_id == IAR.internaltip_id)
+    else:
+        return {}
+
+    # A custodian still to perform its first login has no key yet
+    custodians = dict(session.query(models.User.id, models.User.crypto_pub_key)
+                             .filter(models.User.tid == tid,
+                                     models.User.role == 'custodian',
+                                     models.User.enabled.is_(True),
+                                     models.User.id != user_id))
+    if not custodians:
+        return {}
+
+    # The requests authorized with no custodian to reply to them have never
+    # concerned one
+    query = session.query(IAR.id, models.InternalTip.crypto_tip_pub_key, holder.crypto_tip_prv_key) \
+                   .filter(models.InternalTip.id == IAR.internaltip_id,
+                           models.InternalTip.tid == tid,
+                           or_(IAR.reply == 'pending', IAR.reply_user_id != IAR.request_user_id),
+                           *held_by_user)
+    if iar_id is not None:
+        query = query.filter(IAR.id == iar_id)
+
+    requests = query.all()
+    if not requests:
+        return {}
+
+    given = set(session.query(IARC.identityaccessrequest_id, IARC.custodian_id)
+                       .filter(IARC.custodian_id.in_(list(custodians))))
+
+    ret = {}
+    for request_id, tip_pub_key, copy in requests:
+        missing = {k: v for k, v in custodians.items() if (request_id, k) not in given}
+        if tip_pub_key:
+            # A hybrid key is not given to a legacy one (see check_pq_access)
+            missing = {k: v for k, v in missing.items()
+                       if v and (not is_current_key(tip_pub_key) or is_current_key(v))}
+
+        if missing:
+            ret[request_id] = (tip_pub_key, copy, missing)
+
+    return ret
+
+
+@transact
+def get_identity_requests_to_share(session, tid, user_id, iar_id=None):
+    return db_get_identity_requests_to_share(session, tid, user_id, iar_id)
+
+
+def _encrypt_for_custodians(cc, tip_pub_key, copy, custodians):
+    """
+    Return the copies of the key of a report for some custodians: none for a
+    report without a key
+    """
+    if not tip_pub_key:
+        return dict.fromkeys(custodians, '')
+
+    tip_prv_key = GCE.asymmetric_decrypt_b64(cc, copy)
+
+    return {k: GCE.asymmetric_encrypt_b64(v, tip_prv_key) for k, v in custodians.items()}
+
+
+@transact
+def apply_identity_request_share(session, tid, user_id, iar_id, prepared, copies):
+    """
+    Write the copies of a request for the custodians, verifying under the
+    write lock that they still miss it, with the keys they have been
+    encrypted for; otherwise left to a following login
+    """
+    db_write_lock(session)
+
+    found = db_get_identity_requests_to_share(session, tid, user_id, iar_id).get(iar_id)
+    if found is None or found[0] != prepared[0]:
+        return
+
+    for custodian_id, pub_key in found[2].items():
+        if custodian_id not in copies or prepared[2][custodian_id] != pub_key:
+            continue
+
+        iarc = models.IdentityAccessRequestCustodian()
+        iarc.identityaccessrequest_id = iar_id
+        iarc.custodian_id = custodian_id
+        iarc.crypto_tip_prv_key = copies[custodian_id]
+        session.add(iarc)
+
+
+@inlineCallbacks
+def share_identity_request(tid, user_id, user_cc, iar_id):
+    """
+    Give an identity access request to the custodians missing it: the
+    cryptography is performed without the write lock
+    """
+    prepared = (yield get_identity_requests_to_share(tid, user_id, iar_id)).get(iar_id)
+    if prepared is None:
+        return
+
+    copies = yield deferToThread(_encrypt_for_custodians, user_cc, *prepared)
+
+    yield apply_identity_request_share(tid, user_id, iar_id, prepared, copies)
+
+
+#
 # Tasks
 #
 def _remove_expired_tasks():
@@ -1457,12 +1581,16 @@ def enqueue_user(tid, user_id, user_cc, escrow=False):
     try:
         _remove_expired_tasks()
 
-        if not (enabled() and user_cc):
+        if not user_cc:
             return
 
-        escrow = bool(escrow and tid == 1 and (yield has_secondary_escrow_work()))
+        # Shared also on the systems not supporting the hybrid keys, and looked
+        # up at every login: a custodian may have been added meanwhile
+        share = bool((yield get_identity_requests_to_share(tid, user_id)))
 
-        if not escrow and not (yield _has_work(tid, user_id, user_id=user_id)):
+        escrow = bool(enabled() and escrow and tid == 1 and (yield has_secondary_escrow_work()))
+
+        if not (share or escrow or (enabled() and (yield _has_work(tid, user_id, user_id=user_id)))):
             return
 
         _enqueue(('user', user_id), {'type': 'user', 'tid': tid, 'id': user_id, 'cc': user_cc, 'escrow': escrow})

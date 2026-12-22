@@ -1,6 +1,7 @@
 """
-Rekeying job: processes the tasks enqueued at login to upgrade the keys and the encrypted data to the
-current cryptography (see globaleaks.utils.rekeying)
+Rekeying job: processes the tasks enqueued at login, requiring the key of the user: the upgrade of the
+keys and of the encrypted data to the current cryptography and the sharing of the identity access
+requests with the custodians (see globaleaks.utils.rekeying)
 """
 import time
 
@@ -12,9 +13,9 @@ from twisted.internet.task import deferLater
 from globaleaks.jobs.job import LoopingJob
 from globaleaks.utils.log import log
 from globaleaks.utils.rekeying import INTERRUPTED, _expired, _remove_expired_tasks, enabled, files_done, \
-                                      get_secondary_escrow_tids, get_tips_to_rekey, get_tips_with_files, queue, \
-                                      rekey_secondary_escrow_key, rekey_tip, rekey_tip_files, secondary_escrow, \
-                                      tips_failed
+                                      get_identity_requests_to_share, get_secondary_escrow_tids, \
+                                      get_tips_to_rekey, get_tips_with_files, queue, rekey_secondary_escrow_key, \
+                                      rekey_tip, rekey_tip_files, secondary_escrow, share_identity_request, tips_failed
 
 
 # Time after which a run of the job stops starting new steps. The job runs
@@ -87,6 +88,14 @@ def _rekey_tip(itip_id, source):
 
 
 @inlineCallbacks
+def _share_identity_request(task, iar_id):
+    try:
+        yield share_identity_request(task['tid'], task['id'], task['cc'], iar_id)
+    except Exception as e:
+        log.err("Unable to share the identity access request %s: %s", iar_id, e)
+
+
+@inlineCallbacks
 def _rekey_files_of_tip(itip_id, source, deadline=None):
     try:
         ret = yield rekey_tip_files(itip_id, source, deadline)
@@ -138,10 +147,20 @@ def _process_secondary_escrow_keys(task, deadline):
 @inlineCallbacks
 def process_task(task, deadline):
     """
-    Perform the upgrade of the data accessible with the key of a task
+    Perform the work requiring the key of a task: the identity access requests
+    are given to the custodians missing them and the data accessible with the
+    key is upgraded
 
     :return: True if completed
     """
+    if task['type'] == 'user':
+        ids = list((yield get_identity_requests_to_share(task['tid'], task['id'])))
+        if not (yield _for_each_tip(task, ('requests', lambda iar_id: _share_identity_request(task, iar_id)), ids, deadline)):
+            return False
+
+    if not enabled():
+        return True
+
     if task['type'] == 'whistleblower':
         source = ('whistleblower', task['cc'])
         filters = {'itip_id': task['id']}
@@ -174,10 +193,6 @@ def run(time_budget=None):
     performed by the following runs. Completed and expired tasks are removed
     from the queue.
     """
-    if not enabled():
-        queue.clear()
-        return
-
     if time_budget is None:
         time_budget = TIME_BUDGET
 
