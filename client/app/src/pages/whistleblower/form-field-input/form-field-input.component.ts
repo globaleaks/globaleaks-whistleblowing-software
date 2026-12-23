@@ -44,6 +44,7 @@ export class FormFieldInputComponent implements OnInit {
   readonly uploads = input<Record<string, any>>();
   readonly identity_provided = input<boolean>();
   readonly fileUploadUrl = input.required<string>();
+  readonly depth = input(1);
   readonly notifyFileUpload = output<any>();
 
   fieldFormVarName: string;

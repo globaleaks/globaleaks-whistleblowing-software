@@ -97,6 +97,7 @@ export class AppComponent implements AfterViewInit, OnInit {
         ];
         const currentUrl = event.url;
         this.showSidebar = !excludedUrls.includes(currentUrl);
+        this.document.body.classList.toggle("form-public", this.utilsService.isWhistleblowerPage());
         this.announceNavigation(event.urlAfterRedirects);
       }
     });

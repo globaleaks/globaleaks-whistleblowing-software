@@ -499,6 +499,7 @@ def serialize_field(session, tid, field, language, data=None, serialize_template
         'multi_entry': field.multi_entry,
         'required': field.required,
         'statistical': field.statistical,
+        'css_class': field.css_class,
         'attrs': attrs,
         'x': field.x,
         'y': field.y,

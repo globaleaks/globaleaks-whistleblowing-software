@@ -498,6 +498,7 @@ class _Field(Model):
     template_id = Column(UnicodeText(128), index=True)
     template_override_id = Column(UnicodeText(128), index=True)
     statistical = Column(Boolean, default=False, nullable=False)
+    css_class = Column(UnicodeText, default='', nullable=False)
 
     @declared_attr
     def __table_args__(self):
@@ -508,7 +509,7 @@ class _Field(Model):
                 ForeignKeyConstraint(['template_override_id'], ['field.id'], ondelete='SET NULL', deferrable=True, initially='DEFERRED'),
                 CheckConstraint(self.instance.in_(EnumFieldInstance.keys())))
 
-    unicode_keys = ['type', 'instance', 'key']
+    unicode_keys = ['type', 'instance', 'key', 'css_class']
     int_keys = ['x', 'y', 'width', 'triggered_by_score']
     localized_keys = ['label', 'description', 'hint', 'placeholder']
     bool_keys = ['multi_entry', 'required', 'statistical']

@@ -24,6 +24,7 @@ export interface Children {
   multi_entry: boolean;
   required: boolean;
   statistical: boolean,
+  css_class: string,
   attrs: Attrs;
   x: number;
   y: number;

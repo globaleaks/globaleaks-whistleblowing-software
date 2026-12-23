@@ -9,6 +9,7 @@ export class FieldTemplate {
   multi_entry = false;
   required = false;
   statistical = false;
+  css_class = "";
   attrs = {};
   options = [];
   x = 0;

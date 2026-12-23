@@ -47,6 +47,7 @@ whistleblowing_destination_regexp = r'^/(submission|login)$'
 support_status_regexp = r'^(new|opened|closed)$'
 # The brand color of a site, from which the palette of the interface is computed
 hex_color_regexp = r'^#[0-9A-Fa-f]{6}$'
+css_class_regexp = r'^(?=.{0,255}$)([A-Za-z_-][A-Za-z0-9_-]*( [A-Za-z_-][A-Za-z0-9_-]*)*)?$'
 
 field_instance_regexp = (r'^('
                          'instance|'
@@ -430,6 +431,7 @@ AdminFieldDesc = {
     'width': int,
     'required': bool,
     'statistical': bool,
+    'css_class': css_class_regexp,
     'type': field_type_regexp,
     'attrs': dict,
     'options': [AdminFieldOptionDesc],

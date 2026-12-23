@@ -12,7 +12,7 @@
   }
   @if (identity_provided) {
     <div>
-      <src-form (notifyFileUpload)="notifyFileUpload.emit($event)" [uploads]="uploads()" [fileUploadUrl]="fileUploadUrl()" [displayErrors]="displayErrors()" [entry]="entry()" [answers]="answers()" [step]="step()" [submission]="submission()" [index]="index()"></src-form>
+      <src-form (notifyFileUpload)="notifyFileUpload.emit($event)" [uploads]="uploads()" [fileUploadUrl]="fileUploadUrl()" [displayErrors]="displayErrors()" [entry]="entry()" [answers]="answers()" [step]="step()" [submission]="submission()" [index]="index()" [depth]="depth() + 1"></src-form>
     </div>
   }
 </div>

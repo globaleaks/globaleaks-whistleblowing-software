@@ -32,6 +32,7 @@ export class WhistleblowerIdentityFieldComponent implements OnInit {
   readonly displayErrors = input<boolean>();
   readonly uploads = input<Record<string, any>>();
   readonly fileUploadUrl = input.required<string>();
+  readonly depth = input(1);
 
   identity_provided = true;
 

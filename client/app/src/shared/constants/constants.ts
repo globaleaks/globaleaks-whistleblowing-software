@@ -6,5 +6,6 @@ export const Constants = {
   hostnameRegexp: "^(?:[a-zA-Z0-9\\-]+\\.)*[a-zA-Z0-9\\-]+\\.?$",
   httpsRegexp: "^https:\\/\\/([a-z0-9-]+)\\.(.*)$|^$",
   secureLocalUrlRegexp: "^https:\\/\\/([a-z0-9-]+)\\.(.*)$|^\\/(.*)$|^$",
-  uuidRegexp: "^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$"
+  uuidRegexp: "^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$",
+  cssClassRegexp: "^([A-Za-z_\\-][A-Za-z0-9_\\-]*( [A-Za-z_\\-][A-Za-z0-9_\\-]*)*)?$"
 };

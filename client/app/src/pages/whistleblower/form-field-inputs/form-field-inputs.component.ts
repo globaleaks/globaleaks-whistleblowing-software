@@ -1,5 +1,6 @@
 import {Component, forwardRef, OnInit, inject, input, output} from "@angular/core";
 import {UtilsService} from "@app/shared/services/utils.service";
+import {FieldUtilitiesService} from "@app/shared/services/field-utilities.service";
 import {ControlContainer, NgForm} from "@angular/forms";
 import {SubmissionService} from "@app/services/helper/submission.service";
 import {Answers} from "@app/models/receiver/receiver-tip-data";
@@ -26,6 +27,7 @@ import {StripHtmlPipe} from "@app/shared/pipes/strip-html.pipe";
 })
 export class FormFieldInputsComponent implements OnInit {
   protected utilsService = inject(UtilsService);
+  protected fieldUtilitiesService = inject(FieldUtilitiesService);
 
   readonly field = input.required<Field>();
   readonly fieldRow = input<number>();
@@ -41,6 +43,7 @@ export class FormFieldInputsComponent implements OnInit {
   readonly uploads = input<Record<string, any>>();
   readonly fileUploadUrl = input.required<string>();
   readonly fieldEntry = input<string>();
+  readonly depth = input(1);
   readonly notifyFileUpload = output<any>();
 
   fieldId: string;

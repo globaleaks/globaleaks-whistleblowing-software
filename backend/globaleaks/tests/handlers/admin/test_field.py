@@ -260,6 +260,40 @@ class TestFieldTemplatesCollection(helpers.TestHandlerWithPopulatedDB):
         catalog = yield tw(get_metric_catalog, 1)
         self.assertIn(response['id'], [m['template_id'] for m in catalog['question_template_dropdown_metrics']])
 
+    @inlineCallbacks
+    def test_post_css_class(self):
+        """
+        The custom CSS classes of a question are kept as they are
+        """
+        values = helpers.get_dummy_field()
+        values['instance'] = 'template'
+        values['css_class'] = 'mt-4 border-t my-most-relevant-question'
+        handler = self.request(values, role='admin')
+        response = yield handler.post()
+        self.assertEqual(response['css_class'], 'mt-4 border-t my-most-relevant-question')
+
+    def test_post_invalid_css_class(self):
+        """
+        Custom CSS classes that are not class names are refused
+        """
+        for css_class in ['"><script>', 'a  b', ' a', 'a{color:red}', '1a', 'a' * 256]:
+            values = helpers.get_dummy_field()
+            values['instance'] = 'template'
+            values['css_class'] = css_class
+            handler = self.request(values, role='admin')
+            self.assertRaises(errors.InputValidationError, handler.post)
+
+    @inlineCallbacks
+    def test_create_field_invalid_css_class(self):
+        """
+        The fields of an imported questionnaire, that bypass the validation of the
+        request format, are refused as well when their CSS classes are invalid
+        """
+        values = helpers.get_dummy_field()
+        values['instance'] = 'template'
+        values['css_class'] = 'a{color:red}'
+        yield self.assertFailure(create_field(1, values, 'en'), errors.InputValidationError)
+
 
 class TestCheckFieldAssociation(helpers.TestHandler):
     _handler = admin.field.FieldInstance

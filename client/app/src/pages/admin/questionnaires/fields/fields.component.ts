@@ -23,6 +23,7 @@ import {AddFieldComponent} from "../add-field/add-field.component";
 import {AddFieldFromTemplateComponent} from "../add-field-from-template/add-field-from-template.component";
 import {OrderByPipe} from "@app/shared/pipes/order-by.pipe";
 import {TranslatePipe} from "@ngx-translate/core";
+import {Constants} from "@app/shared/constants/constants";
 
 @Component({
     selector: "src-fields",
@@ -36,6 +37,7 @@ export class FieldsComponent implements OnInit {
   nodeResolver = inject(NodeResolver);
   private readonly httpService = inject(HttpService);
   private readonly utilsService = inject(UtilsService);
+  protected readonly Constants = Constants;
   private readonly fieldTemplates = inject(FieldTemplatesResolver);
 
   readonly editField = input.required<NgForm>();

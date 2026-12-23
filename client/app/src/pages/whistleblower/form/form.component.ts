@@ -30,6 +30,7 @@ export class FormComponent implements OnInit {
   readonly fileUploadUrl = input.required<string>();
   readonly notifyFileUpload = output<any>();
   readonly fieldEntry = input("");
+  readonly depth = input(1);
 
   fields: Children[];
   stepId: string;

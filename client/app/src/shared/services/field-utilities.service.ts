@@ -51,6 +51,16 @@ export class FieldUtilitiesService {
     return "col-md-" + ((row_length > 12) ? 1 : (12 / row_length));
   }
 
+  getQuestionClass(field: any, depth: number) {
+    const classes = ["question", "--type-" + field.type, "--depth-" + depth];
+
+    if (field.css_class) {
+      classes.push(field.css_class);
+    }
+
+    return classes.join(" ");
+  }
+
   findField(answers_obj: any, field_id: any): any {
     let r;
 

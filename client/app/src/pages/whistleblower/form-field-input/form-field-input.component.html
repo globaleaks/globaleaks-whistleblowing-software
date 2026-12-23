@@ -3,7 +3,7 @@
     @switch (field().template_id) {
       @case ('whistleblower_identity') {
         <div>
-          <src-whistleblower-identity-field (notifyFileUpload)="notifyFileUpload.emit($event)" [fileUploadUrl]="fileUploadUrl()" [uploads]="uploads()" [index]="index()" [step]="rows" [entry]="entry()" [fields]="fields()" [answers]="answers()" [displayErrors]="displayErrors()" [submission]="submission()" [field]="field()"></src-whistleblower-identity-field>
+          <src-whistleblower-identity-field (notifyFileUpload)="notifyFileUpload.emit($event)" [fileUploadUrl]="fileUploadUrl()" [uploads]="uploads()" [index]="index()" [step]="rows" [entry]="entry()" [fields]="fields()" [answers]="answers()" [displayErrors]="displayErrors()" [submission]="submission()" [depth]="depth()" [field]="field()"></src-whistleblower-identity-field>
         </div>
       }
       @default {
@@ -143,7 +143,7 @@
                       </div>
                     }
                   }
-                <src-form (notifyFileUpload)="notifyFileUpload.emit($event)" [fileUploadUrl] = fileUploadUrl() [fieldEntry]="fieldEntry()" [displayErrors]="displayErrors()" [entry]="entry()" [answers]="answers()" [step]="rows" [submission]="submission()" [index]="index()" [uploads]="uploads()"></src-form>
+                <src-form (notifyFileUpload)="notifyFileUpload.emit($event)" [fileUploadUrl] = fileUploadUrl() [fieldEntry]="fieldEntry()" [displayErrors]="displayErrors()" [entry]="entry()" [answers]="answers()" [step]="rows" [submission]="submission()" [index]="index()" [uploads]="uploads()" [depth]="depth() + 1"></src-form>
               </div>
             }
             @default {

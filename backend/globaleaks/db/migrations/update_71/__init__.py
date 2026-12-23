@@ -25,6 +25,8 @@ them, feature by feature:
   their defaults.
 - Question types: the questions of the types email and number, that no client
   ever rendered, become inputboxes validated as an email address or a number.
+- Custom CSS classes of the questions: the new column takes its default, no
+  class.
 - Keys of the reports: the key of a report is kept encrypted, beside the
   copies of the whistleblower and of the recipients, to the escrow keys of the
   root site and of its site and to the statistical key of its site; the
@@ -57,7 +59,7 @@ from globaleaks.handlers.auditlog import db_encrypt_clear_logs
 from globaleaks.handlers.user.keys import db_create_site_keys
 from globaleaks.models import Model, admin_permissions
 from globaleaks.models.config import ConfigFactory, db_set_config_variable, get_default
-from globaleaks.models.enums import EnumStateFile, EnumUserRole, EnumVisibility
+from globaleaks.models.enums import EnumFieldInstance, EnumStateFile, EnumUserRole, EnumVisibility
 from globaleaks.models.properties import *
 from globaleaks.utils.utility import datetime_never, datetime_now, datetime_null
 
@@ -196,6 +198,30 @@ class Context_v_70(Model):
     additional_questionnaire_id = Column(UnicodeText(36), index=True)
     hidden = Column(Boolean, default=False, nullable=False)
     order = Column(Integer, default=0, nullable=False)
+
+
+class Field_v_70(Model):
+    __tablename__ = 'field'
+
+    id = Column(UnicodeText(128), primary_key=True, default=uuid4)
+    tid = Column(Integer, default=1, nullable=False)
+    x = Column(Integer, default=0, nullable=False)
+    y = Column(Integer, default=0, nullable=False)
+    width = Column(Integer, default=0, nullable=False)
+    label = Column(JSON, default=dict, nullable=False)
+    description = Column(JSON, default=dict, nullable=False)
+    hint = Column(JSON, default=dict, nullable=False)
+    placeholder = Column(JSON, default=dict, nullable=False)
+    required = Column(Boolean, default=False, nullable=False)
+    multi_entry = Column(Boolean, default=False, nullable=False)
+    triggered_by_score = Column(Integer, default=0, nullable=False)
+    step_id = Column(UnicodeText(36), index=True)
+    fieldgroup_id = Column(UnicodeText(128), index=True)
+    type = Column(UnicodeText, default='inputbox', nullable=False)
+    instance = Column(Enum(EnumFieldInstance), default='instance', nullable=False)
+    template_id = Column(UnicodeText(128), index=True)
+    template_override_id = Column(UnicodeText(128), index=True)
+    statistical = Column(Boolean, default=False, nullable=False)
 
 
 class InternalTip_v_70(Model):

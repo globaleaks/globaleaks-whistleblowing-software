@@ -403,6 +403,7 @@ def get_dummy_field(type='checkbox'):
         'multi_entry': False,
         'required': False,
         'statistical': False,
+        'css_class': '',
         'attrs': {},
         'options': get_dummy_fieldoption_list(),
         'children': [],

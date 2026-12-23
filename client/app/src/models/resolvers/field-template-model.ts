@@ -13,6 +13,7 @@ export interface Field {
   multi_entry: boolean;
   required: boolean;
   statistical: boolean;
+  css_class: string;
   attrs: Attrs;
   x: number;
   y: number;
@@ -41,6 +42,7 @@ export class fieldtemplatesResolverModel {
   multi_entry: boolean;
   required: boolean;
   statistical: boolean;
+  css_class: string;
   attrs: Attrs;
   x: number;
   y: number;

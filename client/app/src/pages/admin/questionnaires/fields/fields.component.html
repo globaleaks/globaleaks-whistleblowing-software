@@ -183,6 +183,10 @@
           </label>
           <input id="field-width-{{field().id}}" class="form-control" [(ngModel)]="field().width" type="number" min="0" max="12">
         </div>
+        <div class="form-group">
+          <label for="field-css-class-{{field().id}}">{{ 'CSS classes' | translate }}</label>
+          <input id="field-css-class-{{field().id}}" name="css_class" class="form-control" #cssClass="ngModel" [(ngModel)]="field().css_class" [pattern]="Constants.cssClassRegexp" [class.is-invalid]="cssClass.errors?.['pattern']" type="text" maxlength="255" />
+        </div>
         @if (field().template_id) {
           <div class="form-group">
             <label for="field-template-override-{{field().id}}">{{ 'Template override' | translate }}</label>

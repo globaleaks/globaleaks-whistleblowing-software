@@ -532,6 +532,9 @@ def db_create_field(session, tid, request, language):
     if request['instance'] != 'template' or request['type'] not in models.STATISTICAL_CHOICE_TYPES:
         request['statistical'] = False
 
+    if not re.match(requests.css_class_regexp, request.get('css_class') or ''):
+        raise errors.InputValidationError("Invalid CSS class")
+
     if not request.get('template_id'):
         # The fields of an imported questionnaire reach here without the
         # validation of the request format: a type the clients cannot render
@@ -664,7 +667,8 @@ def db_update_field(session, tid, field_id, request, language):
             'x': request['x'],
             'y': request['y'],
             'width': request['width'],
-            'required': request['required']
+            'required': request['required'],
+            'css_class': request['css_class']
         })
 
     return field
