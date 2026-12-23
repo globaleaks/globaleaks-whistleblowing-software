@@ -70,9 +70,9 @@ export class WbFilesComponent {
 
     if (redaction) {
       redactionData.id = redaction.id;
-      this.tipService.updateRedaction(redactionData, this.tipService.tip.id);
+      this.tipService.updateRedaction(redactionData, this.tipService.tip.id).subscribe();
     } else {
-      this.tipService.newRedaction(redactionData, this.tipService.tip.id);
+      this.tipService.newRedaction(redactionData, this.tipService.tip.id).subscribe();
     }
   }
 

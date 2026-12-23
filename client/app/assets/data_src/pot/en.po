@@ -78,6 +78,13 @@ msgstr "Administrators authorized to change user passwords:"
 msgid "Advanced"
 msgstr "Advanced"
 
+msgid ""
+"After the change the current key will be invalidated and a new key will be "
+"generated."
+msgstr ""
+"After the change the current key will be invalidated and a new key will be "
+"generated."
+
 msgid "All"
 msgstr "All"
 
@@ -213,6 +220,9 @@ msgstr "Certificate"
 
 msgid "Certificate Signing Request"
 msgstr "Certificate Signing Request"
+
+msgid "Change"
+msgstr "Change"
 
 msgid "Change status"
 msgstr "Change status"
@@ -2253,11 +2263,14 @@ msgstr "Copied to clipboard"
 msgid "Colors"
 msgstr "Colors"
 
-msgid "Update available"
-msgstr "Update available"
+msgid "The search on the contents of the reports is not available."
+msgstr "The search on the contents of the reports is not available."
 
-msgid "The report has been updated."
-msgstr "The report has been updated."
+msgid "Update available."
+msgstr "Update available."
+
+msgid "Refresh the page to see the new contents."
+msgstr "Refresh the page to see the new contents."
 
 msgid "The report has been updated since your last visit."
 msgstr "The report has been updated since your last visit."
@@ -2726,3 +2739,12 @@ msgstr "Role: {Role}"
 
 msgid "Password: {Password}"
 msgstr "Password: {Password}"
+
+msgid "Default"
+msgstr "Default"
+
+msgid "Multiple choice"
+msgstr "Multiple choice"
+
+msgid "Single choice"
+msgstr "Single choice"

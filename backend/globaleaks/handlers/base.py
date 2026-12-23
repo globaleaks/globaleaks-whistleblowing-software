@@ -8,16 +8,16 @@ import unicodedata
 from datetime import datetime
 from urllib.parse import quote
 
-from tempfile import NamedTemporaryFile
 
 from nacl.encoding import Base64Encoder
 from twisted.internet import abstract
-from twisted.internet.defer import DeferredLock
-from twisted.internet.threads import deferToThread
+from twisted.internet.defer import DeferredLock, inlineCallbacks
 from twisted.protocols.basic import FileSender
+from twisted.python.failure import Failure
 
 from globaleaks.utils.ip import get_ip_identity
-from globaleaks.orm import transact_sync
+from globaleaks import models
+from globaleaks.orm import transact
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.settings import Settings
@@ -27,7 +27,6 @@ from globaleaks.utils import dpop
 from globaleaks.utils.crypto import GCE, sha256
 from globaleaks.utils.ip import check_ip
 from globaleaks.utils.log import log
-from globaleaks.utils.pgp import PGPContext
 from globaleaks.utils.securetempfile import SecureTemporaryFile
 from globaleaks.utils.utility import datetime_now
 
@@ -100,7 +99,14 @@ def content_disposition_attachment(filename):
 
 
 def decode_utf16_string(string):
-    string = Base64Encoder.decode(string)
+    try:
+        string = Base64Encoder.decode(string)
+    except ValueError:
+        raise errors.InvalidAuthentication
+
+    if len(string) % 2:
+        raise errors.InvalidAuthentication
+
     uint8_array = [c for c in string]
     uint16_array = []
     for i in range(len(uint8_array)):
@@ -120,6 +126,7 @@ def serve_file(request, fo):
         fo.close()
 
     if request.finished:
+        fo.close()
         return None
 
     d = filesender.beginFileTransfer(fo, request)
@@ -154,24 +161,196 @@ def connection_check(tid, role, client_ip, client_using_tor):
         raise errors.InvalidAuthentication
 
 
-def db_confirmation_check(session, tid, user_id, secret):
+def db_confirmation_check(session, tid, user_id, secret, password=False, derived=None):
+    """
+    Verify the confirmation of an operation: the code of the two factor
+    authentication, if enabled and if the password is not required, otherwise
+    the password
+
+    :param derived: The key of a password of the previous kind derived before
+                    the transaction (see auth.legacy_calculate_key_and_hash)
+    :return: True if the credential verified is the strongest one of the user:
+             False for the password of a user having the two factor
+             authentication enabled
+    """
+    from globaleaks.handlers.auth import db_get_legacy_key_and_hash
+
     user = db_get_user(session, tid, user_id)
 
-    if user.two_factor_secret:
+    if user.two_factor_secret and not password:
         State.totp_verify(user.two_factor_secret, secret)
     else:
         if len(user.hash) == 64:
-            hash = sha256(Base64Encoder.decode(secret.encode())).decode()
+            try:
+                hash = sha256(Base64Encoder.decode(secret.encode())).decode()
+            except ValueError:
+                # Not a key derived from a password (e.g. a two factor authentication code)
+                raise errors.InvalidAuthentication
         else:
-            _, hash = GCE.calculate_key_and_hash(secret, user.salt)
+            _, hash = db_get_legacy_key_and_hash(derived, secret, user.salt)
 
         if not GCE.check_equality(hash, user.hash):
             raise errors.InvalidAuthentication
 
+    return not (password and user.two_factor_secret)
 
-@transact_sync
-def sync_confirmation_check(session, tid, user_id, secret):
-    return db_confirmation_check(session, tid, user_id, secret)
+
+@transact
+def confirmation_check(session, tid, user_id, secret, password=False, derived=None):
+    return db_confirmation_check(session, tid, user_id, secret, password, derived)
+
+
+@transact
+def get_confirmation_legacy_salt(session, tid, user_id, password=False):
+    """
+    Return the salt of the password of the previous kind a confirmation is
+    to be verified with, None if it is not
+    """
+    user = db_get_user(session, tid, user_id)
+
+    if (user.two_factor_secret and not password) or len(user.hash) == 64:
+        return None
+
+    return user.salt
+
+
+
+def open_tip_file(cc, wrapped_tip_prv_key, name, path, wrapped_files_prv_key=None):
+    """
+    Decrypt the name of a file of a report and open the file for decryption,
+    to be run in a thread: the key of a report is decapsulated with the hybrid KEM
+
+    :param cc: The private key of the user or of the whistleblower
+    :param wrapped_tip_prv_key: Its copy of the key of the report
+    :param wrapped_files_prv_key: Its copy of the key of the files of the
+                                  previous encryption models, if any
+    :return: A tuple (name, file object)
+    """
+    tip_prv_key = GCE.asymmetric_decrypt_b64(cc, wrapped_tip_prv_key)
+    name = GCE.content_decrypt_b64(tip_prv_key, name).decode()
+
+    try:
+        return name, GCE.streaming_encryption_open('DECRYPT', tip_prv_key, path)
+    except Exception:
+        if not wrapped_files_prv_key:
+            raise
+
+        files_prv_key = GCE.asymmetric_decrypt_b64(cc, wrapped_files_prv_key)
+        return name, GCE.streaming_encryption_open('DECRYPT', files_prv_key, path)
+
+
+def open_tip_file_and_metadata(cc, wrapped_tip_prv_key, name, size, path, wrapped_files_prv_key=None):
+    """
+    Decrypt the name and the size of a file of a report and open the file for decryption,
+    to be run in a thread (see open_tip_file)
+
+    :return: A tuple (key of the report, name, size, file object)
+    """
+    tip_prv_key = GCE.asymmetric_decrypt_b64(cc, wrapped_tip_prv_key)
+    name = GCE.content_decrypt_b64(tip_prv_key, name).decode()
+    if size:
+        size = int(GCE.content_decrypt_b64(tip_prv_key, str(size)).decode())
+
+    try:
+        return tip_prv_key, name, size, GCE.streaming_encryption_open('DECRYPT', tip_prv_key, path)
+    except Exception:
+        if not wrapped_files_prv_key:
+            raise
+
+        files_prv_key = GCE.asymmetric_decrypt_b64(cc, wrapped_files_prv_key)
+        return tip_prv_key, name, size, GCE.streaming_encryption_open('DECRYPT', files_prv_key, path)
+
+
+# The confirmations being verified, by the session counting them (see
+# BaseHandler.check_confirmation)
+confirmation_locks = {}
+
+
+# The attempts of with_tip_key
+TIP_KEY_ATTEMPTS = 5
+
+
+class TipKeyChanged(Exception):
+    """
+    The copy of the key of a report read under the write lock is not the
+    one decrypted before the transaction (e.g. upgraded meanwhile)
+    """
+
+
+def db_tip_key(tip_keys, copy):
+    """
+    Return the key of a report from the copy read under the write lock,
+    decrypted before the transaction (see with_tip_key)
+
+    :param tip_keys: The copies decrypted, {copy: key}, None without a user key
+    """
+    if tip_keys is None or not copy:
+        return None
+
+    if copy not in tip_keys:
+        raise TipKeyChanged
+
+    return tip_keys[copy]
+
+
+@transact
+def get_tip_key(session, tid, role, user_id, object_id, cc):
+    """
+    Return the copy of the key of a report held by a user, and the key: a
+    whistleblower holds the one of its report, a recipient the one of its
+    tip of the report object_id, a custodian the one of the identity access
+    request object_id.
+
+    The copy is decrypted after the query, in the thread of the transaction:
+    a transaction only reading holds no lock once its query has returned
+    (pysqlite begins a transaction only at the first write statement)
+
+    :return: A tuple (copy, key), ('', None) without a copy
+    """
+    if role == 'whistleblower':
+        ret = session.query(models.InternalTip.crypto_tip_prv_key) \
+                     .filter(models.InternalTip.id == user_id,
+                             models.InternalTip.tid == tid).one_or_none()
+    elif role == 'custodian':
+        ret = session.query(models.IdentityAccessRequestCustodian.crypto_tip_prv_key) \
+                     .filter(models.IdentityAccessRequestCustodian.identityaccessrequest_id == object_id,
+                             models.IdentityAccessRequestCustodian.custodian_id == user_id).one_or_none()
+    else:
+        ret = session.query(models.ReceiverTip.crypto_tip_prv_key) \
+                     .filter(models.ReceiverTip.internaltip_id == object_id,
+                             models.ReceiverTip.receiver_id == user_id).one_or_none()
+
+    copy = ret[0] if ret else ''
+
+    return copy, GCE.unwrap_key(cc, copy)
+
+
+@inlineCallbacks
+def with_tip_key(tid, role, user_id, object_id, cc, function, *args):
+    """
+    Perform a transaction writing the content of a report with the key of
+    the report, decrypted before from the copy held by a user (see
+    get_tip_key): the hybrid decapsulation (about 2 ms) is never performed
+    under the write lock. While the copy read by the transaction
+    under the write lock is not the one decrypted (e.g. upgraded meanwhile)
+    the transaction is aborted and the copy is read and decrypted again.
+
+    :param cc: The private key of the user
+    :param function: The transaction, receiving the copies decrypted as tip_keys (see db_tip_key)
+    """
+    for _ in range(TIP_KEY_ATTEMPTS):
+        tip_keys = None
+        if cc:
+            copy, key = yield get_tip_key(tid, role, user_id, object_id, cc)
+            tip_keys = {copy: key} if copy else {}
+
+        try:
+            return (yield function(*args, tip_keys=tip_keys))
+        except TipKeyChanged:
+            pass
+
+    # Not expected: a copy changes only at the upgrades of the keys
+    raise errors.ForbiddenOperation
 
 
 class BaseHandler:
@@ -179,6 +358,16 @@ class BaseHandler:
     handler_exec_time_threshold = 120
     cache_resource = False
     invalidate_cache = False
+
+    # For the handlers changing only data of their own tenant (e.g. the
+    # preferences of a user): on the root tenant the cache of the other
+    # tenants, that depends on its configuration only, is then kept
+    invalidate_cache_of_tenant_only = False
+
+    # Set by the handlers of the root tenant changing another tenant (e.g.
+    # creating it): the tenant refreshed is then that one alone, in place of
+    # the root one and all the others with it
+    invalidate_cache_tid = None
     root_tenant_only = False
     root_tenant_or_management_only = False
     # The permission required to reach the handler, reads included; None leaves it to the role
@@ -247,7 +436,12 @@ class BaseHandler:
         # Check session header
         session_id = self.request.headers.get(b'x-session')
         if session_id:
-            self.session_id_cleartext = session_id.decode()
+            try:
+                self.session_id_cleartext = session_id.decode()
+            except UnicodeDecodeError:
+                # Not the id of any session
+                return
+
             session = Sessions.get(self.session_id_cleartext)
             self.session_from_token = False
 
@@ -440,27 +634,93 @@ class BaseHandler:
         if not os.path.exists(filepath) or not os.path.isfile(filepath):
             raise errors.ResourceNotFound
 
-    def check_confirmation(self):
+    @inlineCallbacks
+    def check_confirmation(self, password=False):
+        """
+        Verify the confirmation of an operation, in a thread as every other
+        transaction: on the reactor the query, and the key derivation of the
+        passwords of the previous kind, would hold every other request
+        """
+        from globaleaks.handlers.auth import legacy_calculate_key_and_hash
+
         user_id = self.session.user_id
 
-        secret = decode_utf16_string(self.request.headers.get(b'x-confirmation', b''))
+        @inlineCallbacks
+        def verify():
+            # A malformed confirmation fails as a wrong one
+            secret = decode_utf16_string(self.request.headers.get(b'x-confirmation', b''))
+
+            # The derivation of a password of the previous kind takes the
+            # thread of the derivations, as the ones of the logins, and not
+            # one of the transactions
+            salt = yield get_confirmation_legacy_salt(self.session.user_tid, user_id, password)
+            derived = yield legacy_calculate_key_and_hash(secret, salt)
+            strongest = yield confirmation_check(self.session.user_tid, user_id, secret, password, derived)
+
+            # The password does not restore the budget of a user having the two
+            # factor authentication enabled: who knows it would alternate it
+            # with the codes, trying them without a limit
+            if strongest:
+                self.budget_session().properties.pop('confirmation_failures', None)
+
+        yield self.verify_within_budget(verify)
+
+    @inlineCallbacks
+    def verify_within_budget(self, verify):
+        """
+        Perform a verification of the credentials of the user of the session,
+        counting its failures
+
+        :param verify: A function raising InvalidAuthentication or
+                       InvalidTwoFactorAuthCode on a wrong credential
+        :return: The result of the function
+        """
+        # The credentials of a session are verified one at a time: verified
+        # at once, each would be counted only once verified, and a row of them
+        # sent together would all be verified beyond the budget
+        holder = self.budget_session()
+        lock = confirmation_locks.setdefault(holder.id, DeferredLock())
+        yield lock.acquire()
 
         try:
-            sync_confirmation_check(self.session.user_tid, user_id, secret)
-        except (errors.InvalidAuthentication, errors.InvalidTwoFactorAuthCode):
-            # Count consecutive failed confirmations and drop the session once
-            # the budget is exhausted: this prevents a session-holding attacker
-            # from brute forcing the six-digit TOTP or the password used to
-            # authorize sensitive operations (e.g. disable_2fa, get_recovery_key).
-            failures = self.session.properties.get('confirmation_failures', 0) + 1
-            if failures >= 5:
-                Sessions.revoke(self.session.tid, self.session.user_id)
-            else:
-                self.session.properties['confirmation_failures'] = failures
+            # The confirmations verified meanwhile may have exhausted the
+            # budget and ended the session
+            if self.session.id not in Sessions:
+                raise errors.InvalidAuthentication
 
-            raise
+            try:
+                ret = yield verify()
+            except (errors.InvalidAuthentication, errors.InvalidTwoFactorAuthCode):
+                # Count consecutive failures and drop the session once
+                # the budget is exhausted: this prevents a session-holding attacker
+                # from brute forcing the six-digit TOTP or the password used to
+                # authorize sensitive operations (e.g. disable_2fa, get_recovery_key).
+                # Counted on the session the user logged in with, as the sessions
+                # opened from it on the other tenants (see Session.parent) are
+                # opened again with a new budget
+                failures = holder.properties.get('confirmation_failures', 0) + 1
+                if failures >= 5:
+                    # Also the session this one has been opened from (see
+                    # Session.parent), which would open new ones with a new budget
+                    Sessions.revoke(self.session.user_tid, self.session.user_id)
+                    Sessions.revoke(self.session.tid, self.session.user_id)
+                else:
+                    holder.properties['confirmation_failures'] = failures
 
-        self.session.properties.pop('confirmation_failures', None)
+                raise
+
+            return ret
+        finally:
+            lock.release()
+            if not lock.locked and not lock.waiting:
+                confirmation_locks.pop(holder.id, None)
+
+    def budget_session(self):
+        """
+        Return the session counting the failed confirmations of the session of the request
+        """
+        parent = dict.get(Sessions, self.session.parent) if self.session.parent else None
+        return parent if parent is not None else self.session
 
     def open_file(self, filepath):
         self.check_file_presence(filepath)
@@ -489,25 +749,10 @@ class BaseHandler:
 
         return serve_file(self.request, fp)
 
-    def write_file_as_download(self, filename, fp, pgp_key=''):
+    def write_file_as_download(self, filename, fp):
         if isinstance(fp, str):
             fp = self.open_file(fp)
 
-        if pgp_key:
-            filename += '.pgp'
-            _fp = fp
-            out = NamedTemporaryFile()  # noqa: SIM115 - handle is returned to serve_file for streaming
-            # PGP encryption of a whole file is CPU-heavy; run it off the
-            # reactor thread so large downloads/exports cannot stall the
-            # single-threaded event loop. The response is served once the
-            # encryption completes.
-            d = deferToThread(PGPContext(pgp_key).encrypt_file, _fp, out.name)
-            d.addCallback(lambda _: self._serve_download(filename, out))
-            return d
-
-        return self._serve_download(filename, fp)
-
-    def _serve_download(self, filename, fp):
         self.request.setHeader(b'Content-Type', 'application/octet-stream')
         self.request.setHeader(b'Content-Disposition',
                                content_disposition_attachment(filename))
@@ -515,11 +760,10 @@ class BaseHandler:
         return serve_file(self.request, fp)
 
     def serialize_download(self, fn, *args):
-        # Serialize CPU-heavy downloads per user (report exports and PGP-wrapped
-        # attachment downloads): a user runs at most one at a time and the rest
-        # queue rather than being rejected, so a single user cannot multiply the
-        # decrypt/compress/encrypt cost. The lock is dropped once idle so
-        # download_locks stays bounded.
+        # Serialize the exports of the reports per user: a user runs at most one
+        # at a time and the rest queue rather than being rejected, so a single
+        # user cannot multiply the decrypt/compress cost. The lock is dropped
+        # once idle so download_locks stays bounded.
         key = self.session.user_id
         lock = self.state.download_locks.get(key)
         if lock is None:
@@ -557,7 +801,32 @@ class BaseHandler:
         if total_file_size < 0 or not file_id or not 1 <= chunk_number <= total_chunks:
             raise errors.InputValidationError
 
-        if file_id not in self.state.TempUploadFiles:
+        # A file is uploaded once by a session, as a report is submitted once
+        # (see db_create_submission): the client sends a file again with the
+        # identifier it gave it when the response to its last chunk was lost,
+        # and the file may be already attached and its temporary copy consumed
+        # (see the delivery job). Its chunks are acknowledged as received, so
+        # that the file is not attached twice nor sent again in full.
+        if self.session and file_id in self.session.uploaded_files:
+            return
+
+        # The upload belongs to the session, and to the tenant, that started
+        # it: the identifier is chosen by the client, and the chunks of
+        # another session would be added to its file or attach it elsewhere
+        owner = (self.request.tid, self.session.id if self.session else None)
+
+        # (read without renewing its expiration, for a chunk to be refused)
+        f = dict.get(self.state.TempUploadFiles, file_id)
+        if f is not None and getattr(f, 'owner', None) != owner:
+            raise errors.ResourceNotFound
+
+        if f is None:
+            # An upload starts from its first chunk: any other one belongs to
+            # an upload whose file has expired, and acknowledged would let the
+            # client complete an upload of which nothing is kept
+            if chunk_number != 1:
+                raise errors.ResourceNotFound
+
             if self.session and self.session.role == 'whistleblower':
                 user_id = self.session.user_id.encode()
                 block = State.RateLimit.check(b"attachments_per_hour_per_report:" + user_id,
@@ -566,23 +835,24 @@ class BaseHandler:
                 if block:
                     raise errors.ForbiddenOperation()
 
-            self.state.TempUploadFiles[file_id] = SecureTemporaryFile(Settings.tmp_path)
+            f = SecureTemporaryFile(Settings.tmp_path)
+            f.owner = owner
             # The digests are accumulated on the cleartext chunks as they
             # arrive: the temporary file on disk is encrypted with an ephemeral
             # key, so hashing it afterwards would attest the ciphertext of a
             # key that dies with the process rather than the evidence itself.
-            self.state.TempUploadFiles[file_id].hash_sha256_ctx = hashlib.sha256()
-            self.state.TempUploadFiles[file_id].hash_sha512_ctx = hashlib.sha512()
+            f.hash_sha256_ctx = hashlib.sha256()
+            f.hash_sha512_ctx = hashlib.sha512()
+            self.state.TempUploadFiles[file_id] = f
 
-        f = self.state.TempUploadFiles[file_id]
+        # The file expires when no chunk is received for the timeout, however long the upload lasts
+        self.state.TempUploadFiles.reset_timeout(f)
 
         max_file_size = self.state.tenants[self.request.tid].cache.maximum_filesize
         max_file_size_bytes = max_file_size * 1024 * 1024
 
         chunk_size = len(self.request.args[b'file'][0])
-        if (chunk_size > max_file_size_bytes or
-            total_file_size > max_file_size_bytes or
-            f.size + chunk_size > max_file_size_bytes):
+        if chunk_size > max_file_size_bytes or total_file_size > max_file_size_bytes:
             log.err("File upload request rejected: file too big", tid=self.request.tid)
             raise errors.FileTooBig(max_file_size)
 
@@ -595,16 +865,40 @@ class BaseHandler:
             # keystream, while re-finalizing the last chunk would attach the file twice.
             # process_file_upload runs synchronously on the reactor thread, so this
             # check-and-write needs no lock.
-            if chunk_number != f.written_chunks + 1:
-                return
+            #
+            # The file is finalized again only when its finalization has
+            # failed, at the re-send of its last chunk: acknowledged as the
+            # others, the file would be shown as uploaded and be attached to nothing.
+            # Nothing is added to a file being finalized or already finalized.
+            #
+            # The last chunk of a file still being finalized is not
+            # acknowledged: the finalization may fail, and the file be
+            # attached to nothing while shown as uploaded. Refused, it is sent
+            # again by the client, and acknowledged or finalized again.
+            if f.finalization is not None:
+                if f.finalization == 'running' and chunk_number == total_chunks:
+                    raise errors.ForbiddenOperation
 
-            f.write(self.request.args[b'file'][0])
-            f.hash_sha256_ctx.update(self.request.args[b'file'][0])
-            f.hash_sha512_ctx.update(self.request.args[b'file'][0])
-            f.written_chunks += 1
+                return None
+
+            if chunk_number == f.written_chunks + 1:
+                # Checked on the chunks written: a chunk sent again is
+                # already counted in the size of the file
+                if f.size + chunk_size > max_file_size_bytes:
+                    log.err("File upload request rejected: file too big", tid=self.request.tid)
+                    raise errors.FileTooBig(max_file_size)
+
+                f.write(self.request.args[b'file'][0])
+                f.hash_sha256_ctx.update(self.request.args[b'file'][0])
+                f.hash_sha512_ctx.update(self.request.args[b'file'][0])
+                f.written_chunks += 1
+            elif chunk_number != f.written_chunks:
+                return None
 
             if chunk_number != total_chunks:
                 return
+
+            f.finalization = 'running'
 
         filename = sanitize_filename(filename)
         mime_type, _ = mimetypes.guess_type(filename)
@@ -627,6 +921,17 @@ class BaseHandler:
             'hash_sha256': sha256_digest,
             'hash_sha512': sha512_digest
         }
+
+    def conclude_file_upload(self, result):
+        """
+        Record the outcome of the handling of the uploaded file (see process_file_upload)
+        """
+        self.uploaded_file['body'].finalization = None if isinstance(result, Failure) else 'done'
+
+        if self.session and not isinstance(result, Failure):
+            self.session.uploaded_files.add(self.uploaded_file['id'])
+
+        return result
 
     def write_upload_plaintext_to_disk(self, destination):
         """

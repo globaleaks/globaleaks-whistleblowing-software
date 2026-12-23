@@ -35,12 +35,6 @@
     }
     <div class="form-group">
       <label>
-        <input class="form-check-input" name="node.dataModel.pgp" [(ngModel)]="nodeResolver.dataModel.pgp" srcHeldByProfile="pgp" type="checkbox" />
-        <span>{{ 'Enable PGP' | translate }}</span>
-      </label>
-    </div>
-    <div class="form-group">
-      <label>
         <input class="form-check-input" name="node.dataModel.simplified_login" [(ngModel)]="nodeResolver.dataModel.simplified_login" srcHeldByProfile="simplified_login" type="checkbox"/>
         <span>{{ 'Enable simplified login' | translate }}</span>
       </label>
@@ -56,12 +50,6 @@
       <div>
         <textarea id="contexts-clarification" name="node.dataModel.contexts_clarification" class="form-control" [(ngModel)]="nodeResolver.dataModel.contexts_clarification" srcHeldByProfile="contexts_clarification"></textarea>
       </div>
-    </div>
-    <div class="form-group">
-      <label>
-        <input class="form-check-input" [(ngModel)]="nodeResolver.dataModel.show_contexts_in_alphabetical_order" srcHeldByProfile="show_contexts_in_alphabetical_order" type="checkbox" />
-        <span>{{ 'Show channels in alphabetical order' | translate }}</span>
-      </label>
     </div>
     <div class="form-group">
       <label for="maximum-filesize">

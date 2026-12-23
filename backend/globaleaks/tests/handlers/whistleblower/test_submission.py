@@ -1,17 +1,18 @@
+import sqlite3
+import threading
 from types import SimpleNamespace
 
-from nacl.encoding import Base64Encoder
-from nacl.public import PrivateKey
 from twisted.internet.defer import inlineCallbacks
 from twisted.trial import unittest
 
-from globaleaks import models
+from globaleaks import models, orm
 from globaleaks.handlers import auth
 from globaleaks.handlers.whistleblower import submission, wbtip
 from globaleaks.jobs import delivery
 from globaleaks.orm import transact
 from globaleaks.rest import errors
 from globaleaks.models.config import db_set_config_variable
+from globaleaks.settings import Settings
 from globaleaks.tests import helpers
 from globaleaks.transactions import db_escrow_key
 from globaleaks.utils.crypto import GCE
@@ -44,8 +45,7 @@ def escrow_on_secondary_site(session, escrow_pub_key, prv_key):
 
 
 def escrowed_public_key(escrow_prv_key, copy):
-    prv_key = GCE.asymmetric_decrypt(escrow_prv_key, Base64Encoder.decode(copy))
-    return PrivateKey(prv_key, Base64Encoder).public_key.encode(Base64Encoder)
+    return GCE.get_public_key(GCE.asymmetric_decrypt_b64(escrow_prv_key, copy))
 
 
 @transact
@@ -755,6 +755,77 @@ class TestSubmission(helpers.TestHandlerWithPopulatedDB):
     files_created = 6
 
     @inlineCallbacks
+    def test_report_created_meanwhile_by_another_submission(self):
+        """
+        The reports created at the same time are serialized: each one takes
+        the progressive following the one of the report created before it
+        """
+        done = []
+
+        def db_write_lock(session):
+            if not done:
+                done.append(True)
+
+                # Another report is created after this one has been validated
+                connection = sqlite3.connect(Settings.db_file_path)
+                connection.execute("UPDATE config SET value = value + 1 WHERE tid = 1 AND var_name = 'counter_submissions'")
+                connection.commit()
+                connection.close()
+
+            orm.db_write_lock(session)
+
+        self.patch(submission, 'db_write_lock', db_write_lock)
+
+        counter = yield orm.tw(models.config.db_get_config_variable, 1, 'counter_submissions')
+
+        yield self.create_submission(None)
+
+        self.assertTrue(done)
+        self.assertEqual((yield orm.tw(models.config.db_get_config_variable, 1, 'counter_submissions')), counter + 2)
+
+        @transact
+        def get_progressives(session):
+            return [x[0] for x in session.query(models.InternalTip.progressive).filter(models.InternalTip.tid == 1)]
+
+        self.assertIn(counter + 2, (yield get_progressives()))
+
+    @inlineCallbacks
+    def test_a_submission_sent_again_while_the_first_is_running_creates_no_other_report(self):
+        """
+        The report of the first request, still running, is created while the
+        repeated one waits for the lock: checked only before the lock, a
+        second report was created
+        """
+        self.submission_desc = yield self.get_dummy_submission(self.dummy_context['id'])
+        handler = self.request(self.submission_desc, role='whistleblower')
+        yield handler.post()
+        report_id = handler.session.user_id
+
+        @transact
+        def count_reports(session):
+            return session.query(models.InternalTip).filter(models.InternalTip.tid == 1).count()
+
+        count = yield count_reports()
+
+        # The repeated request does not see the report before the lock
+        done = []
+        db_is_submitted = submission.db_is_submitted
+
+        def is_submitted(*args):
+            done.append(True)
+            return len(done) > 1 and db_is_submitted(*args)
+
+        self.patch(submission, 'db_is_submitted', is_submitted)
+
+        again = self.request(self.submission_desc, role='whistleblower')
+        again.session = handler.session
+        yield again.post()
+
+        self.assertEqual(done, [True, True])
+        self.assertEqual((yield count_reports()), count)
+        self.assertEqual(handler.session.user_id, report_id)
+
+    @inlineCallbacks
     def create_submission(self, request):
         self.submission_desc = yield self.get_dummy_submission(self.dummy_context['id'])
         handler = self.request(self.submission_desc, role='whistleblower')
@@ -766,6 +837,29 @@ class TestSubmission(helpers.TestHandlerWithPopulatedDB):
         handler = self.request(self.submission_desc, role='whistleblower')
         self.emulate_file_upload(handler.session, 3)
         yield handler.post()
+
+    @inlineCallbacks
+    def test_a_submission_sent_again_by_the_same_session_creates_no_other_report(self):
+        # The client lost the response to the submission and sends it again,
+        # with the same receipt: refused by the uniqueness of the receipt, it
+        # failed and the whistleblower was left without knowing of the report
+        self.submission_desc = yield self.get_dummy_submission(self.dummy_context['id'])
+        handler = self.request(self.submission_desc, role='whistleblower')
+        yield handler.post()
+        report_id = handler.session.user_id
+
+        @transact
+        def count_reports(session):
+            return session.query(models.InternalTip).filter(models.InternalTip.tid == 1).count()
+
+        count = yield count_reports()
+
+        again = self.request(self.submission_desc, role='whistleblower')
+        again.session = handler.session
+        yield again.post()
+
+        self.assertEqual(handler.session.user_id, report_id)
+        self.assertEqual((yield count_reports()), count)
 
     @inlineCallbacks
     def test_create_submission_with_no_recipients(self):
@@ -982,3 +1076,29 @@ class TestSubmission(helpers.TestHandlerWithPopulatedDB):
 class TestSubmissionServersideHashing(TestSubmission):
     clientside_hashing = False
     wb_legacy_receipt_seed = True
+
+    @inlineCallbacks
+    def test_the_key_of_the_receipt_is_derived_on_the_thread_of_the_derivations(self):
+        # On the threads of the transactions a row of submissions would hold them all
+        threads = []
+        derive_key = GCE.derive_key
+
+        def record(password, salt):
+            threads.append(threading.current_thread().name)
+            return derive_key(password, salt)
+
+        self.patch(GCE, 'derive_key', staticmethod(record))
+
+        self.submission_desc = yield self.get_dummy_submission(self.dummy_context['id'])
+        self.submission_desc['receipt'] = '1234123412341234'
+        yield self.request(self.submission_desc, role='whistleblower').post()
+        self.assertTrue(threads)
+        self.assertTrue(all('legacy_kdf' in x for x in threads), threads)
+
+        # Beyond the derivations pending the submission waits for its turn,
+        # not to be lost to the logins of others
+        self.patch(auth, 'legacy_kdf_pending', auth.LEGACY_KDF_MAX_PENDING)
+        self.submission_desc = yield self.get_dummy_submission(self.dummy_context['id'])
+        self.submission_desc['receipt'] = '1234123412341235'
+        yield self.request(self.submission_desc, role='whistleblower').post()
+        self.assertEqual(auth.legacy_kdf_pending, auth.LEGACY_KDF_MAX_PENDING)

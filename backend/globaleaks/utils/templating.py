@@ -7,7 +7,6 @@ from datetime import datetime, timedelta
 
 from globaleaks import __version__
 from globaleaks.rest import errors
-from globaleaks.utils.pgp import PGPContext
 from globaleaks.utils.sock import is_ip_address
 from globaleaks.utils.utility import \
     datetime_to_pretty_str, \
@@ -61,14 +60,6 @@ exchange_keywords = [
 expiration_summary_keywords = [
     '{ExpiringSubmissionCount}',
     '{EarliestExpirationDate}'
-]
-
-admin_pgp_alert_keywords = [
-    '{PGPKeyInfoList}'
-]
-
-user_pgp_alert_keywords = [
-    '{PGPKeyInfo}'
 ]
 
 admin_anomaly_keywords = [
@@ -489,32 +480,6 @@ class ExpirationSummaryKeyword(UserNodeKeyword):
         return '/#/recipient/reports'
 
 
-class AdminPGPAlertKeyword(UserNodeKeyword):
-    keyword_list = UserNodeKeyword.keyword_list + admin_pgp_alert_keywords
-    data_keys = UserNodeKeyword.data_keys + ['users']
-
-    def pgp_key_info_list(self):
-        ret = ''
-        for r in self.data['users']:
-            fingerprint = r['pgp_key_fingerprint']
-            key = fingerprint[:7] if fingerprint is not None else ''
-
-            ret += '\t{}, {} ({})\n'.format(r['name'],
-                                        key,
-                                        datetime_to_day_str(r['pgp_key_expiration']))
-        return ret
-
-
-class PGPAlertKeyword(UserNodeKeyword):
-    keyword_list = UserNodeKeyword.keyword_list + user_pgp_alert_keywords
-
-    def pgp_key_info(self):
-        fingerprint = self.data['user']['pgp_key_fingerprint']
-        key = fingerprint[:7] if fingerprint is not None else ''
-
-        return '\t0x{} ({})'.format(key, datetime_to_day_str(self.data['user']['pgp_key_expiration']))
-
-
 class AnomalyKeyword(UserNodeKeyword):
     keyword_list = UserNodeKeyword.keyword_list + admin_anomaly_keywords
     data_keys = UserNodeKeyword.data_keys + ['alert']
@@ -758,8 +723,6 @@ supported_template_types = {
     'communication': ExchangeKeyword,
     'tip_expiration_summary': ExpirationSummaryKeyword,
     'unread_tips': UserNodeKeyword,
-    'pgp_alert': PGPAlertKeyword,
-    'admin_pgp_alert': AdminPGPAlertKeyword,
     'export_template': TipKeyword,
     'export_comment': ExportMessageKeyword,
     'admin_anomaly': AnomalyKeyword,
@@ -827,13 +790,5 @@ class Templating:
 
         subject = self.format_template(subject_template, data)
         body = self.format_template(body_template, data)
-
-        if 'user' in data and data['user']['pgp_key_public']:
-            try:
-                body = PGPContext(data['user']['pgp_key_public']).encrypt_message(body)
-            except Exception:
-                # Security: if PGP encryption fails for ANY reason, drop the body.
-                # Falling back to plaintext would defeat the recipient's PGP key.
-                body = ""
 
         return subject, body

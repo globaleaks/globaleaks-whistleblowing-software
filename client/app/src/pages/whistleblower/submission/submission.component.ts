@@ -43,6 +43,7 @@ export class SubmissionComponent implements OnInit {
   protected whistleblowerSubmissionService = inject(WhistleblowerSubmissionService);
   private readonly titleService = inject(TitleService);
   private readonly router = inject(Router);
+  private receipt?: string;
   private readonly appConfigService = inject(AppConfigService);
   private readonly modalService = inject(NgbModal);
   private readonly whistleblowerLoginResolver = inject(WhistleblowerLoginResolver);
@@ -67,7 +68,6 @@ export class SubmissionComponent implements OnInit {
   done: boolean;
   uploads: Record<string, any> = {};
   questionnaire: Questionnaire;
-  contextsOrderPredicate: string = this.appDataService.public.node.show_contexts_in_alphabetical_order ? "name" : "order";
   selectable_contexts: Context[];
   show_steps_navigation_bar = false;
   receivedData: Flow[];
@@ -314,21 +314,38 @@ export class SubmissionComponent implements OnInit {
 
       clearInterval(intervalId);
 
+      // A file whose upload failed would be missing from the report: give the form
+      // back to the user, that can upload the file again or remove it and then submit.
+      if (this.utilsService.hasFailedUploads(this.uploads)) {
+        this.done = false;
+        this.renderScheduler.schedule();
+        return;
+      }
+
       void this.finalizeSubmission();
     }, 1000);
   }
 
   private async finalizeSubmission() {
-    const receipt = this.cryptoService.generateReceipt();
+    // The receipt is generated once: a submission sent again after a failure
+    // may be the one already received by the server, whose receipt is this
+    this.receipt ??= this.cryptoService.generateReceipt();
+    const receipt = this.receipt;
 
-    const res = await firstValueFrom(this.httpService.requestAuthType(JSON.stringify({'username': "" /* whistleblower */ })));
+    try {
+      const res = await firstValueFrom(this.httpService.requestAuthType(JSON.stringify({'username': "" /* whistleblower */ })));
 
-    if (res.type == 'key') {
-      this.appDataService.updateShowLoadingPanel(true);
-      this.submission.submission.receipt = await this.cryptoService.hashArgon2(receipt, res.salt);
+      if (res.type == 'key') {
+        this.appDataService.updateShowLoadingPanel(true);
+        this.submission.submission.receipt = await this.cryptoService.hashArgon2(receipt, res.salt);
+        this.appDataService.updateShowLoadingPanel(false);
+      } else {
+        this.submission.submission.receipt = receipt;
+      }
+    } catch {
       this.appDataService.updateShowLoadingPanel(false);
-    } else {
-      this.submission.submission.receipt = receipt;
+      this.submissionFailed();
+      return;
     }
 
     const session = this.authenticationService.session;
@@ -340,8 +357,19 @@ export class SubmissionComponent implements OnInit {
       next: () => {
         void this.router.navigate(["/"]);
         this.titleService.setPage("receiptpage");
+      },
+      error: () => {
+        this.submissionFailed();
       }
     });
+  }
+
+  // A failed submission gives the form back to the user with its answers and its
+  // files in place: left as done its button stayed disabled and the only way out
+  // was to reload the page losing everything.
+  private submissionFailed() {
+    this.done = false;
+    this.renderScheduler.schedule();
   }
 
   runValidation() {

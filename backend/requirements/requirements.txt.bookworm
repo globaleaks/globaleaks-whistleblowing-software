@@ -498,10 +498,6 @@ pyrfc3339==2.1.0 \
     --hash=sha256:560f3f972e339f579513fe1396974352fd575ef27caff160a38b312252fcddf3 \
     --hash=sha256:c569a9714faf115cdb20b51e830e798c1f4de8dabb07f6ff25d221b5d09d8d7f
     # via acme
-python-gnupg==0.4.9 \
-    --hash=sha256:012960bde4d25dad631bb7650f563dda5e7271248a73f3584240063a293d99d8 \
-    --hash=sha256:aaa748795572591aaf127b4ac8985684f3673ff82b39f370c836b006e68fc537
-    # via -r scripts/../backend/requirements/requirements.in.bookworm
 pytz==2026.2 \
     --hash=sha256:04156e608bee23d3792fd45c94ae47fae1036688e75032eea2e3bf0323d1f126 \
     --hash=sha256:0e60b47b29f21574376f218fe21abc009894a2321ea16c6754f3cad6eb7cdd6a

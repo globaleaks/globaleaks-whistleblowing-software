@@ -22,6 +22,10 @@ class SecureTemporaryFile:
         filename = filename or str(uuid.uuid4())
         self.mode = None
         self.written_chunks = 0
+
+        # The state of the handling of the file once uploaded: None before
+        # it and after its failure, then 'running' and 'done'
+        self.finalization = None
         self.filepath = os.path.join(filesdir, filename)
         self.cipher = Cipher(ChaCha20(os.urandom(32), os.urandom(16)), mode=None, backend=default_backend())
 
@@ -43,7 +47,14 @@ class SecureTemporaryFile:
         :return: The file object.
         """
         if not self.fd:
-            self.fd = os.open(self.filepath, os.O_RDWR | os.O_CREAT | os.O_APPEND)
+            # The file is created only by its writing: read after its
+            # removal from the disk it would be created again, empty, and
+            # read as a file of no content
+            flags = os.O_RDWR | os.O_APPEND
+            if mode != 'r':
+                flags |= os.O_CREAT
+
+            self.fd = os.open(self.filepath, flags)
             os.lseek(self.fd, self.position, os.SEEK_SET)
 
         if (not self.enc and not self.dec) or self.mode != mode:

@@ -12,7 +12,7 @@
     }
   </ng-container>
   <ng-container reorder>
-    @if (!isExchangeChannel() && !nodeResolver.dataModel.show_contexts_in_alphabetical_order) {
+    @if (!isExchangeChannel()) {
       <span class="btn-group-vertical btn-move" role="group">
         <button type="button" class="btn btn-sm btn-outline-secondary" data-action="move-up" (click)="moveUp($event, index())" ngbTooltip="{{'Move up' | translate}}" [disabled]="index() === 0">
           <i class="fa-solid fa-arrow-up"></i>
@@ -70,25 +70,60 @@
             @if (showSelect) {
               <div class="col-md-12">
                 <label for="context-receiver-select" class="visually-hidden">{{'Select' | translate}}</label>
-                <ng-select id="context-receiver-select" [(ngModel)]="selected.value" name="selected.value" bindLabel="name" [items]="profilesData()" [searchable]="true" [placeholder]="'Search' | translate" (change)="addProfile($event)" [ariaLabel]="'Select' | translate">
-                  <ng-template ng-option-tmp let-item="item">
-                    {{ item.name }}
-                  </ng-template>
-                </ng-select>
+                @if (nodeData.is_profile) {
+                  <ng-select id="context-receiver-select" [(ngModel)]="selected.value" name="selected.value" bindLabel="name" [items]="profilesData()" [searchable]="true" [placeholder]="'Search' | translate" (change)="addProfile($event)" [ariaLabel]="'Select' | translate">
+                    <ng-template ng-option-tmp let-item="item">
+                      {{ item.name }}
+                    </ng-template>
+                  </ng-select>
+                } @else {
+                  <ng-select id="context-receiver-select" [(ngModel)]="selected.value" name="selected.value" bindLabel="name" [items]="receiversData()" [searchable]="true" [placeholder]="'Search' | translate" (change)="addReceiver($event)" [ariaLabel]="'Select' | translate">
+                    <ng-template ng-option-tmp let-item="item">
+                      {{ item.name }}
+                    </ng-template>
+                  </ng-select>
+                }
                 <br />
               </div>
             }
           </div>
           <ol class="selection-list">
-            @for (profile of namedProfiles(); track profile; let index = $index) {
-              <li>
-                @if (canConfigure()) {
-                  <button type="button" class="btn-plain" (click)="removeProfile(index)" ngbTooltip="{{'Remove' | translate}}">
-                    <i class="fa-solid fa-xmark"></i>
-                  </button>
-                }
-                <span>{{ profilesById()[profile]?.name }}</span>
-              </li>
+            @if (nodeData.is_profile) {
+              @for (profile of namedProfiles(); track profile; let index = $index) {
+                <li>
+                  @if (canConfigure()) {
+                    <button type="button" class="btn-plain" (click)="removeProfile(index)" ngbTooltip="{{'Remove' | translate}}">
+                      <i class="fa-solid fa-xmark"></i>
+                    </button>
+                  }
+                  <span>{{ profilesById()[profile]?.name }}</span>
+                </li>
+              }
+            } @else {
+              @for (receiver of contextResolver().receivers; track receiver; let index = $index) {
+                <li>
+                  @if (canConfigure()) {
+                    @if (!contextResolver().show_receivers_in_alphabetical_order) {
+                      <span>
+                        @if (index !== 0) {
+                          <button type="button" class="btn-plain" (click)="moveUpReceiver(index)" ngbTooltip="{{'Move up' | translate}}">
+                            <i class="fa-solid fa-chevron-up"></i>
+                          </button>
+                        }
+                        @if (index !== contextResolver().receivers.length - 1) {
+                          <button type="button" class="btn-plain" (click)="moveDownReceiver(index)" ngbTooltip="{{'Move down' | translate}}">
+                            <i class="fa-solid fa-chevron-down"></i>
+                          </button>
+                        }
+                      </span>
+                    }
+                    <button type="button" class="btn-plain" (click)="removeReceiver(index)" ngbTooltip="{{'Remove' | translate}}">
+                      <i class="fa-solid fa-xmark"></i>
+                    </button>
+                  }
+                  <span>{{ receiversById()[receiver]?.name }}</span>
+                </li>
+              }
             }
           </ol>
         </div>

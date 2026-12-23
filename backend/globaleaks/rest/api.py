@@ -93,6 +93,7 @@ api_spec = [
 
     # Receiver Handlers
     ('/api/recipient/rtips', recipient.TipsCollection),
+    ('/api/recipient/rtips/search', recipient.TipsSearch),
     ('/api/recipient/rtips', recipient.rtip.RTipInstance, r'/api/recipient/rtips/' + uuid_regexp),
     ('/api/recipient/rtips', recipient.rtip.ReportAuditLog, r'/api/recipient/rtips/' + uuid_regexp + r'/auditlog'),
     ('/api/recipient/rtips', exchange.RTipCommunication, r'/api/recipient/rtips/' + uuid_regexp + r'/communication'),
@@ -163,6 +164,7 @@ api_spec = [
     ('/api/admin/notification/', admin.notification.SMTPInstance, r'/api/admin/notification/(smtp1|smtp2)'),
     ('/api/admin/fields', admin.field.FieldsCollection),
     ('/api/admin/fields', admin.field.FieldInstance, r'/api/admin/fields/' + key_regexp),
+    ('/api/admin/fields', admin.field.FieldOptionsCollection, r'/api/admin/fields/' + key_regexp + r'/options'),
     ('/api/admin/steps', admin.step.StepCollection),
     ('/api/admin/steps', admin.step.StepInstance, r'/api/admin/steps/' + uuid_regexp),
     ('/api/admin/fieldtemplates', admin.field.FieldTemplatesCollection),
@@ -693,13 +695,24 @@ class APIResourceWrapper(Resource):
 
             request.finish()
 
-        d = defer.maybeDeferred(f, h, *groups).addCallbacks(concludeHandlerSuccess, concludeHandlerFailure)
+        d = defer.maybeDeferred(f, h, *groups)
+
+        if h.uploaded_file is not None:
+            d.addBoth(h.conclude_file_upload)
+
+        d.addCallbacks(concludeHandlerSuccess, concludeHandlerFailure)
 
         def _finish(_ret):
             request.finished = True
 
         request.notifyFinish().addBoth(_finish)
-        request.notifyFinish().addErrback(lambda _: d.cancel())
+
+        # The handling of an uploaded file is carried on when the client
+        # disconnects: cancelled, the file could be left registered and not
+        # written, and its outcome, on which the re-send of its last chunk
+        # depends (see BaseHandler.process_file_upload), would not be known
+        if h.uploaded_file is None:
+            request.notifyFinish().addErrback(lambda _: d.cancel())
 
         return NOT_DONE_YET
 
@@ -875,9 +888,10 @@ class APIResourceWrapper(Resource):
 
         cache = tenant.cache
 
+        # The bytes that are not UTF-8 name no language
         raw_header = request.headers.get(
             b'accept-language', b''
-        ).decode()
+        ).decode(errors='ignore')
 
         for lang in parse_accept_language(raw_header):
             for candidate in expand_language(lang):

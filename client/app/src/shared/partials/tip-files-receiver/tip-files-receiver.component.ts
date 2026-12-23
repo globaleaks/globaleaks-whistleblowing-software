@@ -86,9 +86,9 @@ export class TipFilesReceiverComponent {
 
     if (redaction) {
       redactionData.id = redaction.id;
-      this.tipService.updateRedaction(redactionData, tip_id);
+      this.tipService.updateRedaction(redactionData, tip_id).subscribe();
     } else {
-      this.tipService.newRedaction(redactionData, tip_id);
+      this.tipService.newRedaction(redactionData, tip_id).subscribe();
     }
   }
 }

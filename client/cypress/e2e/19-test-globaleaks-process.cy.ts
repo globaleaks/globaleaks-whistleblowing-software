@@ -142,11 +142,16 @@ describe("globaleaks process", function () {
     cy.get('input[name="dp"]').click().clear();
     cy.get('input[name="dp"]').click().type(formattedDate);
     cy.get('#modal-action-ok').click();
+    // the click on the next button is lost while the modal is still closing
+    cy.get('.modal').should('not.exist');
 
-    // Silence email notifications
+    // Silence email notifications, then turn them on again: each one is waited for
+    cy.intercept("PUT", "/api/recipient/rtips/*").as("tipNotification");
     cy.get('[id="tip-action-silence"]').click();
+    cy.wait("@tipNotification").its("response.statusCode").should("be.within", 200, 299);
     cy.get('#tip-action-notify').click();
-    cy.get('#tip-action-silence').should('be.visible').should('be.visible');
+    cy.wait("@tipNotification").its("response.statusCode").should("be.within", 200, 299);
+    cy.get('#tip-action-silence').should('be.visible');
 
     // Upload file
     cy.get('#upload_description')
@@ -379,16 +384,17 @@ describe("globaleaks process", function () {
     cy.get("#delete_recording").should("be.visible");
     cy.get("#NextStepButton").click();
     cy.takeScreenshot("whistleblower/report_identity", "#SubmissionTabsContentBox");
-    cy.get("input[type='text']").eq(2).should("be.visible").type("abc");
-    cy.get("input[type='text']").eq(3).should("be.visible").type("xyz");
-    cy.get("select").first().select(1);
+    // the first and last name, the visible text inputs of the step
+    cy.get("#SubmissionTabsContentBox input[type='text']:visible").eq(0).type("abc");
+    cy.get("#SubmissionTabsContentBox input[type='text']:visible").eq(1).type("xyz");
+    cy.get("#SubmissionTabsContentBox ng-select").first().click().find(".ng-option").eq(0).click();
     cy.get("#SubmitButton").should("be.visible");
     cy.get("#SubmitButton").click();
     cy.get("#ViewReportButton").should("be.visible");
     cy.wait(5000);
     cy.get("#ViewReportButton").click();
     cy.get("#open_additional_questionnaire").click();
-    cy.get("input[type='text']").eq(1).should("be.visible").type("single line text input");
+    cy.get("#SubmissionTabsContentBox input[type='text']:visible").first().type("single line text input");
     cy.get("#SubmitButton").click();
     // Answered: nothing more is asked until the recipients ask again
     cy.get("#open_additional_questionnaire").should("not.exist");
@@ -644,7 +650,8 @@ describe("fingerprints of the deleted content", () => {
       cy.get("#actionsDropdownButton").click();
       cy.get("#tip-action-mask").click();
 
-      cy.get("#ReportAttachments .fa-eraser").first().click();
+      // masked with the eye-slash button of the file, then deleted
+      cy.get("#ReportAttachments .fa-eye-slash").first().click();
       cy.get("#ReportAttachments .tip-action-delete-file").should("be.visible").first().click();
 
       // the log is read once, when it is opened: opened before the deletion is recorded it never

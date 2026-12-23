@@ -10,6 +10,7 @@ from globaleaks.rest.cache import Cache
 from globaleaks.state import State
 from globaleaks.utils.ip import get_ip_identity
 from globaleaks.utils.json import JSONEncoder
+from globaleaks.utils.log import log
 from globaleaks.utils.utility import deferred_sleep
 
 
@@ -23,6 +24,11 @@ BYPASS_PATHS = {b"/api/auth/token", b"/api/auth/type", b"/api/report"}
 CSP_REPORTS_PER_MINUTE_PER_IP = 30
 CSP_REPORTS_PER_MINUTE_PER_SYSTEM = 1000
 
+# A search of the reports decrypts the answers of all the reports of the user
+# (about two seconds for ten thousand reports): the searches beyond this
+# threshold are delayed, and refused once the delay reaches the longest one
+SEARCHES_PER_MINUTE_PER_USER = 20
+
 # A session pending a mandatory step (reset-token password change, forced
 # password change, password-age expiry, or mandatory two-factor enrollment) is
 # confined to this minimal set of endpoints: read its own preferences, perform
@@ -30,6 +36,9 @@ CSP_REPORTS_PER_MINUTE_PER_SYSTEM = 1000
 # The operations endpoint is further restricted to the allowed operation by
 # UserOperationHandler.
 ENFORCED_LIMITED_APIS = {b"/api/user/preferences", b"/api/user/operations", b"/api/auth/session"}
+
+# The seconds of delay from which a request beyond a threshold is refused
+RATE_LIMIT_MAX_DELAY = 60
 
 def has_session_or_token(self):
     return self.token or self.session
@@ -141,8 +150,12 @@ def decorator_cache_get(f):
     def wrapper(self, *args, **kwargs):
         c = Cache.get(self.request.tid, self.request.path, self.request.language)
         if c is None:
+            # A change committed while the request is served invalidates the
+            # cache before the answer, read before it, would be stored there
+            # and served until the next change
+            generation = Cache.generation(self.request.tid)
             d = defer.maybeDeferred(f, self, *args, **kwargs)
-            d.addCallback(lambda data: Cache.set(self.request.tid, self.request.path, self.request.language, b'application/json', json.dumps(data, cls=JSONEncoder))[1])
+            d.addCallback(lambda data: Cache.set(self.request.tid, self.request.path, self.request.language, b'application/json', json.dumps(data, cls=JSONEncoder), generation)[1])
             return d
         self.request.setHeader(b'Content-type', c[0])
         return c[1]
@@ -154,13 +167,29 @@ def decorator_cache_invalidate(f):
     def wrapper(self, *args, **kwargs):
         d = defer.maybeDeferred(f, self, *args, **kwargs)
 
-        if self.invalidate_cache:
-            def callback(result):
-                Cache.invalidate(self.request.tid)
-                deferToThread(sync_refresh_tenant_cache, self.request.tid)
+        def callback(result):
+            # The handler may find out that it has changed nothing
+            if not self.invalidate_cache:
                 return result
 
-            d.addCallback(callback)
+            # The tenant of the request, or the one that the handler tells
+            # to have changed (see BaseHandler.invalidate_cache_tid)
+            tid = self.request.tid if self.invalidate_cache_tid is None else self.invalidate_cache_tid
+
+            # The root tenant is refreshed with all the others, depending
+            # on its configuration, unless the handler changes only data
+            # of its own tenant (see BaseHandler.invalidate_cache_of_tenant_only)
+            only = self.invalidate_cache_of_tenant_only
+            Cache.invalidate(tid, only)
+
+            # Once more at the end of the refresh: an answer read meanwhile
+            # from the tenants not yet refreshed would be stored as current
+            d = deferToThread(sync_refresh_tenant_cache, tid, only)
+            d.addErrback(lambda failure: log.err("Unable to refresh the cache of tenant %d: %s", tid, failure.getErrorMessage()))
+            d.addBoth(lambda _: Cache.invalidate(tid, only))
+            return result
+
+        d.addCallback(callback)
 
         return d
 
@@ -186,21 +215,30 @@ def _login_delay(cache, tid, client_ip, using_tor):
     Login endpoints are throttled regardless of any presented session: a session must not exempt
     the caller from the login thresholds (e.g. minting unlimited submission sessions via empty
     receipts)
+
+    :return: The delay and the depth of the counter beyond which a login is refused
     """
-    checks = []
+    delay = refuse = 0
 
     if not using_tor:
-        checks += [(b"logins_per_minute_per_tenant_per_ip:" + tid + b":" + client_ip,
-                    cache.threshold_logins_per_minute_per_tenant_per_ip, 60),
-                   (b"logins_per_minute_per_ip:" + client_ip,
-                    cache.threshold_logins_per_minute_per_ip, 60)]
+        delay = State.RateLimit.check(b"logins_per_minute_per_tenant_per_ip:" + tid + b":" + client_ip,
+                                      cache.threshold_logins_per_minute_per_tenant_per_ip, 60)
 
-    checks += [(b"logins_per_minute_per_tenant:" + tid,
-                cache.threshold_logins_per_minute_per_tenant, 60),
-               (b"logins_per_minute_per_system",
-                cache.threshold_logins_per_minute_per_system, 60)]
+        # The counter per IP address is the only one beyond which a
+        # login is refused: it is consumed by every login, also by
+        # the ones already delayed by the counter above, that
+        # would otherwise keep it from ever being exhausted
+        refuse = State.RateLimit.check(b"logins_per_minute_per_ip:" + client_ip,
+                                       cache.threshold_logins_per_minute_per_ip, 60)
 
-    return _check_any(checks)
+        delay = delay or refuse
+
+    delay = delay or _check_any([(b"logins_per_minute_per_tenant:" + tid,
+                                  cache.threshold_logins_per_minute_per_tenant, 60),
+                                 (b"logins_per_minute_per_system",
+                                  cache.threshold_logins_per_minute_per_system, 60)])
+
+    return delay, refuse
 
 
 def _support_blocked(cache, tid, client_ip, using_tor):
@@ -281,16 +319,35 @@ def _submission_blocked(cache, tid, client_ip, using_tor):
     return _check_any(checks) > 0
 
 
+def _search_delay(user_id):
+    """
+    A search of the reports decrypts the answers of all the reports of the user
+
+    :return: The delay and the depth of the counter beyond which a search is refused
+    """
+    delay = State.RateLimit.check(b"searches_per_minute_per_user:" + user_id,
+                                  SEARCHES_PER_MINUTE_PER_USER, 60)
+
+    return delay, delay
+
+
 def _report_operations_delay(cache, user_id):
     """
-    What a whistleblower does on its own report is delayed rather than refused
+    What a whistleblower does on its own report is refused beyond the thresholds per second and
+    per minute; beyond the threshold per hour the requests are only delayed: a whistleblower
+    reading and answering a report for an hour exceeds it with no flood
+
+    :return: The delay and the depth of the counter beyond which a request is refused
     """
-    return _check_any([(b"operations_per_second_per_report:" + user_id,
-                        cache.threshold_operations_per_second_per_report, 1),
-                       (b"operations_per_minute_per_report:" + user_id,
-                        cache.threshold_operations_per_minute_per_report, 60),
-                       (b"operations_per_hour_per_report:" + user_id,
-                        cache.threshold_operations_per_hour_per_report, 3600)])
+    refuse = _check_any([(b"operations_per_second_per_report:" + user_id,
+                          cache.threshold_operations_per_second_per_report, 1),
+                         (b"operations_per_minute_per_report:" + user_id,
+                          cache.threshold_operations_per_minute_per_report, 60)])
+
+    delay = refuse or State.RateLimit.check(b"operations_per_hour_per_report:" + user_id,
+                                            cache.threshold_operations_per_hour_per_report, 3600)
+
+    return delay, refuse
 
 
 def decorator_rate_limit(f):
@@ -301,6 +358,7 @@ def decorator_rate_limit(f):
 
         cache = root_tenant.cache
         delay = False
+        refuse = False
         block = False
         client_ip = get_ip_identity(self.request.client_ip).encode()
         tid = str(self.request.tid).encode()
@@ -308,8 +366,7 @@ def decorator_rate_limit(f):
         path = self.request.path
 
         if path in (b'/api/auth/authentication', b'/api/auth/tokenauth', b'/api/auth/receiptauth'):
-            delay = _login_delay(cache, tid, client_ip, using_tor)
-
+            delay, refuse = _login_delay(cache, tid, client_ip, using_tor)
         elif path == b'/api/support':
             block = _support_blocked(cache, tid, client_ip, using_tor)
 
@@ -319,18 +376,40 @@ def decorator_rate_limit(f):
         elif path == b'/api/report':
             block = _csp_report_blocked(client_ip, using_tor)
 
+        elif path == b'/api/recipient/rtips/search' and self.session:
+            delay, refuse = _search_delay(self.session.user_id.encode())
+
         elif self.session and self.session.role == 'whistleblower' and \
                 path.startswith(b'/api/whistleblower/'):
             if path == b'/api/whistleblower/submission':
                 block = _submission_blocked(cache, tid, client_ip, using_tor)
             elif not self.upload_handler:
-                delay = _report_operations_delay(cache, self.session.user_id.encode())
+                delay, refuse = _report_operations_delay(cache, self.session.user_id.encode())
 
         if block:
             raise errors.ForbiddenOperation()
 
         elif delay:
-            d = deferred_sleep(min(60, 0.2 * 2 ** delay))
+            # The delay doubles at every request beyond the threshold: once
+            # it reaches the longest one the request is refused, as the
+            # requests sent all together would otherwise be only queued and
+            # all run within that delay, whatever the threshold. The exponent
+            # is bounded not to overflow on a long row of requests.
+            #
+            # Only the requests beyond the thresholds of a single client (per
+            # IP address, per report) are refused: the ones of a tenant and
+            # of the system are exhausted by anyone, and over Tor are the
+            # only ones, so that refusing beyond them would let a few requests
+            # a second have the logins of every user of a tenant refused.
+            # The same goes for the threshold per tenant per IP address, of
+            # a login a minute, that the users of a tenant behind the same
+            # address exhaust by merely logging in together. Beyond those
+            # the requests are only delayed.
+            timeout = min(RATE_LIMIT_MAX_DELAY, 0.2 * 2 ** min(delay, 16))
+            if refuse and 0.2 * 2 ** min(refuse, 16) >= RATE_LIMIT_MAX_DELAY:
+                raise errors.ForbiddenOperation()
+
+            d = deferred_sleep(timeout)
             d.addCallback(lambda _: f(self, *args, **kwargs))
             return d
 

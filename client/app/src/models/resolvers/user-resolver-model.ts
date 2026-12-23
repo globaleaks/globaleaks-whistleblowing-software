@@ -22,8 +22,6 @@ export class UserProfile {
     can_manage_support: boolean;
     can_transfer_access_to_reports: boolean;
     can_send_communications: boolean;
-    can_change_status: boolean;
-    can_change_label: boolean;
     can_mask_information: boolean;
     can_redact_information: boolean;
     can_configure_statistical_report_templates: boolean;
@@ -48,10 +46,6 @@ export class User {
   language: string;
   password_change_needed: boolean;
   password_change_date: string;
-  pgp_key_fingerprint: string;
-  pgp_key_public: string;
-  pgp_key_expiration: string;
-  pgp_key_remove: boolean;
   picture: boolean;
   tid: number;
   notification: boolean;

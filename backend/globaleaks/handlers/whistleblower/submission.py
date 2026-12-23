@@ -8,14 +8,15 @@ from datetime import datetime
 
 from nacl.encoding import Base64Encoder
 from nacl.exceptions import CryptoError
-from nacl.public import PrivateKey
+from twisted.internet.defer import inlineCallbacks
 
 
 from globaleaks import models
 from globaleaks.handlers.admin.questionnaire import db_get_questionnaire
-from globaleaks.handlers.auth import db_set_receipt_hash
+from globaleaks.handlers.auth import db_set_receipt_hash, legacy_derive_receipt_keys
 from globaleaks.handlers.base import BaseHandler
-from globaleaks.orm import db_get, db_log, transact
+from globaleaks.orm import db_get, db_log, db_write_lock, transact
+from globaleaks.rekeying import db_pq_tip_key
 from globaleaks.rest import errors, requests
 from globaleaks.state import State
 from globaleaks.transactions import db_escrow_key, db_stat_key
@@ -52,17 +53,22 @@ def index_answers(answers, parent_index='', depth=0):
 
 
 def decrypt_hashes(tip_key, holder, prefix=''):
+    """
+    Decrypt, in place, the fingerprints of a datum of a report: encrypted with
+    the content key of the report or, for the data written without it, to
+    its public key
+    """
     for k in [prefix + 'hash_sha256', prefix + 'hash_sha512']:
         if holder.get(k):
             with contextlib.suppress(CryptoError, ValueError):
-                holder[k] = GCE.asymmetric_decrypt(tip_key, Base64Encoder.decode(holder[k].encode())).decode()
+                holder[k] = GCE.asymmetric_decrypt_b64(tip_key, holder[k]).decode()
 
 
 def _decrypt_value(tip_key, value):
     """
-    Decrypt one datum of a report, encrypted to the key of the report
+    Decrypt one datum of the content of a report, encrypted with the key of the report
     """
-    return GCE.asymmetric_decrypt(tip_key, Base64Encoder.decode(value.encode())).decode()
+    return GCE.content_decrypt_b64(tip_key, value).decode()
 
 
 def _decrypt_keys(tip_key, obj, keys):
@@ -109,8 +115,9 @@ def _decrypt_tip_receipt(tip_key, tip):
     if not tip['data'].get('receipt'):
         return
 
+    # Encrypted to the public key of the report by the site that issued it
     with contextlib.suppress(CryptoError, ValueError):
-        tip['data']['receipt'] = _decrypt_value(tip_key, tip['data']['receipt'])
+        tip['data']['receipt'] = GCE.asymmetric_decrypt_b64(tip_key, tip['data']['receipt']).decode()
         decrypt_hashes(tip_key, tip['data'], 'receipt_')
 
 
@@ -126,7 +133,7 @@ def _decrypt_tip_identity_access_request(tip_key, tip):
             continue
 
         with contextlib.suppress(CryptoError, ValueError):
-            tip['iar'][k] = GCE.asymmetric_decrypt(tip_key, Base64Encoder.decode(tip['iar'][k])).decode()
+            tip['iar'][k] = _decrypt_value(tip_key, tip['iar'][k])
 
 
 def _decrypt_tip_attachments(tip_key, tip):
@@ -134,14 +141,20 @@ def _decrypt_tip_attachments(tip_key, tip):
     Decrypt the metadata of the attachments of a report
     """
     for x in tip['wbfiles'] + tip['rfiles']:
-        _decrypt_keys(tip_key, x, ['name', 'description', 'type', 'size', 'hash_sha256', 'hash_sha512'])
+        _decrypt_keys(tip_key, x, ['name', 'description', 'type', 'size'])
+        decrypt_hashes(tip_key, x)
 
         if x.get('size'):
             x['size'] = int(x['size'])
 
 
-def decrypt_tip(user_key, tip_prv_key, tip):
-    tip_key = GCE.asymmetric_decrypt(user_key, tip_prv_key)
+def decrypt_tip(user_key, tip_prv_key, tip, tip_key=None):
+    """
+    :param tip_prv_key: The copy of the key of the report held by the user
+    :param tip_key: The key of the report, if already decrypted by the caller
+    """
+    if tip_key is None:
+        tip_key = GCE.asymmetric_decrypt_b64(user_key, tip_prv_key)
 
     _decrypt_keys(tip_key, tip, ['label'])
 
@@ -154,16 +167,22 @@ def decrypt_tip(user_key, tip_prv_key, tip):
     _decrypt_tip_identity_access_request(tip_key, tip)
 
     for x in tip['comments']:
-        _decrypt_keys(tip_key, x, ['content', 'hash_sha256', 'hash_sha512'])
+        _decrypt_keys(tip_key, x, ['content'])
+        decrypt_hashes(tip_key, x)
 
     _decrypt_tip_attachments(tip_key, tip)
 
     return tip
 
 
-def data_hashes(value, crypto_tip_pub_key=''):
+def data_hashes(value, crypto_tip_pub_key='', crypto_tip_prv_key=None):
     """
     The fingerprints of a datum of a report, computed on the value as it was
+
+    :param crypto_tip_pub_key: The public key of the report, if encrypted
+    :param crypto_tip_prv_key: The key of the report, when available: the fingerprints are
+                               encrypted with its content key as the content of the report
+                               (see GCE.content_encrypt), otherwise to its public key
     """
     if value is None:
         return '', ''
@@ -176,11 +195,15 @@ def data_hashes(value, crypto_tip_pub_key=''):
     if not crypto_tip_pub_key:
         return hash_sha256.decode(), hash_sha512.decode()
 
-    return Base64Encoder.encode(GCE.asymmetric_encrypt(crypto_tip_pub_key, hash_sha256)).decode(), \
-           Base64Encoder.encode(GCE.asymmetric_encrypt(crypto_tip_pub_key, hash_sha512)).decode()
+    if crypto_tip_prv_key is not None:
+        return GCE.content_encrypt_b64(crypto_tip_pub_key, hash_sha256, crypto_tip_prv_key), \
+               GCE.content_encrypt_b64(crypto_tip_pub_key, hash_sha512, crypto_tip_prv_key)
+
+    return GCE.asymmetric_encrypt_b64(crypto_tip_pub_key, hash_sha256), \
+           GCE.asymmetric_encrypt_b64(crypto_tip_pub_key, hash_sha512)
 
 
-def db_set_internaltip_answers(session, itip_id, questionnaire_id, questionnaire_hash, answers, date=None, plaintext=None, crypto_tip_pub_key=''):
+def db_set_internaltip_answers(session, itip_id, questionnaire_id, questionnaire_hash, answers, date=None, plaintext=None, crypto_tip_pub_key='', crypto_tip_prv_key=None):
     x = session.query(models.InternalTipAnswers) \
                .filter(models.InternalTipAnswers.internaltip_id == itip_id,
                        models.InternalTipAnswers.questionnaire_hash == questionnaire_hash).one_or_none()
@@ -193,7 +216,7 @@ def db_set_internaltip_answers(session, itip_id, questionnaire_id, questionnaire
     ita.questionnaire_id = questionnaire_id
     ita.questionnaire_hash = questionnaire_hash
     ita.answers = answers
-    ita.hash_sha256, ita.hash_sha512 = data_hashes(answers if plaintext is None else plaintext, crypto_tip_pub_key)
+    ita.hash_sha256, ita.hash_sha512 = data_hashes(answers if plaintext is None else plaintext, crypto_tip_pub_key, crypto_tip_prv_key)
 
     if date:
         ita.creation_date = date
@@ -203,7 +226,7 @@ def db_set_internaltip_answers(session, itip_id, questionnaire_id, questionnaire
     return ita
 
 
-def db_set_internaltip_data(session, itip_id, key, value, date=None, plaintext=None, crypto_tip_pub_key=''):
+def db_set_internaltip_data(session, itip_id, key, value, date=None, plaintext=None, crypto_tip_pub_key='', crypto_tip_prv_key=None):
     x = session.query(models.InternalTipData) \
                .filter(models.InternalTipData.internaltip_id == itip_id,
                        models.InternalTipData.key == key).one_or_none()
@@ -215,7 +238,7 @@ def db_set_internaltip_data(session, itip_id, key, value, date=None, plaintext=N
     itd.internaltip_id = itip_id
     itd.key = key
     itd.value = value
-    itd.hash_sha256, itd.hash_sha512 = data_hashes(value if plaintext is None else plaintext, crypto_tip_pub_key)
+    itd.hash_sha256, itd.hash_sha512 = data_hashes(value if plaintext is None else plaintext, crypto_tip_pub_key, crypto_tip_prv_key)
 
     if date:
         itd.creation_date = date
@@ -232,6 +255,11 @@ def db_assign_submission_progressive(session, tid):
 
 
 def db_archive_questionnaire_schema(session, questionnaire):
+    """
+    Archive the schema of a questionnaire, to be called holding the write
+    lock: two reports may be the first ones on a questionnaire at the same
+    time, and the second one finds the schema archived by the first
+    """
     hash = sha256(json.dumps(questionnaire, sort_keys=True)).decode("utf-8")
     if session.query(models.ArchivedSchema).filter(models.ArchivedSchema.hash == hash).count():
         return hash
@@ -841,7 +869,22 @@ def db_create_receivertip(session, receiver, internaltip, tip_key):
     return receivertip
 
 
-def db_create_submission(session, tid, request, user_session, client_using_tor, client_using_mobile):
+def db_is_submitted(session, tid, user_session):
+    """
+    Return whether the report of a session has been submitted
+
+    A session submits one report: a request repeated by a client that lost
+    the response to the first one (e.g. on a network failing) is answered as
+    that one was, instead of failing on the receipt already used
+    """
+    return session.query(models.InternalTip.id).filter(models.InternalTip.tid == tid,
+                                                       models.InternalTip.id == user_session.user_id).one_or_none() is not None
+
+
+def db_create_submission(session, tid, request, user_session, client_using_tor, client_using_mobile, receipt_keys=None):
+    if db_is_submitted(session, tid, user_session):
+        return
+
     # Re-evaluate the intake gates at finalization time so that an already
     # issued submission session cannot complete a report after submissions
     # have been administratively disabled or stopped by the low-disk lockout.
@@ -867,7 +910,6 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
     # client cannot have a trigger-hidden field counted. The original answers are
     # kept for storage (the whistleblower identity handling reads them).
     steps, enabled_answers = db_validate_answers(session, tid, questionnaire.id, answers, request['identity_provided'])
-    questionnaire_hash = db_archive_questionnaire_schema(session, steps)
 
     db_validate_submission_receivers(session, context, steps, enabled_answers, set(request['receivers']))
 
@@ -893,7 +935,43 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
     if not receivers:
         raise errors.InputValidationError("Unable to deliver the submission to at least one recipient")
 
+    # The key of the report is generated and encrypted for its holders before
+    # the first write of the transaction: the hybrid encapsulations, one for
+    # each recipient, are not performed while holding the write lock.
+    #
+    # The key is hybrid only once all the users of the tenant have a hybrid
+    # key: it would be otherwise encrypted, now or with an access given
+    # later, with X25519 for some of them. A legacy key is upgraded, with a
+    # new key and a new content key, afterwards (see
+    # globaleaks.rekeying.db_pq_tip_key). The keys of the recipients, read
+    # before, are verified as well: a recipient may have upgraded its key
+    # meanwhile, completing the condition
+    tip_keys = {}
+    if crypto_is_available:
+        pq = db_pq_tip_key(session, tid) and all(GCE.is_pq_key(user.crypto_pub_key) for user in receivers)
+        crypto_tip_prv_key, crypto_tip_pub_key = GCE.generate_keypair(pq=pq, content_key=True)
+        crypto_pub_key = GCE.get_public_key(user_session.cc)
+        tip_keys[None] = GCE.asymmetric_encrypt_b64(crypto_pub_key, crypto_tip_prv_key)
+        for user in receivers:
+            tip_keys[user.id] = GCE.asymmetric_encrypt(user.crypto_pub_key, crypto_tip_prv_key)
+
     itip = models.InternalTip()
+
+    # The key derivation of the receipts of the previous kind takes seconds
+    key = db_set_receipt_hash(session, tid, itip, request['receipt'], receipt_keys)
+
+    # The reports created at the same time are serialized from here on: each
+    # one reads the counter of the reports, and the archived schemas, that the
+    # previous one has written. What precedes (the validation, the generation
+    # of the keys, the derivation of the receipt) is performed without the lock.
+    db_write_lock(session)
+
+    # The request repeated while the first one was still running
+    if db_is_submitted(session, tid, user_session):
+        return
+
+    questionnaire_hash = db_archive_questionnaire_schema(session, steps)
+
     itip.tid = tid
     itip.status = 'new'
 
@@ -930,8 +1008,6 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
     if whistleblower_identity is not None:
         itip.enable_whistleblower_identity = True
 
-    key = db_set_receipt_hash(session, tid, itip, request['receipt'])
-
     session.add(itip)
     session.flush()
 
@@ -939,12 +1015,17 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
 
     # Evaluate if the whistleblower tip should be encrypted
     if crypto_is_available:
-        crypto_tip_prv_key, itip.crypto_tip_pub_key = GCE.generate_keypair()
-        itip.crypto_pub_key = PrivateKey(user_session.cc, Base64Encoder).public_key.encode(Base64Encoder)
-        itip.crypto_prv_key = Base64Encoder.encode(GCE.symmetric_encrypt(key, user_session.cc))
-        itip.crypto_tip_prv_key = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_pub_key, crypto_tip_prv_key))
+        itip.crypto_tip_pub_key = crypto_tip_pub_key
+        itip.crypto_pub_key = crypto_pub_key
+        itip.crypto_prv_key = GCE.symmetric_encrypt_b64(key, user_session.cc)
+        itip.crypto_tip_prv_key = tip_keys[None]
         db_escrow_key(session, tid, itip, crypto_tip_prv_key)
         db_stat_key(session, itip, crypto_tip_prv_key)
+    else:
+        crypto_tip_prv_key = None
+
+    # The answers and the files are encrypted in copies: the transaction may be performed again
+    answers = dict(answers)
 
     # Apply special handling to the whistleblower identity question
     identity_provided = False
@@ -954,19 +1035,19 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
         identity_data = answers[whistleblower_identity.id][0]
 
         if crypto_is_available:
-            wbi = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, json.dumps(answers[whistleblower_identity.id][0]).encode())).decode()
+            wbi = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, json.dumps(answers[whistleblower_identity.id][0]).encode(), crypto_tip_prv_key)
         else:
             wbi = answers[whistleblower_identity.id][0]
 
         answers[whistleblower_identity.id] = ''
 
-        db_set_internaltip_data(session, itip.id, 'whistleblower_identity', wbi, itip.creation_date, identity_data, itip.crypto_tip_pub_key)
+        db_set_internaltip_data(session, itip.id, 'whistleblower_identity', wbi, itip.creation_date, identity_data, itip.crypto_tip_pub_key, crypto_tip_prv_key)
 
     plaintext_answers = answers
     if crypto_is_available:
-        answers = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, json.dumps(answers, cls=JSONEncoder).encode())).decode()
+        answers = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, json.dumps(answers, cls=JSONEncoder).encode(), crypto_tip_prv_key)
 
-    db_set_internaltip_answers(session, itip.id, context.questionnaire_id, questionnaire_hash, answers, itip.creation_date, plaintext_answers, itip.crypto_tip_pub_key)
+    db_set_internaltip_answers(session, itip.id, context.questionnaire_id, questionnaire_hash, answers, itip.creation_date, plaintext_answers, itip.crypto_tip_pub_key, crypto_tip_prv_key)
 
     operator_id = user_session.properties.get('operator_session', '')
     if operator_id:
@@ -985,8 +1066,9 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
 
     for uploaded_file in user_session.files:
         if crypto_is_available:
+            uploaded_file = dict(uploaded_file)  # noqa: PLW2901
             for k in ['name', 'type', 'size', 'hash_sha256', 'hash_sha512']:
-                uploaded_file[k] = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, str(uploaded_file[k])))
+                uploaded_file[k] = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, str(uploaded_file[k]), crypto_tip_prv_key)
 
         new_file = models.InternalFile()
         new_file.tid = tid
@@ -1003,15 +1085,10 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
 
         # A file attached to the report is tracked as one attached later on:
         # the log of the report names every file it is made of
-        db_log(session, tid=tid, type='whistleblower_upload_file', user_id=itip.id, object_id=new_file.id, data={'internaltip_id': itip.id})
+        db_log(session, tid=tid, type='whistleblower_upload_file', user_id=itip.id, object_id=itip.id, data={'file_id': new_file.id})
 
     for user in receivers:
-        if crypto_is_available:
-            _tip_key = GCE.asymmetric_encrypt(user.crypto_pub_key, crypto_tip_prv_key)
-        else:
-            _tip_key = b''
-
-        rtip = db_create_receivertip(session, user, itip, _tip_key)
+        rtip = db_create_receivertip(session, user, itip, tip_keys.get(user.id, b''))
 
         # the operator that loaded the report is not reminded of it as unread
         if user.id == operator_id:
@@ -1021,8 +1098,8 @@ def db_create_submission(session, tid, request, user_session, client_using_tor, 
 
 
 @transact
-def create_submission(session, tid, request, user_session, client_using_tor, client_using_mobile):
-    return db_create_submission(session, tid, request, user_session, client_using_tor, client_using_mobile)
+def create_submission(session, tid, request, user_session, client_using_tor, client_using_mobile, receipt_keys=None):
+    return db_create_submission(session, tid, request, user_session, client_using_tor, client_using_mobile, receipt_keys)
 
 
 class SubmissionInstance(BaseHandler):
@@ -1031,14 +1108,18 @@ class SubmissionInstance(BaseHandler):
     """
     check_roles = 'whistleblower'
 
+    @inlineCallbacks
     def post(self):
         """
         Perform a submission
         """
         request = self.validate_request(self.request.content.read(), requests.SubmissionDesc)
 
-        return create_submission(self.request.tid,
-                                 request,
-                                 self.session,
-                                 self.request.client_using_tor,
-                                 self.request.client_using_mobile)
+        receipt_keys = yield legacy_derive_receipt_keys(self.request.tid, request['receipt'])
+
+        return (yield create_submission(self.request.tid,
+                                        request,
+                                        self.session,
+                                        self.request.client_using_tor,
+                                        self.request.client_using_mobile,
+                                        receipt_keys))

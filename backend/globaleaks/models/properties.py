@@ -1,6 +1,6 @@
 import json
 
-from sqlalchemy import Column, CheckConstraint, ForeignKeyConstraint, UniqueConstraint, types
+from sqlalchemy import Column, CheckConstraint, ForeignKeyConstraint, Index, UniqueConstraint, types
 from sqlalchemy.schema import ForeignKey
 from sqlalchemy.types import Boolean, DateTime, Integer, LargeBinary, UnicodeText
 
@@ -10,7 +10,7 @@ from globaleaks.utils.utility import uuid4
 
 __all__ = [
     'Boolean', 'CheckConstraint', 'Column', 'DateTime', 'Enum', 'ForeignKey',
-    'ForeignKeyConstraint', 'Integer', 'JSON', 'LargeBinary', 'UnicodeText',
+    'ForeignKeyConstraint', 'Index', 'Integer', 'JSON', 'LargeBinary', 'UnicodeText',
     'UniqueConstraint', 'declarative_base', 'declared_attr', 'uuid4'
 ]
 

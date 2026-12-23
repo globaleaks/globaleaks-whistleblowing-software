@@ -11,7 +11,7 @@
 
 <div class="modal-footer">
   <!-- Save and Cancel first, as everywhere; Delete last -->
-  <button class="btn btn-primary" id="save_masking" type="button" (click)="saveMasking()" [disabled]="!changed">
+  <button class="btn btn-primary" id="save_masking" type="button" (click)="saveMasking()" [disabled]="!changed || saving">
     <i class="fa-solid fa-floppy-disk"></i>
     <span>{{ 'Save' | translate }}</span>
   </button>

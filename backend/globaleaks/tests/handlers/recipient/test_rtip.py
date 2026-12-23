@@ -3,19 +3,40 @@ from datetime import datetime
 from types import SimpleNamespace
 from uuid import uuid4
 from sqlalchemy.orm.exc import NoResultFound
-from twisted.internet import reactor, task
-from twisted.internet.defer import DeferredLock, inlineCallbacks
+from twisted.internet.defer import inlineCallbacks, succeed
+from nacl.encoding import Base64Encoder
 from twisted.trial import unittest
 
 from globaleaks import models
+from globaleaks.handlers import base, custodian
 from globaleaks.handlers.recipient import rtip
 from globaleaks.handlers.whistleblower import wbtip
 from globaleaks.jobs.delivery import Delivery
 from globaleaks.models.config import db_set_config_variable
-from globaleaks.orm import transact
+from globaleaks.orm import allow_key_change, transact
 from globaleaks.rest import errors
+from globaleaks.state import State
 from globaleaks.tests import helpers
+from globaleaks.utils import crypto
+from globaleaks.utils.crypto import GCE
 from globaleaks.utils.utility import datetime_never, datetime_now
+
+
+def redactor(user_id):
+    """
+    The session of a recipient allowed to mask and to redact the content of the reports
+    """
+    return SimpleNamespace(user_id=user_id, cc=helpers.USER_PRV_KEY,
+                           permissions=SimpleNamespace(can_mask_information=True, can_redact_information=True))
+
+
+@transact
+def count_content_comments(session):
+    """
+    Count the comments encrypted with the content key of the report
+    """
+    return sum(1 for x in session.query(models.Comment.content)
+               if GCE.is_content_ciphertext(Base64Encoder.decode(x[0].encode())))
 
 
 @transact
@@ -161,6 +182,21 @@ class TestRTipInstance(helpers.TestHandlerWithPopulatedDB):
         rtip_descs = yield self.get_rtips()
         for rtip_desc in rtip_descs:
             self.assertTrue(rtip_desc['expiration_date'] == self.one_year_from_now_datetime)
+
+    @inlineCallbacks
+    def test_operations_refuse_invalid_values(self):
+        rtip_desc = (yield self.get_rtips())[0]
+
+        operations = [('postpone', {'value': value}) for value in ('x', 1e30, -1e30, float('nan'), None, [1], {}, True)]
+        operations += [('postpone', {})]
+        operations += [('set_reminder', {'value': value}) for value in ('x', -1e30, float('nan'), None, [1], {}, True)]
+        operations += [('set', {'key': key, 'value': value}) for key in ('important', 'enable_notifications') for value in ({}, [1], 'x', 1, None)]
+        operations += [('set', {'key': 'label', 'value': value}) for value in ({}, [1], 1, True, None)]
+        operations += [('set', {'key': 'label'}), ('set', {'key': []})]
+
+        for operation, args in operations:
+            handler = self.request({'operation': operation, 'args': args}, role='receiver', user_id=rtip_desc['receiver_id'])
+            yield self.assertFailure(handler.put(rtip_desc['id']), errors.InputValidationError)
 
     @inlineCallbacks
     def test_postpone_of_reports_with_no_expiration(self):
@@ -847,10 +883,44 @@ class TestRTipCommentCollection(helpers.TestHandlerWithPopulatedDB):
             'visibility': "public"
         }
 
+        content = yield count_content_comments()
+
         rtip_descs = yield self.get_rtips()
         for rtip_desc in rtip_descs:
             handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
             yield handler.post(rtip_desc['id'])
+
+        # The comments are encrypted with the content key of the report
+        if crypto.PQ_ENABLED:
+            self.assertEqual((yield count_content_comments()), content + len(rtip_descs))
+
+    @inlineCallbacks
+    def test_post_decrypts_the_key_of_the_report_outside_of_the_write_lock(self):
+        events = []
+        lock, decrypt = rtip.db_write_lock, crypto._GCE.asymmetric_decrypt
+
+        self.patch(rtip, 'db_write_lock', lambda session: (events.append('lock'), lock(session)))
+        self.addCleanup(setattr, crypto._GCE, 'asymmetric_decrypt', crypto._GCE.__dict__['asymmetric_decrypt'])
+        crypto._GCE.asymmetric_decrypt = staticmethod(lambda *args: (events.append('decrypt'), decrypt(*args))[1])
+
+        rtip_desc = (yield self.get_rtips())[0]
+        comments = yield count_content_comments()
+
+        handler = self.request({'content': 'comment', 'visibility': 'public'}, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield handler.post(rtip_desc['id'])
+        self.assertEqual(events, ['decrypt', 'lock'])
+
+        # A copy replaced meanwhile (e.g. upgraded) aborts the transaction,
+        # performed again with the copy read and decrypted again
+        del events[:]
+        get_tip_key = base.get_tip_key
+        self.patch(base, 'get_tip_key', lambda *args: succeed(('another copy', b'key')) if events.count('lock') == 0 else get_tip_key(*args))
+
+        handler = self.request({'content': 'comment', 'visibility': 'public'}, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield handler.post(rtip_desc['id'])
+        self.assertEqual(events, ['lock', 'decrypt', 'lock'])
+        if crypto.PQ_ENABLED:
+            self.assertEqual((yield count_content_comments()), comments + 2)
 
 
 class TestRedactContent(unittest.TestCase):
@@ -918,6 +988,9 @@ class TestRedactionHelpers(unittest.TestCase):
         self.assertEqual(rtip.merge_and_sort_ranges([{'start': 0, 'end': 5}],
                                                     [{'start': 3, 'end': 8}]),
                          [{'start': 0, 'end': 8}])
+        # The ranges of a request are merged in whatever order they are sent
+        self.assertEqual(rtip.merge_and_sort_ranges([], [{'start': 10, 'end': 20}, {'start': 0, 'end': 2}]),
+                         [{'start': 0, 'end': 2}, {'start': 10, 'end': 20}])
 
     def test_get_new_temporary_redaction(self):
         # Redacting the middle of a temporary range splits it in two
@@ -973,6 +1046,23 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
         yield self.perform_full_submission_actions()
 
     @inlineCallbacks
+    def test_post_on_the_identity_of_the_whistleblower(self):
+        # The questions of the identity have an id that is not a UUID
+        field_id = 'question_whistleblower_identity_alternative_contact_method'
+        rtip_desc = (yield self.get_rtips())[0]
+        body = {
+            'internaltip_id': rtip_desc['id'],
+            'reference_id': field_id,
+            'entry': '0',
+            'temporary_redaction': [{'start': 0, 'end': 1}]
+        }
+
+        yield self.request(body, role='receiver', user_id=rtip_desc['receiver_id']).post()
+
+        rtip_desc = (yield self.get_rtips())[0]
+        self.assertEqual([r['reference_id'] for r in rtip_desc['redactions']], [field_id])
+
+    @inlineCallbacks
     def test_post_and_put(self):
         rtip_descs = yield self.get_rtips()
         for rtip_desc in rtip_descs:
@@ -980,7 +1070,7 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
                 'internaltip_id': rtip_desc['id'],
                 'reference_id': rtip_desc['questionnaires'][0]['steps'][0]['id'],
                 'entry': '0',
-                'permanent_redaction': '',
+                'permanent_redaction': [],
                 'temporary_redaction': [{"start": 0, "end": 0}]
             }
 
@@ -996,7 +1086,7 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
                 'internaltip_id': rtip_desc['id'],
                 'reference_id': '',
                 'entry': '0',
-                'permanent_redaction': '',
+                'permanent_redaction': [],
                 'temporary_redaction': [{"start": 0, "end": 1}]
             }
 
@@ -1028,8 +1118,8 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
                 'internaltip_id': rtip_desc['id'],
                 'reference_id': '',
                 'entry': '0',
-                'permanent_redaction': '',
-                'temporary_redaction': ''
+                'permanent_redaction': [],
+                'temporary_redaction': []
             }
 
             handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
@@ -1050,7 +1140,7 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
             'internaltip_id': rtip_desc['id'],
             'reference_id': reference_id,
             'entry': '0',
-            'permanent_redaction': '',
+            'permanent_redaction': [],
             'temporary_redaction': temporary_redaction
         }
 
@@ -1071,7 +1161,8 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
             'temporary_redaction': temporary_redaction
         }
 
-        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'],
+                               permissions={'can_redact_information': True, 'can_mask_information': True})
         yield handler.put(redaction_id)
 
     @inlineCallbacks
@@ -1094,7 +1185,8 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
         comment_ids = {}
         for rtip_desc in rtip_descs:
             comment = yield rtip.create_comment(1, rtip_desc['receiver_id'],
-                                                rtip_desc['id'], 'sensitive comment')
+                                                rtip_desc['id'], 'sensitive comment',
+                                                user_cc=helpers.USER_PRV_KEY)
             comment_ids[rtip_desc['id']] = comment['id']
             yield self.post_redaction(rtip_desc, comment['id'], [{'start': 0, 'end': 16}])
 
@@ -1136,7 +1228,7 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
         references = {'personal': [], 'public': []}
 
         for visibility in ('personal', 'public'):
-            comment = yield rtip.create_comment(1, other, itip_id, 'note', visibility)
+            comment = yield rtip.create_comment(1, other, itip_id, 'note', visibility, helpers.USER_PRV_KEY)
             references[visibility].append(comment['id'])
 
         file_ids = yield self.add_receiver_files(itip_id, other)
@@ -1147,7 +1239,7 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
             'internaltip_id': itip_id,
             'reference_id': None,
             'entry': '0',
-            'permanent_redaction': '',
+            'permanent_redaction': [],
             'temporary_redaction': [{'start': 0, 'end': 5}]
         }
 
@@ -1157,11 +1249,38 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
             handler = self.request(body, role='receiver', user_id=self.dummy_receiver_1['id'])
             yield self.assertFailure(handler.post(), errors.InputValidationError)
 
-        # Public objects of the same kinds stay referenceable.
-        for reference_id in references['public']:
+        # Public objects of the same kinds stay referenceable, the file with
+        # the range of a file
+        for reference_id, ranges in zip(references['public'], ([{'start': 0, 'end': 5}],
+                                                               [{'start': '-inf', 'end': 'inf'}])):
             body['reference_id'] = reference_id
+            body['temporary_redaction'] = ranges
             handler = self.request(body, role='receiver', user_id=self.dummy_receiver_1['id'])
             yield handler.post()
+
+    @inlineCallbacks
+    def test_personal_comment_redacted_only_by_its_author(self):
+        # The redaction of a personal comment is listed to every recipient of
+        # the report: another one, who cannot read the comment, cannot change it
+        itip_id = (yield self.get_rtips())[0]['id']
+        author, other = self.dummy_receiver_1['id'], self.dummy_receiver_2['id']
+
+        comment = yield rtip.create_comment(1, author, itip_id, 'personal note', 'personal', helpers.USER_PRV_KEY)
+
+        body = {'internaltip_id': itip_id, 'reference_id': comment['id'], 'entry': '0',
+                'permanent_redaction': [], 'temporary_redaction': [{'start': 0, 'end': 7}]}
+        yield self.request(body, role='receiver', user_id=author).post()
+
+        # The redactions are listed with the report (here as the author reads it)
+        rtip_desc = [r for r in (yield self.get_rtips()) if r['id'] == itip_id][0]
+        redaction = [r for r in rtip_desc['redactions'] if r['reference_id'] == comment['id']][0]
+
+        for operation in ('redact', 'full-unmask'):
+            body = {'operation': operation, 'content_type': 'comment', 'internaltip_id': itip_id,
+                    'permanent_redaction': [{'start': 0, 'end': 7}] if operation == 'redact' else [],
+                    'temporary_redaction': [] if operation == 'redact' else [{'start': 0, 'end': 7}]}
+            handler = self.request(body, role='receiver', user_id=other)
+            yield self.assertFailure(handler.put(redaction['id']), errors.ForbiddenOperation)
 
     @inlineCallbacks
     def test_redact_file(self):
@@ -1169,10 +1288,10 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
 
         rtip_descs = yield self.get_rtips()
         for rtip_desc in rtip_descs:
-            wbfile_ids = yield self.get_wbfiles(rtip_desc['rtip_id'])
+            ifile_ids = yield self.get_ifiles_by_wbtip_id(rtip_desc['id'])
             # The 'file' redaction path triggers deletion of the referenced file
             # and is keyed by the sentinel temporary range [-inf, inf].
-            yield self.post_redaction(rtip_desc, wbfile_ids[0],
+            yield self.post_redaction(rtip_desc, ifile_ids[0],
                                       [{'start': '-inf', 'end': 'inf'}])
 
         rtip_descs = yield self.get_rtips()
@@ -1180,6 +1299,281 @@ class TestRTipRedactionCollection(helpers.TestHandlerWithPopulatedDB):
             redaction = rtip_desc['redactions'][0]
             yield self.put_redaction(rtip_desc, redaction['id'], 'file',
                                      redaction['reference_id'], [], [{'start': '-inf', 'end': 'inf'}])
+
+            # The file is removed
+            self.assertNotIn(redaction['reference_id'], (yield self.get_ifiles_by_wbtip_id(rtip_desc['id'])))
+
+    @inlineCallbacks
+    def test_post_without_entry_and_with_ranges_of_another_kind(self):
+        yield Delivery().run()
+
+        rtip_desc = (yield self.get_rtips())[0]
+        ifile_id = (yield self.get_ifiles_by_wbtip_id(rtip_desc['id']))[0]
+        wbfile_id = (yield self.get_wbfiles(rtip_desc['rtip_id']))[0]
+        answer_id = rtip_desc['questionnaires'][0]['steps'][0]['id']
+
+        def post(reference_id, ranges, **extra):
+            body = {'internaltip_id': rtip_desc['id'], 'reference_id': reference_id,
+                    'temporary_redaction': ranges, **extra}
+            return self.request(body, role='receiver', user_id=rtip_desc['receiver_id']).post()
+
+        # A redaction stored with ranges of another kind than its content, or
+        # mixed, could never be changed nor removed; a file has one range, and
+        # is addressed by the id that masks it and removes it (not the one of
+        # its copy for a recipient)
+        for reference_id, ranges in [(ifile_id, [{'start': '-inf', 'end': 5}]),
+                                     (ifile_id, [{'start': 0, 'end': 5}]),
+                                     (ifile_id, [{'start': '-inf', 'end': 'inf'}] * 2),
+                                     (wbfile_id, [{'start': '-inf', 'end': 'inf'}]),
+                                     (answer_id, [{'start': 0, 'end': 5}, {'start': '-inf', 'end': 'inf'}])]:
+            yield self.assertFailure(post(reference_id, ranges, entry='0'), errors.InputValidationError)
+
+        # The entry is not sent for the answers of the identity of the
+        # whistleblower, that are not indexed: taken as the first one
+        yield post(answer_id, [{'start': 0, 'end': 5}])
+
+        redactions = (yield self.get_rtips())[0]['redactions']
+        self.assertEqual([(r['reference_id'], r['entry']) for r in redactions], [(answer_id, '0')])
+
+    @inlineCallbacks
+    def read_rtip(self, rtip_desc):
+        tip, tip_prv_key = yield rtip.get_rtip(1, rtip_desc['receiver_id'], rtip_desc['id'], 'en')
+        return rtip.decrypt_tip(helpers.USER_PRV_KEY, tip_prv_key, tip)
+
+    @inlineCallbacks
+    def test_redact_applies_only_to_the_content_of_the_redaction(self):
+        # The redaction updated is the one of the URL: the id and the reference
+        # sent in the body must not move the deletion onto content that has
+        # not been masked (here, another comment of the same report).
+        rtip_desc = (yield self.get_rtips())[0]
+
+        masked = yield rtip.create_comment(1, rtip_desc['receiver_id'], rtip_desc['id'],
+                                           'masked comment', user_cc=helpers.USER_PRV_KEY)
+        other = yield rtip.create_comment(1, rtip_desc['receiver_id'], rtip_desc['id'],
+                                          'other comment', user_cc=helpers.USER_PRV_KEY)
+
+        yield self.post_redaction(rtip_desc, masked['id'], [{'start': 0, 'end': 5}])
+
+        rtip_desc = (yield self.get_rtips())[0]
+        redaction_id = rtip_desc['redactions'][0]['id']
+
+        yield self.put_redaction(rtip_desc, redaction_id, 'comment', other['id'],
+                                 [{'start': 0, 'end': 5}], [])
+
+        tip = yield self.read_rtip(rtip_desc)
+        contents = {c['id']: c['content'] for c in tip['comments']}
+        self.assertEqual(contents[other['id']], 'other comment')
+        self.assertEqual(contents[masked['id']], chr(0x2588) * 6 + ' comment')
+
+        # The ranges validated are the ones of the redaction of the URL, not
+        # the ones of the redaction named in the body
+        yield self.post_redaction(rtip_desc, other['id'], [{'start': 0, 'end': 12}])
+        rtip_desc = (yield self.get_rtips())[0]
+        second_id = [r['id'] for r in rtip_desc['redactions'] if r['reference_id'] == other['id']][0]
+
+        body = {
+            'id': second_id,
+            'operation': 'redact',
+            'content_type': 'comment',
+            'internaltip_id': rtip_desc['id'],
+            'reference_id': masked['id'],
+            'entry': '0',
+            'permanent_redaction': [{'start': 7, 'end': 12}],
+            'temporary_redaction': []
+        }
+
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield handler.put(redaction_id)
+
+        tip = yield self.read_rtip(rtip_desc)
+        contents = {c['id']: c['content'] for c in tip['comments']}
+        self.assertEqual(contents[other['id']], 'other comment')
+        self.assertEqual(contents[masked['id']], chr(0x2588) * 6 + ' comment')
+
+    @inlineCallbacks
+    def test_redact_applies_to_the_content_as_stored(self):
+        # Two redactions of the same content both starting from the report as
+        # read before the first one: the second does not write back the text
+        # that the first has deleted, on a comment as on an answer
+        rtip_desc = (yield self.get_rtips())[0]
+        field_id = yield self.get_answered_field_id(rtip_desc)
+
+        comment = yield rtip.create_comment(1, rtip_desc['receiver_id'], rtip_desc['id'],
+                                            'masked comment', user_cc=helpers.USER_PRV_KEY)
+
+        tip = yield self.read_rtip(rtip_desc)
+        answer = tip['questionnaires'][0]['answers'][field_id][0]['value']
+        self.assertGreaterEqual(len(answer), 4)
+
+        def read_comment(tip):
+            return {c['id']: c['content'] for c in tip['comments']}[comment['id']]
+
+        def read_answer(tip):
+            return tip['questionnaires'][0]['answers'][field_id][0]['value']
+
+        for content_type, reference_id, read, first, second in [
+                ('comment', comment['id'], read_comment, {'start': 0, 'end': 5}, {'start': 7, 'end': 13}),
+                ('answer', field_id, read_answer, {'start': 0, 'end': 0}, {'start': 2, 'end': 2})]:
+            yield self.post_redaction(rtip_desc, reference_id, [first, second])
+
+            rtip_desc = (yield self.get_rtips())[0]
+            redaction_id = [r['id'] for r in rtip_desc['redactions'] if r['reference_id'] == reference_id][0]
+
+            # The same copy of the report, read before any of the redactions
+            stale_tip = yield self.read_rtip(rtip_desc)
+            expected = list(read(stale_tip))
+
+            for permanent_redaction in ([first], [second]):
+                body = {
+                    'id': redaction_id,
+                    'operation': 'redact',
+                    'content_type': content_type,
+                    'internaltip_id': rtip_desc['id'],
+                    'reference_id': reference_id,
+                    'entry': '0',
+                    'permanent_redaction': permanent_redaction,
+                    'temporary_redaction': []
+                }
+
+                yield rtip.update_redaction(1, redactor(rtip_desc['receiver_id']), redaction_id, body, stale_tip)
+
+                r = permanent_redaction[0]
+                expected[r['start']:r['end'] + 1] = chr(0x2588) * (r['end'] - r['start'] + 1)
+
+            self.assertEqual(read((yield self.read_rtip(rtip_desc))), ''.join(expected))
+
+    @inlineCallbacks
+    def get_answered_field_id(self, rtip_desc):
+        # A field of the questionnaire that the report has an answer for
+        tip = yield self.read_rtip(rtip_desc)
+        for field_id, entries in tip['questionnaires'][0]['answers'].items():
+            if isinstance(entries, list) and entries and isinstance(entries[0].get('value'), str) and entries[0]['value']:
+                return field_id
+
+    @inlineCallbacks
+    def test_redact_of_another_type_of_content_is_refused(self):
+        # The type of the content is the one of what the redaction refers to:
+        # a deletion asked as of another type finds nothing to delete, and
+        # must not turn the mask into a deletion that never happened.
+        rtip_desc = (yield self.get_rtips())[0]
+        field_id = yield self.get_answered_field_id(rtip_desc)
+
+        comment = yield rtip.create_comment(1, rtip_desc['receiver_id'], rtip_desc['id'],
+                                            'masked comment', user_cc=helpers.USER_PRV_KEY)
+
+        yield self.post_redaction(rtip_desc, field_id, [{'start': 0, 'end': 5}])
+        yield self.post_redaction(rtip_desc, comment['id'], [{'start': 0, 'end': 5}])
+
+        rtip_desc = (yield self.get_rtips())[0]
+        redactions = {r['reference_id']: r['id'] for r in rtip_desc['redactions']}
+
+        before = yield self.read_rtip(rtip_desc)
+
+        for reference_id, content_types in [(field_id, ['comment', 'whistleblower_identity', 'file']),
+                                            (comment['id'], ['answer', 'whistleblower_identity', 'file'])]:
+            for content_type in content_types:
+                yield self.assertFailure(self.put_redaction(rtip_desc, redactions[reference_id], content_type,
+                                                            reference_id, [{'start': 0, 'end': 5}], []),
+                                         errors.InputValidationError)
+
+        after = yield self.read_rtip(rtip_desc)
+        self.assertEqual(after['questionnaires'], before['questionnaires'])
+        self.assertEqual(after['comments'], before['comments'])
+
+        rtip_desc = (yield self.get_rtips())[0]
+        for redaction in rtip_desc['redactions']:
+            self.assertEqual(redaction['temporary_redaction'], [{'start': 0, 'end': 5}])
+            self.assertEqual(redaction['permanent_redaction'], [])
+
+    @inlineCallbacks
+    def test_redact_finding_no_content_keeps_the_mask(self):
+        # A redaction of an entry that the answers do not have: nothing is
+        # deleted and the mask stays
+        rtip_desc = (yield self.get_rtips())[0]
+        field_id = yield self.get_answered_field_id(rtip_desc)
+
+        body = {
+            'internaltip_id': rtip_desc['id'],
+            'reference_id': field_id,
+            'entry': '7',
+            'permanent_redaction': [],
+            'temporary_redaction': [{'start': 0, 'end': 5}]
+        }
+
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield handler.post()
+
+        rtip_desc = (yield self.get_rtips())[0]
+        redaction_id = rtip_desc['redactions'][0]['id']
+
+        yield self.put_redaction(rtip_desc, redaction_id, 'answer', field_id, [{'start': 0, 'end': 5}], [])
+
+        rtip_desc = (yield self.get_rtips())[0]
+        self.assertEqual(rtip_desc['redactions'][0]['temporary_redaction'], [{'start': 0, 'end': 5}])
+        self.assertEqual(rtip_desc['redactions'][0]['permanent_redaction'], [])
+
+    @inlineCallbacks
+    def test_malformed_requests_are_rejected(self):
+        rtip_desc = (yield self.get_rtips())[0]
+        receiver_id = rtip_desc['receiver_id']
+        field_id = yield self.get_answer_field_id()
+
+        valid = {
+            'internaltip_id': rtip_desc['id'],
+            'reference_id': field_id,
+            'entry': '0',
+            'temporary_redaction': [{'start': 0, 'end': 3}]
+        }
+
+        for key, value in [('internaltip_id', None),
+                           ('internaltip_id', 'invalid'),
+                           ('reference_id', 1),
+                           ('temporary_redaction', ''),
+                           ('temporary_redaction', [1]),
+                           ('temporary_redaction', [{'start': 0}]),
+                           ('temporary_redaction', [{'start': 0.5, 'end': 1}])]:
+            body = dict(valid)
+            if value is None:
+                del body[key]
+            else:
+                body[key] = value
+
+            handler = self.request(body, role='receiver', user_id=receiver_id)
+            self.assertRaises(errors.InputValidationError, handler.post)
+
+        for body in ['not json', [], 'null']:
+            handler = self.request(body, role='receiver', user_id=receiver_id)
+            self.assertRaises(errors.InputValidationError, handler.post)
+
+        # The id of a redaction is assigned by the backend
+        body = dict(valid)
+        body['id'] = rtip_desc['id']
+        handler = self.request(body, role='receiver', user_id=receiver_id)
+        redaction = yield handler.post()
+        self.assertNotEqual(redaction['id'], rtip_desc['id'])
+
+        valid = {
+            'operation': 'mask',
+            'content_type': 'answer',
+            'internaltip_id': rtip_desc['id'],
+            'permanent_redaction': [],
+            'temporary_redaction': [{'start': 0, 'end': 1}]
+        }
+
+        for key in valid:
+            body = dict(valid)
+            del body[key]
+            handler = self.request(body, role='receiver', user_id=receiver_id)
+            yield self.assertFailure(handler.put(redaction['id']), errors.InputValidationError)
+
+        # The ranges of a file are not accepted on a text
+        for ranges in [[{'start': '-inf', 'end': 'inf'}], [{'start': 0, 'end': 'inf'}]]:
+            for key in ['temporary_redaction', 'permanent_redaction']:
+                body = dict(valid)
+                body['content_type'] = 'answer'
+                body[key] = ranges
+                handler = self.request(body, role='receiver', user_id=receiver_id)
+                yield self.assertFailure(handler.put(redaction['id']), errors.InputValidationError)
 
 
 class TestReportTemporaryRedaction(helpers.TestHandlerWithPopulatedDB):
@@ -1241,7 +1635,7 @@ class TestReportTemporaryRedaction(helpers.TestHandlerWithPopulatedDB):
             itip_id = rtip_desc['id']
             receiver_id = rtip_desc['receiver_id']
 
-            comment = yield rtip.create_comment(1, receiver_id, itip_id, 'IRRELEVANT_PERSONAL_DATA comment')
+            comment = yield rtip.create_comment(1, receiver_id, itip_id, 'IRRELEVANT_PERSONAL_DATA comment', user_cc=helpers.USER_PRV_KEY)
 
             tip = yield self.read_rtip(itip_id, receiver_id)
             field_id, entry, original_answer = self.find_redactable_answer(tip)
@@ -1282,7 +1676,7 @@ class TestReportTemporaryRedaction(helpers.TestHandlerWithPopulatedDB):
         # indexed at read time, so it is matched by reference id only -- masking
         # it as a plain answer (which requires an 'index') would raise KeyError.
         mask = chr(0x2591)
-        identity_field_id = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+        identity_field_id = 'question_whistleblower_identity_name'
 
         def build_report(itip_id):
             return {
@@ -1387,40 +1781,171 @@ class TestWhistleblowerFileDownload(helpers.TestHandlerWithPopulatedDB):
                 yield handler.get(wbfile_id)
                 self.assertNotEqual(handler.request.getResponseBody(), '')
 
+    @transact
+    def bind_files_to_identity(self, session, itip_id):
+        # Make the files of a report the ones of a field of the identity of
+        # the whistleblower, as archived in the schema of its questionnaire
+        field_id = str(uuid4())
+
+        for ifile in session.query(models.InternalFile) \
+                            .filter(models.InternalFile.internaltip_id == itip_id):
+            ifile.reference_id = field_id
+
+        # An archived schema is not updated: the answers are given a new one
+        aqs = models.ArchivedSchema()
+        aqs.hash = crypto.sha256(field_id.encode()).decode()
+        aqs.schema = [{
+            'id': str(uuid4()),
+            'children': [{
+                'id': str(uuid4()),
+                'template_id': 'whistleblower_identity',
+                'type': 'fieldgroup',
+                'children': [{'id': field_id, 'type': 'fileupload'}]
+            }]
+        }]
+        session.add(aqs)
+
+        session.query(models.InternalTipAnswers) \
+               .filter(models.InternalTipAnswers.internaltip_id == itip_id) \
+               .update({'questionnaire_hash': aqs.hash})
+
+    @transact
+    def add_identityaccessrequest(self, session, itip_id, user_id, reply):
+        iar = models.IdentityAccessRequest()
+        iar.internaltip_id = itip_id
+        iar.request_user_id = user_id
+        iar.request_motivation = ''
+        iar.reply = reply
+        session.add(iar)
+
     @inlineCallbacks
-    def test_pgp_download_serialized_per_user(self):
-        # The recipient has a PGP key (pgp_configuration='ALL'), so the download
-        # is PGP-wrapped and must be serialized per user: while one is in flight
-        # a second waits its turn rather than running in parallel, and the lock
-        # is dropped once idle.
+    def test_identity_files_are_served_only_if_access_is_authorized(self):
+        # The files of the identity of the whistleblower are not listed while
+        # the access to the identity is not authorized (see serialize_rtip):
+        # the download applies the same rule, not relying on their ids being
+        # unknown to the recipient.
         yield self.perform_minimal_submission_actions()
         yield Delivery().run()
 
-        rtip_descs = yield self.get_rtips()
-        rtip_desc = rtip_descs[0]
-        receiver_id = rtip_desc['receiver_id']
+        rtip_desc = (yield self.get_rtips())[0]
         wbfile_ids = yield self.get_wbfiles(rtip_desc['rtip_id'])
+        self.assertTrue(wbfile_ids)
 
-        self.assertEqual(self.state.download_locks, {})
+        yield self.bind_files_to_identity(rtip_desc['id'])
 
-        # Hold the receiver's lock to stand in for an in-flight heavy download.
-        lock = DeferredLock()
-        self.state.download_locks[receiver_id] = lock
-        yield lock.acquire()
+        rtip_desc = (yield self.get_rtips())[0]
+        self.assertEqual(rtip_desc['wbfiles'], [])
 
-        handler = self.request(role='receiver', user_id=receiver_id)
-        d = handler.get(wbfile_ids[0])
+        # Nor they are masked or removed, by a redaction
+        ifile_ids = yield self.get_ifiles_by_wbtip_id(rtip_desc['id'])
+        handler = self.request({'internaltip_id': rtip_desc['id'], 'reference_id': ifile_ids[0],
+                                'temporary_redaction': [{'start': '-inf', 'end': 'inf'}]},
+                               role='receiver', user_id=rtip_desc['receiver_id'],
+                               handler_cls=rtip.RTipRedactionCollection)
+        yield self.assertFailure(handler.post(), errors.ResourceNotFound)
 
-        # With the lock held, the PGP download must park rather than complete.
-        yield task.deferLater(reactor, 0.5)
-        self.assertFalse(d.called)
+        for reply in ['pending', 'denied']:
+            handler = self.request(role='receiver', user_id=rtip_desc['receiver_id'])
+            yield self.assertFailure(handler.get(wbfile_ids[0]), errors.ResourceNotFound)
+            yield self.add_identityaccessrequest(rtip_desc['id'], rtip_desc['receiver_id'], reply)
 
-        # Releasing the lock lets the queued download finish and the lock is
-        # then removed from the mapping.
-        lock.release()
-        yield d
-        self.assertNotEqual(handler.request.getResponseBody(), b'')
-        self.assertEqual(self.state.download_locks, {})
+        handler = self.request(role='receiver', user_id=rtip_desc['receiver_id'])
+        yield self.assertFailure(handler.get(wbfile_ids[0]), errors.ResourceNotFound)
+
+        yield self.add_identityaccessrequest(rtip_desc['id'], rtip_desc['receiver_id'], 'authorized')
+
+        # An authorization is definitive, also if followed by other requests
+        yield self.add_identityaccessrequest(rtip_desc['id'], rtip_desc['receiver_id'], 'denied')
+
+        rtip_desc = (yield self.get_rtips())[0]
+        self.assertEqual(rtip_desc['iar']['reply'], 'authorized')
+        self.assertEqual(len(rtip_desc['wbfiles']), len(wbfile_ids))
+
+        handler = self.request(role='receiver', user_id=rtip_desc['receiver_id'])
+        yield handler.get(wbfile_ids[0])
+        self.assertNotEqual(handler.request.getResponseBody(), '')
+
+
+class TestRedactionWithoutEncryption(helpers.TestHandlerWithPopulatedDB):
+    _handler = rtip.RTipRedactionCollection
+
+    @inlineCallbacks
+    def setUp(self):
+        yield helpers.TestHandlerWithPopulatedDB.setUp(self)
+        State.tenants[1].cache.encryption = False
+        yield self.perform_minimal_submission_actions()
+
+    @inlineCallbacks
+    def test_redact_comment(self):
+        # A report created with the encryption disabled has no key: the
+        # comment redacted is stored in clear, as it was
+        rtip_desc = (yield self.get_rtips())[0]
+
+        comment = yield rtip.create_comment(1, rtip_desc['receiver_id'], rtip_desc['id'], 'masked comment')
+
+        body = {
+            'internaltip_id': rtip_desc['id'],
+            'reference_id': comment['id'],
+            'entry': '0',
+            'permanent_redaction': [],
+            'temporary_redaction': [{'start': 0, 'end': 5}]
+        }
+
+        yield self.request(body, role='receiver', user_id=rtip_desc['receiver_id']).post()
+
+        redaction_id = (yield self.get_rtips())[0]['redactions'][0]['id']
+        body.update({'id': redaction_id, 'operation': 'redact', 'content_type': 'comment',
+                     'permanent_redaction': [{'start': 0, 'end': 5}], 'temporary_redaction': []})
+
+        tip, _ = yield rtip.get_rtip(1, rtip_desc['receiver_id'], rtip_desc['id'], 'en')
+        yield rtip.update_redaction(1, redactor(rtip_desc['receiver_id']), redaction_id, body, tip)
+
+        tip, _ = yield rtip.get_rtip(1, rtip_desc['receiver_id'], rtip_desc['id'], 'en')
+        contents = {c['id']: c['content'] for c in tip['comments']}
+        self.assertEqual(contents[comment['id']], chr(0x2588) * 6 + ' comment')
+
+
+    @inlineCallbacks
+    def test_answer_masked_is_read_by_who_cannot_unmask_it(self):
+        # The answers of a report without a key, masked, are read by the
+        # recipients without the permission to unmask them and by the
+        # whistleblower with the mask
+        rtip_desc = (yield self.get_rtips())[0]
+
+        tip, _ = yield rtip.get_rtip(1, rtip_desc['receiver_id'], rtip_desc['id'], 'en')
+        answers = tip['questionnaires'][0]['answers']
+        field_id = next(k for k, v in answers.items()
+                        if isinstance(v, list) and v and isinstance(v[0].get('value'), str) and len(v[0]['value']) > 1)
+
+        yield self.add_redaction(rtip_desc['id'], field_id, [{'start': 0, 'end': 0}])
+
+        tip, _ = yield rtip.get_rtip(1, rtip_desc['receiver_id'], rtip_desc['id'], 'en')
+        value = tip['questionnaires'][0]['answers'][field_id][0]['value']
+
+        tip = yield rtip.redact_report(SimpleNamespace(user_id='not-a-user'), tip)
+        self.assertEqual(tip['questionnaires'][0]['answers'][field_id][0]['value'], chr(0x2591) + value[1:])
+
+
+class TestIdentityAccessRequestWithoutEncryption(helpers.TestHandlerWithPopulatedDB):
+    _handler = rtip.IdentityAccessRequestsCollection
+
+    @inlineCallbacks
+    def setUp(self):
+        yield helpers.TestHandlerWithPopulatedDB.setUp(self)
+        State.tenants[1].cache.encryption = False
+        yield self.perform_minimal_submission_actions()
+
+    @inlineCallbacks
+    def test_post(self):
+        # A report created with the encryption disabled has no key: the
+        # motivation is kept in clear, as the custodians read it
+        rtip_desc = (yield self.get_rtips())[0]
+
+        handler = self.request({'request_motivation': 'motivation'}, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield handler.post(rtip_desc['id'])
+
+        requests = yield custodian.get_identityaccessrequest_list(1, self.dummy_custodian['id'], helpers.USER_PRV_KEY)
+        self.assertEqual([r['request_motivation'] for r in requests], ['motivation'])
 
 
 class TestIdentityAccessRequestsCollection(helpers.TestHandlerWithPopulatedDB):
@@ -1441,3 +1966,116 @@ class TestIdentityAccessRequestsCollection(helpers.TestHandlerWithPopulatedDB):
         for rtip_desc in rtip_descs:
             handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
             yield handler.post(rtip_desc['id'])
+
+    @transact
+    def remove_user_key(self, session, user_id):
+        with allow_key_change(session):
+            session.query(models.User).filter(models.User.id == user_id).update({'crypto_pub_key': ''}, synchronize_session=False)
+
+    @inlineCallbacks
+    def test_request_is_addressed_to_the_custodians_having_a_key(self):
+        # A custodian still to perform the first login has no key: the
+        # request is addressed to the others, and refused when there is no other
+        body = {
+            'request_motivation': ''
+        }
+
+        rtip_desc = (yield self.get_rtips())[0]
+
+        custodian2 = yield helpers.create_user(1, None, self.get_dummy_user('custodian', 'custodian2'), 'en')
+        yield self.remove_user_key(custodian2['id'])
+
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        iar = yield handler.post(rtip_desc['id'])
+        self.assertEqual(iar['reply'], 'pending')
+
+        # Only the custodians it is addressed to are told of it: the others
+        # would not find it
+        @transact
+        def notified(session, user_id):
+            address = session.query(models.User.mail_address).filter(models.User.id == user_id).one()[0]
+            return session.query(models.Mail).filter(models.Mail.address == address).count()
+
+        self.assertTrue((yield notified(self.dummy_custodian['id'])))
+        self.assertFalse((yield notified(custodian2['id'])))
+
+        yield custodian.update_identityaccessrequest(1, self.dummy_custodian['id'], iar['id'],
+                                                     {'reply': 'denied', 'reply_motivation': ''})
+
+        yield self.remove_user_key(self.dummy_custodian['id'])
+
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield self.assertFailure(handler.post(rtip_desc['id']), errors.ForbiddenOperation)
+
+    @inlineCallbacks
+    def test_request_is_refused_while_a_pending_one_can_still_be_replied(self):
+        # A recipient could otherwise issue requests over and over on the
+        # same report, each of them mailed to every custodian.
+        body = {
+            'request_motivation': ''
+        }
+
+        rtip_desc = (yield self.get_rtips())[0]
+
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        iar = yield handler.post(rtip_desc['id'])
+        self.assertEqual(iar['reply'], 'pending')
+
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield self.assertFailure(handler.post(rtip_desc['id']), errors.ForbiddenOperation)
+
+        handler = self.request(body, role='receiver', user_id=self.dummy_receiver_2['id'])
+        yield self.assertFailure(handler.post(rtip_desc['id']), errors.ForbiddenOperation)
+
+        # The custodian the request was addressed to is not there anymore to
+        # reply: the report is not left without a way to ask for the identity
+        yield self.set_user_enabled(self.dummy_custodian['id'], False)
+
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield handler.post(rtip_desc['id'])
+
+    @inlineCallbacks
+    def test_authorized_request_prevails_over_the_following_ones(self):
+        # A request issued while another one is pending is accepted when the
+        # custodians of the first one are not there anymore to reply but,
+        # denied, does not hide the identity that the first one has disclosed.
+        body = {
+            'request_motivation': ''
+        }
+
+        custodian2 = yield helpers.create_user(1, None, self.get_dummy_user('custodian', 'custodian2'), 'en')
+        yield self.mock_users_keys()
+        yield self.set_user_enabled(custodian2['id'], False)
+
+        rtip_desc = (yield self.get_rtips())[0]
+
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        iar1 = yield handler.post(rtip_desc['id'])
+        self.assertEqual(iar1['reply'], 'pending')
+
+        # The custodian of the first request leaves and another one arrives
+        yield self.set_user_enabled(self.dummy_custodian['id'], False)
+        yield self.set_user_enabled(custodian2['id'], True)
+
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        iar2 = yield handler.post(rtip_desc['id'])
+        self.assertEqual(iar2['reply'], 'pending')
+
+        # The custodian of the first request comes back and authorizes it
+        yield self.set_user_enabled(self.dummy_custodian['id'], True)
+
+        yield custodian.update_identityaccessrequest(1, self.dummy_custodian['id'], iar1['id'],
+                                                     {'reply': 'authorized', 'reply_motivation': ''},
+                                                     helpers.USER_PRV_KEY)
+
+        yield custodian.update_identityaccessrequest(1, custodian2['id'], iar2['id'],
+                                                     {'reply': 'denied', 'reply_motivation': ''},
+                                                     helpers.USER_PRV_KEY)
+
+        rtip_desc = (yield self.get_rtips())[0]
+        self.assertEqual(rtip_desc['iar']['id'], iar1['id'])
+        self.assertEqual(rtip_desc['iar']['reply'], 'authorized')
+
+        # Once authorized no other request is accepted
+        handler = self.request(body, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield self.assertFailure(handler.post(rtip_desc['id']), errors.ForbiddenOperation)

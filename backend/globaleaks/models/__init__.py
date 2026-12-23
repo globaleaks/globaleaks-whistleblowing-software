@@ -12,7 +12,7 @@ from globaleaks.models.enums import EnumFieldAttrType, EnumFieldInstance, \
     EnumFieldOptionScoreType, EnumExchangeType, EnumStateFile, \
     EnumSupportRequestStatus, EnumUserRole, EnumUserStatus, EnumVisibility
 from globaleaks.models.properties import JSON, Boolean, CheckConstraint, \
-    Column, DateTime, Enum, ForeignKeyConstraint, Integer, UnicodeText, \
+    Column, DateTime, Enum, ForeignKeyConstraint, Index, Integer, UnicodeText, \
     UniqueConstraint, declarative_base, declared_attr, uuid4
 from globaleaks.utils.utility import datetime_now, datetime_never, datetime_null
 
@@ -41,8 +41,6 @@ user_permissions = admin_permissions + [
     'can_transfer_access_to_reports',
     'can_reopen_reports',
     'can_send_communications',
-    'can_change_status',
-    'can_change_label',
     'can_configure_statistical_report_templates'
 ]
 
@@ -254,12 +252,14 @@ class _AuditLog(Model):
     __table_args__ = {'sqlite_autoincrement': True}
 
     id = Column(Integer, primary_key=True)
-    tid = Column(Integer, default=1)
+    tid = Column(Integer, default=1, index=True)
     date = Column(DateTime, default=datetime_now, nullable=False)
     type = Column(UnicodeText(24), default='', nullable=False)
     user_id = Column(UnicodeText(36))
-    object_id = Column(UnicodeText(36))
+    object_id = Column(UnicodeText(36), index=True)
     data = Column(JSON)
+    # The key that encrypts data: '' none, 'log' the key of the logs of the site, 'tip' the key of the report
+    crypto_key = Column(UnicodeText(3), default='', nullable=False)
 
 
 class _Comment(Model):
@@ -274,7 +274,7 @@ class _Comment(Model):
     author_id = Column(UnicodeText(36))
     content = Column(UnicodeText, nullable=False)
     visibility = Column(Enum(EnumVisibility), default='public', nullable=False)
-    new = Column(Boolean, default=True, nullable=False)
+    new = Column(Boolean, default=True, nullable=False, index=True)
     hash_sha256 = Column(UnicodeText(64), default='', nullable=True)
     hash_sha512 = Column(UnicodeText(128), default='', nullable=True)
     state = Column(Enum(EnumStateFile), default='pending', nullable=False)
@@ -294,7 +294,9 @@ class _Config(Model):
 
     @declared_attr
     def __table_args__(self):
-        return ForeignKeyConstraint(['tid'], ['tenant.id'], ondelete='CASCADE', deferrable=True, initially='DEFERRED'),
+        # The sites are looked up by the value of a variable, as a profile is by its uuid
+        return (ForeignKeyConstraint(['tid'], ['tenant.id'], ondelete='CASCADE', deferrable=True, initially='DEFERRED'),
+                Index('ix_config_var_name_value', 'var_name', 'value'))
 
     def __init__(self, values=None):
         """
@@ -477,7 +479,7 @@ STATISTICAL_CHOICE_TYPES = ('selectbox', 'multichoice', 'checkbox')
 class _Field(Model):
     __tablename__ = 'field'
 
-    id = Column(UnicodeText(36), primary_key=True, default=uuid4)
+    id = Column(UnicodeText(128), primary_key=True, default=uuid4)
     tid = Column(Integer, default=1, nullable=False)
     x = Column(Integer, default=0, nullable=False)
     y = Column(Integer, default=0, nullable=False)
@@ -490,11 +492,11 @@ class _Field(Model):
     multi_entry = Column(Boolean, default=False, nullable=False)
     triggered_by_score = Column(Integer, default=0, nullable=False)
     step_id = Column(UnicodeText(36), index=True)
-    fieldgroup_id = Column(UnicodeText(36), index=True)
+    fieldgroup_id = Column(UnicodeText(128), index=True)
     type = Column(UnicodeText, default='inputbox', nullable=False)
     instance = Column(Enum(EnumFieldInstance), default='instance', nullable=False)
-    template_id = Column(UnicodeText(36), index=True)
-    template_override_id = Column(UnicodeText(36), index=True)
+    template_id = Column(UnicodeText(128), index=True)
+    template_override_id = Column(UnicodeText(128), index=True)
     statistical = Column(Boolean, default=False, nullable=False)
 
     @declared_attr
@@ -516,7 +518,7 @@ class _Field(Model):
 class _FieldAttr(Model):
     __tablename__ = 'fieldattr'
 
-    field_id = Column(UnicodeText(36), primary_key=True)
+    field_id = Column(UnicodeText(128), primary_key=True)
     name = Column(UnicodeText, primary_key=True)
     type = Column(Enum(EnumFieldAttrType), nullable=False)
     value = Column(JSON, default=dict, nullable=False)
@@ -550,8 +552,8 @@ class _FieldAttr(Model):
 class _FieldOption(Model):
     __tablename__ = 'fieldoption'
 
-    id = Column(UnicodeText(36), primary_key=True, default=uuid4)
-    field_id = Column(UnicodeText(36), nullable=False, index=True)
+    id = Column(UnicodeText(128), primary_key=True, default=uuid4)
+    field_id = Column(UnicodeText(128), nullable=False, index=True)
     order = Column(Integer, default=0, nullable=False)
     label = Column(JSON, default=dict, nullable=False)
     hint1 = Column(JSON, default=dict, nullable=False)
@@ -575,8 +577,8 @@ class _FieldOption(Model):
 class _FieldOptionTriggerField(Model):
     __tablename__ = 'fieldoptiontriggerfield'
 
-    option_id = Column(UnicodeText(36), primary_key=True)
-    object_id = Column(UnicodeText(36), primary_key=True)
+    option_id = Column(UnicodeText(128), primary_key=True)
+    object_id = Column(UnicodeText(128), primary_key=True)
     sufficient = Column(Boolean, default=True, nullable=False)
 
     @declared_attr
@@ -588,8 +590,8 @@ class _FieldOptionTriggerField(Model):
 class _FieldOptionTriggerStep(Model):
     __tablename__ = 'fieldoptiontriggerstep'
 
-    option_id = Column(UnicodeText(36), primary_key=True)
-    object_id = Column(UnicodeText(36), primary_key=True)
+    option_id = Column(UnicodeText(128), primary_key=True)
+    object_id = Column(UnicodeText(128), primary_key=True)
     sufficient = Column(Boolean, default=True, nullable=False)
 
     @declared_attr
@@ -666,8 +668,8 @@ class _InternalFile(Model):
     name = Column(UnicodeText, nullable=False)
     content_type = Column(JSON, default='', nullable=False)
     size = Column(JSON, default='', nullable=False)
-    new = Column(Boolean, default=True, nullable=False)
-    reference_id = Column(UnicodeText(36), default='', nullable=False)
+    new = Column(Boolean, default=True, nullable=False, index=True)
+    reference_id = Column(UnicodeText(128), default='', nullable=False)
     hash_sha256 = Column(UnicodeText(64), default='', nullable=True)
     hash_sha512 = Column(UnicodeText(128), default='', nullable=True)
     state = Column(Enum(EnumStateFile), default='pending', nullable=False)
@@ -862,7 +864,7 @@ class _WhistleblowerFile(Model):
     internalfile_id = Column(UnicodeText(36), nullable=False, index=True)
     receivertip_id = Column(UnicodeText(36), nullable=False, index=True)
     access_date = Column(DateTime, default=datetime_null, nullable=False)
-    new = Column(Boolean, default=True, nullable=False)
+    new = Column(Boolean, default=True, nullable=False, index=True)
 
     @declared_attr
     def __table_args__(self):
@@ -884,7 +886,7 @@ class _ReceiverTip(Model):
     access_date = Column(DateTime, default=datetime_null, nullable=False)
     last_access = Column(DateTime, default=datetime_null, nullable=False)
     last_notification = Column(DateTime, default=datetime_null, nullable=False)
-    new = Column(Boolean, default=True, nullable=False)
+    new = Column(Boolean, default=True, nullable=False, index=True)
     enable_notifications = Column(Boolean, default=True, nullable=False)
     crypto_tip_prv_key = Column(UnicodeText(84), default='', nullable=False)
     deprecated_crypto_files_prv_key = Column(UnicodeText(84), default='', nullable=False)
@@ -903,7 +905,7 @@ class _Redaction(Model):
     __tablename__ = 'redaction'
 
     id = Column(UnicodeText(36), primary_key=True, default=uuid4)
-    reference_id = Column(UnicodeText(36), nullable=False)
+    reference_id = Column(UnicodeText(128), nullable=False)
     entry = Column(UnicodeText, default='0', nullable=False)
     internaltip_id = Column(UnicodeText(36), nullable=False, index=True)
     temporary_redaction = Column(JSON, default=dict, nullable=False)
@@ -1107,6 +1109,7 @@ class _User(Model):
     crypto_rec_key = Column(UnicodeText(80), default='', nullable=False)
     crypto_bkp_key = Column(UnicodeText(84), default='', nullable=False)
     crypto_global_stat_prv_key = Column(UnicodeText(84), default='', nullable=True)
+    crypto_log_prv_key = Column(UnicodeText(84), default='', nullable=False)
     crypto_escrow_prv_key = Column(UnicodeText(84), default='', nullable=False)
     crypto_escrow_bkp1_key = Column(UnicodeText(84), default='', nullable=False)
     crypto_escrow_bkp2_key = Column(UnicodeText(84), default='', nullable=False)
@@ -1123,7 +1126,7 @@ class _User(Model):
     idp_id = Column(UnicodeText, default='', nullable=False)
     crypto_support_prv_key = Column(UnicodeText, default='', nullable=False)
 
-    # BEGIN of PGP key fields
+    # BEGIN of PGP key fields: no longer used, kept until their removal from the database
     pgp_key_fingerprint = Column(UnicodeText, default='', nullable=False)
     pgp_key_public = Column(UnicodeText, default='', nullable=False)
     pgp_key_expiration = Column(DateTime, default=datetime_null, nullable=False)
@@ -1182,7 +1185,7 @@ class _ReceiverFile(Model):
     access_date = Column(DateTime, default=datetime_null, nullable=False)
     description = Column(UnicodeText, default="", nullable=False)
     visibility = Column(Enum(EnumVisibility), default='public', nullable=False)
-    new = Column(Boolean, default=True, nullable=False)
+    new = Column(Boolean, default=True, nullable=False, index=True)
     hash_sha256 = Column(UnicodeText(64), default='', nullable=True)
     hash_sha512 = Column(UnicodeText(128), default='', nullable=True)
     state = Column(Enum(EnumStateFile), default='pending', nullable=False)
@@ -1552,10 +1555,7 @@ class User(_User, Base):
 
 
 class WhistleblowerFile(_WhistleblowerFile, Base):
-    @declared_attr
-    def __table_args__(self):
-        return (ForeignKeyConstraint(['internalfile_id'], ['internalfile.id'], ondelete='CASCADE', deferrable=True, initially='DEFERRED'),
-                ForeignKeyConstraint(['receivertip_id'], ['receivertip.id'], ondelete='CASCADE', deferrable=True, initially='DEFERRED'))
+    pass
 
 
 class _StatisticalReportTemplate(Model):

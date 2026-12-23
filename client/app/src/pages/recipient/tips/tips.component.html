@@ -34,7 +34,10 @@
   </div>
   <div id="TipList" class="row mt-2" [class.show-list-controls]="showListControls">
     <div class="col-md-12 table-responsive">
-      <app-paginated-interface [mode]="'table'" [hoverRows]="true" [items]="table.result" [orderBy]="table.orderBy" [orderDesc]="table.orderDesc" [filterOptLabel]="'Show only unread' | translate" [filterOptFn]="filterNewOrUpdated">
+      @if (searchFailed) {
+        <div class="alert alert-warning" role="status">{{ "The search on the contents of the reports is not available." | translate }}</div>
+      }
+      <app-paginated-interface [mode]="'table'" [hoverRows]="true" [items]="table.result" [orderBy]="table.orderBy" [orderDesc]="table.orderDesc" [filterOptLabel]="'Show only unread' | translate" [filterOptFn]="filterNewOrUpdated" [searchMatches]="searchMatches" (searchChange)="onSearchChange($event)">
         <ng-template #header>
           <!-- On a phone the headers are a panel above the cards: each one still sorts and filters -->
           <tr role="row">

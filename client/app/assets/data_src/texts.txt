@@ -20,6 +20,7 @@ Address
 Admin
 Administrators authorized to change user passwords:
 Advanced
+After the change the current key will be invalidated and a new key will be generated.
 All
 Allow the recipient to edit the reports' expiration date
 Allow the recipient to delete reports
@@ -49,7 +50,6 @@ Authorization
 Authorize
 Authorize access to the reporting person's identity
 Authorized
-Auto-renewal
 Automatic
 Automatic configuration
 Available disk space
@@ -64,13 +64,13 @@ Cancel
 Case management
 Certificate
 Certificate Signing Request
+Change
 Change status
 Change your password
 Changelog
 Channel
 Channels
 Check your inbox to activate it.
-Checkbox
 Checkbox label
 City
 Clone
@@ -110,7 +110,6 @@ Description
 Deselect
 Deselect all
 Details
-Details of the PGP key:
 Devices
 Disable
 Disable notifications to administrators
@@ -121,11 +120,9 @@ Disable the privacy panel
 Disable two factor authentication
 Disabled
 Disclaimer
-Display options alphabetically
 Download
 Download copy of the Privacy Policy
 Download the Tor Browser
-Duplicate
 Each entry must be separated with a comma.
 Earliest selectable date
 Edit
@@ -133,7 +130,6 @@ Edit the expiration date
 Email
 Email address
 Enable
-Enable PGP
 Enable administrators to change user passwords
 Enable custom privacy panel
 Enable email notifications
@@ -145,7 +141,6 @@ Enable simplified login
 Enable terms of service
 Enable two factor authentication
 Enabled
-Enter a name for the copy
 Enter a report
 Enter the two factor authentication code
 Enter your account recovery key to complete the password reset procedure
@@ -165,7 +160,6 @@ Files
 Files attached by recipients
 Fill the additional questionnaire
 Filters
-Fingerprint
 First
 Fiscal code
 Footer
@@ -258,7 +252,7 @@ Move left
 Move right
 Move up
 Multi-line text input
-Multiple choice input
+Multiple choice
 Multiplier
 Name
 Network
@@ -298,7 +292,6 @@ Please note that all the associated data will be permanently deleted.
 Please select your account:
 Preferences
 Presentation
-Preview
 Previous
 Print
 Privacy Policy
@@ -364,6 +357,7 @@ Role
 Roles enabled to use the platform without Tor
 Root domain used for secondary sites
 Row
+Single choice
 SMTP email address
 SMTP server address
 SMTP server port
@@ -382,18 +376,15 @@ Select all recipients by default
 Select an option
 Select the recipients of your report
 Select your language
-Selection box
 Send
 Send a test email to your email address.
 Send activation link
 Send reset link
 Set a reminder
 Set the value to 0 to disable this feature.
-Set up encryption by providing a PGP public key
 Settings
 Severity
 Show
-Show channels in alphabetical order
 Show recipients in alphabetical order
 Show the questionnaire navigation interface
 Sign up
@@ -495,7 +486,6 @@ Use the first site for administrative purposes only
 User
 Username
 Users
-Using automatic HTTPS configuration will handle the entire process of requesting, enabling and renewing certificates from the Let's Encrypt Certificate Authority.
 Valid until:
 Validation of email address change in progress.
 Value
@@ -707,6 +697,7 @@ Not customizable
 Enable login by access code
 Not in use
 Colors
-Update available
-The report has been updated.
+The search on the contents of the reports is not available.
+Update available.
+Refresh the page to see the new contents.
 The report has been updated since your last visit.

@@ -42,7 +42,6 @@ import {TipAuditLogComponent} from "@app/shared/modals/tip-audit-log/tip-audit-l
 import {AccessCodeComponent} from "@app/shared/modals/access-code/access-code.component";
 import {ExchangeReportComponent} from "@app/shared/modals/exchange-report/exchange-report.component";
 import {ConfirmationComponent} from "@app/shared/modals/confirmation/confirmation.component";
-import {RenderSchedulerService} from "@app/shared/services/render-scheduler.service";
 import {
   RequestAdditionalQuestionnaireComponent
 } from "@app/shared/modals/request-additional-questionnaire/request-additional-questionnaire.component";
@@ -96,8 +95,6 @@ export class TipComponent implements OnInit {
   private readonly titleService = inject(TitleService);
   private readonly websocketService = inject(WebsocketService);
   private readonly destroyRef = inject(DestroyRef);
-  private readonly renderScheduler = inject(RenderSchedulerService);
-  private noticeTimeout: ReturnType<typeof setTimeout>;
 
 
   tip_id: string | null;
@@ -120,29 +117,26 @@ export class TipComponent implements OnInit {
     });
 
     this.websocketService.connect();
+    this.destroyRef.onDestroy(() => this.appDataService.notice = "");
     this.websocketService.events.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(event => {
       if (event.id === this.tip_id) {
         this.updateAvailable = true;
-        this.showUpdateNotice();
+        this.appDataService.notice = "Refresh the page to see the new contents.";
+        this.utils.scrollToTop();
       }
     });
-  }
-
-  showUpdateNotice() {
-    this.appDataService.notice = "The report has been updated.";
-    clearTimeout(this.noticeTimeout);
-    this.noticeTimeout = setTimeout(() => {
-      this.appDataService.notice = "";
-      this.renderScheduler.schedule();
-    }, 3000);
   }
 
   loadTipData(tipId: string | null = this.activatedRoute.snapshot.paramMap.get("tip_id"), visit = false) {
     this.tip_id = tipId;
     this.updateAvailable = false;
+    this.appDataService.notice = "";
     const requestObservable: Observable<any> = this.httpService.receiverTip(this.tip_id);
     this.loading = true;
-    this.RTipService.reset();
+    // Kept while the same report is read again: it stays on screen and its actions act on it
+    if (this.RTipService.tip.id !== tipId) {
+      this.RTipService.reset();
+    }
     requestObservable.subscribe(
       {
         next: (response: RecieverTipData) => {
@@ -206,13 +200,11 @@ export class TipComponent implements OnInit {
   }
 
   canChangeStatus() {
-    return this.preferencesService.dataModel.profile.permissions.can_change_status &&
-           this.ownsReport();
+    return this.ownsReport();
   }
 
   canChangeLabel() {
-    return this.preferencesService.dataModel.profile.permissions.can_change_label &&
-           this.ownsReport();
+    return this.ownsReport();
   }
 
   canSetReminder() {

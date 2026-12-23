@@ -21,6 +21,28 @@ class TestContextsCollection(helpers.TestCollectionHandler):
         }
     }
 
+    @inlineCallbacks
+    def test_put_order_elements(self):
+        for _ in range(3):
+            yield context.create_context(1, self.session, self.get_dummy_request(), 'en')
+
+        contexts = yield context.get_contexts(1, 'en')
+        ids = [c['id'] for c in contexts][::-1]
+
+        handler = self.request({'operation': 'order_elements', 'args': {'ids': ids}}, role='admin')
+        yield handler.put()
+
+        contexts = yield context.get_contexts(1, 'en')
+        self.assertEqual([c['id'] for c in sorted(contexts, key=lambda c: c['order'])], ids)
+
+        # Each context is to be given an order, once
+        for ids in (ids[1:], ids + ids[:1], ['unknown'], [{}], [[]], 'unknown', None):
+            handler = self.request({'operation': 'order_elements', 'args': {'ids': ids}}, role='admin')
+            yield self.assertFailure(handler.put(), errors.InputValidationError)
+
+        handler = self.request({'operation': 'order_elements', 'args': {}}, role='admin')
+        yield self.assertFailure(handler.put(), errors.InputValidationError)
+
 
 class TestContextInstance(helpers.TestInstanceHandler):
     _handler = context.ContextInstance
@@ -41,7 +63,7 @@ class TestContextInstance(helpers.TestInstanceHandler):
 
         handler = self.request(data, role='admin')
 
-        self.assertRaises(errors.InvalidAuthentication, handler.delete, data['id'])
+        yield self.assertFailure(handler.delete(data['id']), errors.InvalidAuthentication)
 
     @inlineCallbacks
     def test_delete_with_confirmation(self):

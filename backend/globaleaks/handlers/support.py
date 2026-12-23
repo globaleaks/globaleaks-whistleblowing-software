@@ -3,7 +3,6 @@ import json
 from collections import defaultdict
 
 from nacl.encoding import Base64Encoder
-from nacl.public import PrivateKey
 from twisted.internet.defer import inlineCallbacks, returnValue
 
 from globaleaks import models
@@ -106,7 +105,7 @@ def private_key_matches_public(private_key, expected_public_key):
         return False
 
     try:
-        derived_public_key = PrivateKey(private_key, Base64Encoder).public_key.encode(Base64Encoder).decode()
+        derived_public_key = GCE.get_public_key(private_key).decode()
         return GCE.check_equality(expected_public_key, derived_public_key)
     except (TypeError, ValueError, CryptoError):
         return False
@@ -321,6 +320,8 @@ def db_initialize_support(session, tid):
     root_support_public_key = get_support_config(session, 1, 'crypto_support_pub_key')
 
     if tid != 1 and not root_support_public_key:
+        # The key of the root tenant, holding the ones of the others, is created by the first
+        # tenant needing it (e.g. a site created by signup), on behalf of the system
         db_initialize_support(session, 1)
         root_support_public_key = get_support_config(session, 1, 'crypto_support_pub_key')
 
@@ -375,7 +376,7 @@ def session_public_key(user_session):
         return ''
 
     try:
-        return PrivateKey(user_session.cc, Base64Encoder).public_key.encode(Base64Encoder).decode()
+        return GCE.get_public_key(user_session.cc).decode()
     except (TypeError, ValueError, CryptoError):
         return ''
 
@@ -403,6 +404,8 @@ def create_support_request(session, tid, user_session, mail_address, content, id
 
     support_request = models.SupportRequest()
     support_request.tid = tid
+    # The counter is a variable of the configuration, that the requesters (the
+    # anonymous ones included) do not write: incremented on behalf of the system
     support_request.progressive = db_assign_support_progressive(session, tid)
     support_request.author_id = author.id if author is not None else None
     support_request.crypto_pub_key = thread_public_key
@@ -649,14 +652,14 @@ def create_admin_support_message(session, tid, user_session, support_request_id,
                                 models.User.id == support_request.author_id) \
                         .one_or_none()
         if author is not None and author.notification and author.mail_address:
-            notification = {'address': author.mail_address, 'pgp_key_public': author.pgp_key_public, 'content_free': True, 'body': ''}
+            notification = {'address': author.mail_address, 'content_free': True, 'body': ''}
     else:
         try:
             address = decrypt_ciphertext(thread_private_key, support_request.mail_address)
         except Exception:
             raise errors.ForbiddenOperation
 
-        notification = {'address': address, 'pgp_key_public': '', 'content_free': False, 'body': defang(content)}
+        notification = {'address': address, 'content_free': False, 'body': defang(content)}
 
     db_log(session, tid=request_tid, type='reply_support_request', user_id=user_session.user_id, object_id=support_request.id, data={'message_id': message.id})
 
@@ -842,7 +845,7 @@ class AdminSupportMessage(BaseHandler):
         message, notification = yield create_admin_support_message(self.request.tid, self.session, support_request_id, request['content'])
         if notification is not None:
             try:
-                yield self.state.schedule_support_reply_email(self.request.tid, notification['address'], notification['body'], notification['pgp_key_public'], notification['content_free'])
+                yield self.state.schedule_support_reply_email(self.request.tid, notification['address'], notification['body'], notification['content_free'])
             except Exception:
                 log.err("Unable to queue support reply notification", tid=self.request.tid)
 

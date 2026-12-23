@@ -1,4 +1,4 @@
-import {Component, ElementRef, OnInit, inject, input, viewChild, output} from "@angular/core";
+import {Component, ElementRef, OnInit, inject, input, output} from "@angular/core";
 import {TranslatePipe} from "@ngx-translate/core";
 import {NgForm, FormsModule} from "@angular/forms";
 import {NgbModal, NgbTooltipModule} from "@ng-bootstrap/ng-bootstrap";
@@ -16,7 +16,6 @@ import {Observable} from "rxjs";
 import {User, UserProfile} from "@app/models/resolvers/user-resolver-model";
 import {nodeResolverModel} from "@app/models/resolvers/node-resolver-model";
 import {preferenceResolverModel} from "@app/models/resolvers/preference-resolver-model";
-import {DatePipe} from "@angular/common";
 import {ImageUploadDirective} from "@app/shared/directive/image-upload.directive";
 import {CryptoService} from "@app/shared/services/crypto.service";
 import {ListItemComponent} from "@app/shared/components/list-item/list-item.component";
@@ -25,7 +24,7 @@ import {ListItemComponent} from "@app/shared/components/list-item/list-item.comp
     selector: "src-user-editor",
     templateUrl: "./user-editor.component.html",
     standalone: true,
-    imports: [TranslatePipe, ImageUploadDirective, FormsModule, NgbTooltipModule, DatePipe, ListItemComponent]
+    imports: [TranslatePipe, ImageUploadDirective, FormsModule, NgbTooltipModule, ListItemComponent]
 })
 export class UserEditorComponent implements OnInit {
   private readonly modalService = inject(NgbModal);
@@ -47,7 +46,6 @@ export class UserEditorComponent implements OnInit {
   readonly expanded = input(false);
   readonly deleted = output<string>();
   readonly cloned = output<void>();
-  readonly uploaderInput = viewChild<ElementRef>("uploader");
   editing = false;
   filteredProfiles: UserProfile[];
   changePasswordArgs: { password_change_needed: string };
@@ -132,23 +130,7 @@ export class UserEditorComponent implements OnInit {
   }
 
   saveUser(userData: User) {
-    const user = userData;
-    if (user.pgp_key_remove) {
-      user.pgp_key_public = "";
-    }
-
-    if (user.pgp_key_public !== "") {
-      user.pgp_key_remove = false;
-    }
-
-    return this.utilsService.updateAdminUser(userData.id, userData).subscribe({
-      error:()=>{
-        const uploaderInput = this.uploaderInput();
-        if (uploaderInput) {
-          uploaderInput.nativeElement.value = "";
-        }
-      }
-    });
+    return this.utilsService.updateAdminUser(userData.id, userData).subscribe();
   }
 
   cloneUser(user: User) {
@@ -191,17 +173,6 @@ export class UserEditorComponent implements OnInit {
   resetUserPassword(user: User) {
     this.utilsService.runAdminOperation("send_password_reset_email", {"value": user.id}, true).subscribe();
   }
-
-  loadPublicKeyFile(files: FileList | null, user:User) {
-    const file = files?.[0];
-    if (file) {
-      this.utilsService.readFileAsText(file)
-        .subscribe((txt: string) => {
-          this.user().pgp_key_public = txt;
-          return this.saveUser(user);
-        });
-    }
-  };
 
   getUserID() {
     return this.authenticationData.session?.user_id;

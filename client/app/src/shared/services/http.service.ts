@@ -1,5 +1,6 @@
 import {Injectable, inject} from "@angular/core";
-import {HttpClient, HttpHeaders, HttpResponse} from "@angular/common/http";
+import {HttpClient, HttpContext, HttpHeaders, HttpResponse} from "@angular/common/http";
+import {BACKGROUND_REQUEST} from "@app/services/root/background-request";
 import {Observable} from "rxjs";
 import {tap} from "rxjs/operators";
 import {PasswordRecoveryResponseModel} from "@app/models/authentication/password-recovery-response-model";
@@ -144,6 +145,12 @@ export class HttpService {
       operation: string,
       args: Record<string, string>
     }>("api/user/operations", data, options);
+  }
+
+  requestRecoveryKeyChange(confirmation: string): Observable<string> {
+    const headers = {"X-Confirmation": confirmation};
+    return this.httpClient.put("api/user/operations", {"operation": "change_recovery_key", "args": {}},
+                               {headers, responseType: "text"});
   }
 
   requestOperationsRecovery(data: {
@@ -420,6 +427,14 @@ export class HttpService {
     return this.httpClient.get<rtipResolverModel[]>("api/recipient/rtips");
   }
 
+  // The ids of the reports whose label or answers contain a term: the answers
+  // are searched by the server and never leave it
+  searchReceiverTips(term: string): Observable<string[]> {
+    return this.httpClient.post<string[]>("api/recipient/rtips/search", {term}, {
+      context: new HttpContext().set(BACKGROUND_REQUEST, true)
+    });
+  }
+
   requestStatisticsResource(filters?: {
     context_id?: string,
     channel?: (string | number)[],
@@ -597,6 +612,17 @@ export class HttpService {
 
   requestDeleteAdminQuestionareField(id: string): Observable<Field> {
     return this.httpClient.delete<Field>("api/admin/fields/" + id);
+  }
+
+  // The options of a question as a CSV: added to the ones of the question, or replacing them
+  requestLoadAdminFieldOptions(id: string, csv: string, replace: boolean): Observable<Field> {
+    const url = "api/admin/fields/" + id + "/options";
+    const headers = new HttpHeaders({"Content-Type": "text/csv"});
+    return replace ? this.httpClient.put<Field>(url, csv, {headers}) : this.httpClient.post<Field>(url, csv, {headers});
+  }
+
+  requestResetAdminFieldOptions(id: string): Observable<Field> {
+    return this.httpClient.delete<Field>("api/admin/fields/" + id + "/options");
   }
 
   requestUpdateAdminContext(param: contextResolverModel, id: string): Observable<contextResolverModel> {

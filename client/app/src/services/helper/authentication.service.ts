@@ -68,7 +68,7 @@ export class AuthenticationService {
       if (res.type === "provisioning") {
         this.requireUsername = false;
         this.loginData.loginUsername = "";
-        await this.login(0, "", "", "");
+        await this.login("", "", "");
         return;
       }
 
@@ -138,7 +138,7 @@ export class AuthenticationService {
     );
   }
 
-  async login(tid?: number, username?: string, password?: string | undefined, authcode?: string | undefined, authtoken?: string | null, callback?: () => void) {
+  async login(username?: string, password?: string | undefined, authcode?: string | undefined, authtoken?: string | null, callback?: () => void) {
     this.appDataService.updateShowLoadingPanel(true);
 
     try {
@@ -174,7 +174,6 @@ export class AuthenticationService {
           requestObservable = this.httpService.requestWhistleBlowerLogin(JSON.stringify({"receipt": password}), authHeader);
         } else {
           requestObservable = this.httpService.requestGeneralLogin(JSON.stringify({
-            "tid": tid,
             "username": username,
             "password": password,
             "authcode": authcode
@@ -184,13 +183,6 @@ export class AuthenticationService {
 
       requestObservable.pipe(finalize(() => this.appDataService.updateShowLoadingPanel(false))).subscribe({
           next: (response: Session) => {
-            if (response.redirect) {
-              response.redirect = this.sanitizer.sanitize(SecurityContext.URL, response.redirect) || '';
-              if (response.redirect) {
-                void this.router.navigate([response.redirect]);
-              }
-            }
-
             if (response.role === "whistleblower") {
               response.homepage = "/";
             } else {
@@ -347,16 +339,27 @@ export class AuthenticationService {
 
   logout(callback?: () => void) {
     const requestObservable = this.httpService.requestDeleteUserSession();
+
+    // The session is closed in the page even when the server could not be told:
+    // left in place, the user that asked to log out stayed logged in
+    const closeSession = () => {
+      this.reset();
+
+      // A session the server no longer knows is already closed by the
+      // interceptor: closed again, it would be taken for the one of a recipient
+      if (this.session) {
+        this.deleteSession();
+      }
+
+      if (callback) {
+        callback();
+      }
+    };
+
     requestObservable.subscribe(
       {
-        next: () => {
-          this.reset();
-          this.deleteSession();
-
-          if (callback) {
-            callback();
-          }
-        }
+        next: closeSession,
+        error: closeSession
       }
     );
   };

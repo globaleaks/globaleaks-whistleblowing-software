@@ -157,13 +157,9 @@ export class InsertReportComponent implements OnInit, OnDestroy {
   }
 
   uploading() {
-    for (const key in this.uploads) {
-      if (this.uploads[key].flowJs && this.uploads[key].flowJs.isUploading()) {
-        return true;
-      }
-    }
-
-    return false;
+    // As the other forms: a chunk still being prepared (e.g. signed) is not
+    // uploading yet, and the report would be entered without its file
+    return this.utilsService.isUploading(this.uploads);
   }
 
   completeSubmission() {
@@ -189,6 +185,15 @@ export class InsertReportComponent implements OnInit, OnDestroy {
       }
 
       this.stopWatchingUploads();
+
+      // A file whose upload failed would be missing from the report: give the form
+      // back to the user, that can upload the file again or remove it and then submit.
+      if (this.utilsService.hasFailedUploads(this.uploads)) {
+        this.done = false;
+        this.cdr.markForCheck();
+        return;
+      }
+
       void this.performSubmission();
     }, 1000);
   }

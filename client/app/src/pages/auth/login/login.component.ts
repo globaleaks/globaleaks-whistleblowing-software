@@ -48,7 +48,7 @@ export class LoginComponent implements OnInit {
     this.route.queryParams.subscribe(params => {
       if ("token" in params) {
         const token = params["token"];
-        void this.authentication.login(0, "", "", "", token);
+        void this.authentication.login("", "", "", token);
       } else {
         if (this.authentication.session && this.authentication.session.role !== "whistleblower" && this.authentication.session.homepage) {
           void this.router.navigateByUrl(this.authentication.session.homepage);

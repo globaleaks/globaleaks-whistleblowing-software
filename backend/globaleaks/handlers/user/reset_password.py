@@ -12,7 +12,8 @@ from globaleaks.handlers.admin.node import db_admin_serialize_node
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.user import user_serialize_user
 from globaleaks.models.config import db_get_protected_users
-from globaleaks.orm import db_log, transact
+from globaleaks.orm import db_log, db_write_lock, transact
+from globaleaks.rekeying import db_has_escrow_key, db_pq_user_key
 from globaleaks.rest import requests
 from globaleaks.sessions import Sessions
 from globaleaks.state import State
@@ -21,14 +22,16 @@ from globaleaks.utils.fs import directory_traversal_check
 from globaleaks.utils.utility import datetime_null
 
 
-def db_generate_password_reset_token(session, user):
+def db_generate_password_reset_token(session, user, token=None):
     """
     Transaction for issuing password reset tokens
 
     :param session: An ORM session
     :param user: The user for which issuing a password reset token
+    :param token: The token to issue, generated if not provided
     """
-    token = generateRandomKey()
+    if token is None:
+        token = generateRandomKey()
 
     if user.last_login > datetime_null():
         template = 'password_reset_validation'
@@ -142,11 +145,20 @@ def validate_password_reset(session, reset_token, recovery_key, auth_code, dpop_
 
             if prv_key:
                 enc_key = Base64Encoder.decode(GCE.derive_key(reset_token, user.salt).encode())
-                prv_key = GCE.symmetric_decrypt(enc_key, Base64Encoder.decode(prv_key))
-            else:
+                prv_key = GCE.symmetric_decrypt_b64(enc_key, prv_key)
+
+                # The key embedded in the token may be outdated if the user
+                # key has been upgraded after the generation of the token
+                if not GCE.check_public_key(prv_key, user.crypto_pub_key):
+                    prv_key = ''
+
+            if not prv_key:
                 recovery_key = recovery_key.replace('-', '').upper() + '===='
                 recovery_key = Base32Encoder.decode(recovery_key.encode())
-                prv_key = GCE.symmetric_decrypt(recovery_key, Base64Encoder.decode(user.crypto_bkp_key))
+                prv_key = GCE.symmetric_decrypt_b64(recovery_key, user.crypto_bkp_key)
+
+                if not GCE.check_public_key(prv_key, user.crypto_pub_key):
+                    raise ValueError
         except Exception:
             return {'status': 'require_recovery_key'}
 
@@ -165,10 +177,21 @@ def validate_password_reset(session, reset_token, recovery_key, auth_code, dpop_
 
             return {'status': 'require_two_factor_authentication'}
 
+    # The user is read again under the lock, after the derivation of the keys:
+    # disabling or deleting it meanwhile revokes its sessions before its
+    # commit, and the session opened here from what was read before it would
+    # remain
+    db_write_lock(session)
+
+    user = session.query(models.User).filter(models.User.id == user_id,
+                                             models.User.enabled.is_(True)).one_or_none()
+    if user is None:
+        return {'status': 'invalid_reset_token_provided'}
+
     # Special condition where the user is accessing for the first time via a reset
     # link on a system with no escrow keys.
     if not prv_key:
-        prv_key, _ = GCE.generate_keypair()
+        prv_key, _ = GCE.generate_keypair(pq=db_pq_user_key(session, user.tid))
 
     # Require password change
     user.password_change_needed = True
@@ -181,7 +204,7 @@ def validate_password_reset(session, reset_token, recovery_key, auth_code, dpop_
                                 user.username,
                                 user.role,
                                 prv_key,
-                                user.crypto_escrow_prv_key,
+                                db_has_escrow_key(session, user, prv_key),
                                 sk=user.crypto_support_prv_key,
                                 dpop_jkt=dpop_jkt)
 

@@ -4,7 +4,9 @@ import {computePalette} from "../../app/src/shared/theme/palette";
 // read again until it is the expected one, as the palette arrives with the public data
 const expectRoot = (name: string, value: string) =>
   cy.document().should(doc => {
-    expect(getComputedStyle(doc.documentElement).getPropertyValue(name).trim().toUpperCase(), name).to.eq(value.toUpperCase());
+    // the minified stylesheet writes a transparent color as #0000
+    const actual = getComputedStyle(doc.documentElement).getPropertyValue(name).trim().toUpperCase();
+    expect(actual === "#0000" ? "TRANSPARENT" : actual, name).to.eq(value.toUpperCase());
   });
 
 const expectRoles = (roles: Record<string, string>) => {
@@ -30,7 +32,7 @@ const OFFICIAL_LIGHT = {
   "--gl-footer": "#F2F4F7",
   "--gl-band": "#1F1F1F",
   "--gl-button": "#025A9F",
-  "--gl-button-hover": "#002445",
+  "--gl-button-hover": "#002242",
   "--gl-on-button": "#FFF",
   "--gl-link": "#025A9F",
   "--gl-surface-subtle": "#ECF5FE",
@@ -39,7 +41,7 @@ const OFFICIAL_LIGHT = {
   "--gl-border": "#A5ACB6",
   "--gl-border-input": "#6E7783",
   "--gl-surface-subtle-border": "transparent",
-  "--gl-focus": "#002445",
+  "--gl-focus": "#002242",
   "--gl-warning": "#FE3",
   "--gl-danger": "#E30310"
 };
@@ -48,8 +50,8 @@ const OFFICIAL_DARK = {
   "--gl-bg": "#1F1F1F",
   "--gl-surface": "#1F1F1F",
   "--gl-header": "#1F1F1F",
-  "--gl-footer": "#002445",
-  "--gl-surface-subtle": "#002445",
+  "--gl-footer": "#002242",
+  "--gl-surface-subtle": "#002242",
   "--gl-text": "#F2F4F7",
   "--gl-text-secondary": "#A5ACB6",
   "--gl-link": "#7BBBFE",
@@ -146,7 +148,7 @@ describe("admin configure settings", () => {
       }
     });
     cy.get("#save_settings").click();
-    cy.wait("@saveNode");
+    cy.wait("@saveNode").then(({response}) => expect(response?.body.name).to.eq(original["#project-name-input"]));
     cy.logout();
   });
 

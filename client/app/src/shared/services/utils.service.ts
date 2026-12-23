@@ -29,6 +29,7 @@ import {Option} from "@app/models/whistleblower/wb-tip-data";
 import {Status} from "@app/models/app/public-model";
 import {AppDataService} from "@app/app-data.service";
 import {AuthenticationService} from "@app/services/helper/authentication.service";
+import {SessionActivityService} from "@app/services/helper/session-activity.service";
 import {FlowFile, FlowOptions} from "@flowjs/flow.js";
 import {AcceptAgreementComponent} from "@app/shared/modals/accept-agreement/accept-agreement.component";
 import {WbFile} from "@app/models/app/shared-public-model";
@@ -47,6 +48,7 @@ const HTTP_STATUS_CODES = Array.from({length: 500}, (_, i) => 100 + i);
 })
 export class UtilsService {
   private readonly authenticationService = inject(AuthenticationService);
+  private readonly sessionActivityService = inject(SessionActivityService);
   private readonly appDataService = inject(AppDataService);
   private readonly cryptoService = inject(CryptoService);
   private readonly translateService = inject(TranslateService);
@@ -159,6 +161,21 @@ export class UtilsService {
     return false;
   }
 
+  hasFailedUploads(uploads?: any) {
+    if (uploads) {
+      for (const key in uploads) {
+        const flow = uploads[key]?.flowJs ?? uploads[key];
+        // A failed chunk is never sent again (maxChunkRetries: 0): flow.js marks its file
+        // in error and drops its chunks, so that the file reports itself complete and
+        // isUploading stops waiting for it though it never reached the server.
+        if (flow && Array.isArray(flow.files) && flow.files.some((file: FlowFile) => file.error)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   resumeFileUploads(uploads: any) {
     if (uploads) {
       for (const key in uploads) {
@@ -167,6 +184,14 @@ export class UtilsService {
         // upload is never started, yet isUploading still sees its files incomplete, leaving the
         // additional-questionnaire submit stuck in the "uploading" state.
         const flow = uploads[key]?.flowJs ?? uploads[key];
+
+        // Submitting again is how the files whose upload failed are uploaded again:
+        // it needs no other control nor message, and covers as well the uploads
+        // showing no state of their own, as the voice recordings.
+        if (flow && Array.isArray(flow.files)) {
+          flow.files.filter((file: FlowFile) => file.error).forEach((file: FlowFile) => file.retry());
+        }
+
         flow?.upload();
       }
     }
@@ -948,6 +973,9 @@ export class UtilsService {
       // callback, so each chunk is signed in the async preprocess hook and the
       // resulting DPoP proof is stashed on the chunk for headers() to read.
       preprocess: (chunk: any) => {
+        // An upload in progress keeps the session alive
+        this.sessionActivityService.notifyActivity();
+
         const target = chunk?.fileObj?.flowObj?.opts?.target || "";
         let path = "/" + (String(target).split(/[?#]/)[0] ?? "").replace(/^\/+/, "");
         // Match the backend htu: the request path only (no scheme/host), with the

@@ -2,10 +2,11 @@
 import os
 
 from nacl.encoding import Base64Encoder
+from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
 from globaleaks.handlers.admin.questionnaire import db_get_questionnaire
-from globaleaks.handlers.auth import db_receipt_auth_is_legacy
+from globaleaks.handlers.auth import db_receipt_auth_is_legacy, legacy_derive_receipt_keys
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.whistleblower.submission import db_create_submission
 from globaleaks.models import get_localized_values
@@ -135,7 +136,7 @@ def get_insertion_options(session, tid, user_session, channel_id, language):
 
 
 @transact
-def create_inserted_report(session, tid, user_session, request, language):
+def create_inserted_report(session, tid, user_session, request, language, receipt_keys=None):
     """
     Enter on the site the report composed by one of its recipients
 
@@ -175,7 +176,7 @@ def create_inserted_report(session, tid, user_session, request, language):
         'identity_provided': False,
         'answers': request['answers'],
         'receipt': receipt
-    }, submission_session, False, False)
+    }, submission_session, False, False, receipt_keys)
 
     user_session.files = []
 
@@ -191,7 +192,6 @@ class RTipsInsertion(BaseHandler):
     behalf of a reporting person was.
     """
     check_roles = 'receiver'
-    invalidate_cache = True
 
     def get(self):
         try:
@@ -202,12 +202,20 @@ class RTipsInsertion(BaseHandler):
         return get_insertion_options(self.request.tid, self.session,
                                      channel_id, self.request.language)
 
+    @inlineCallbacks
     def post(self):
         request = self.validate_request(self.request.content.read(),
                                         requests.InsertedReportDesc)
 
-        return create_inserted_report(self.request.tid, self.session, request,
-                                      self.request.language)
+        # As for the reports of the reporting people (see SubmissionInstance),
+        # the key of a receipt of a tenant in the legacy mode is derived on
+        # the thread of the derivations and not on one of the transactions
+        receipt_keys = {}
+        if request['receipt']:
+            receipt_keys = yield legacy_derive_receipt_keys(self.request.tid, request['receipt'])
+
+        return (yield create_inserted_report(self.request.tid, self.session, request,
+                                             self.request.language, receipt_keys))
 
 
 class InsertionAttachment(BaseHandler):

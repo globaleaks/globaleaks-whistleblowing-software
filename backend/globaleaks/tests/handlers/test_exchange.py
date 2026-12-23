@@ -1,5 +1,3 @@
-from nacl.encoding import Base64Encoder
-from nacl.public import PrivateKey
 from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import db, models
@@ -33,8 +31,8 @@ def uuid_of(session, tid):
 @transact
 def escrowed_tip_key(session, itip_id):
     itip = session.get(models.InternalTip, itip_id)
-    prv_key = GCE.asymmetric_decrypt(helpers.ESCROW_PRV_KEY, Base64Encoder.decode(itip.crypto_escrow_bkp1_key))
-    return PrivateKey(prv_key, Base64Encoder).public_key.encode(Base64Encoder).decode(), itip.crypto_tip_pub_key
+    prv_key = GCE.asymmetric_decrypt_b64(helpers.ESCROW_PRV_KEY, itip.crypto_escrow_bkp1_key)
+    return GCE.get_public_key(prv_key).decode(), itip.crypto_tip_pub_key
 
 
 @transact

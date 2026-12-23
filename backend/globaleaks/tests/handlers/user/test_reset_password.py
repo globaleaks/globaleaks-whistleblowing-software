@@ -2,8 +2,6 @@ from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
 from globaleaks.handlers import auth
-from globaleaks.models.config import db_set_config_variable
-from globaleaks.orm import tw
 from globaleaks.rest import errors
 from globaleaks.sessions import Sessions
 from globaleaks.handlers.user import reset_password
@@ -135,7 +133,7 @@ class TestProtectedPasswordReset(helpers.TestHandlerWithPopulatedDB):
     def test_post_protected_user(self):
         # Protected users must not be eligible for self-service password reset
         # token issuance, and the generic response must be preserved
-        yield tw(db_set_config_variable, 1, 'protected_users', [self.dummy_receiver_1['id']])
+        helpers.set_protected_users(1, [self.dummy_receiver_1['id']])
 
         data_request = {
             'username': self.dummy_receiver_1['username']

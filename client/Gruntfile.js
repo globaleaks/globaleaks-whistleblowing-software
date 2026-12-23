@@ -276,10 +276,7 @@ module.exports = function(grunt) {
     postcss: {
       build_css_with_ltr_rtl_combined: {
         options: {
-          processors: [
-            require('postcss-rtlcss')(),
-            cssnano({ preset: 'default' }) // Minify CSS
-          ]
+          processors: [] // Set by loadPostcssProcessors
         },
         src: 'tmp/css/styles.css',
         dest: 'tmp/css/styles.css'
@@ -1021,7 +1018,20 @@ module.exports = function(grunt) {
 
   grunt.registerTask("updateTranslations", ["weblateFetchTranslations", "buildL10nJson", "makeAppData", "verifyAppData"]);
 
-  grunt.registerTask("package", ["fetchFonts", "copy:build", "webpack", "string-replace", "postcss", "copy:package"]);
+  // postcss-rtlcss can be loaded only as an ES module since its version 6.1.0
+  grunt.registerTask("loadPostcssProcessors", function() {
+    const done = this.async();
+
+    import("postcss-rtlcss").then(({ default: postcssRTLCSS }) => {
+      grunt.config.set("postcss.build_css_with_ltr_rtl_combined.options.processors", [
+        postcssRTLCSS(),
+        cssnano() // Minify CSS
+      ]);
+      done();
+    }, done);
+  });
+
+  grunt.registerTask("package", ["fetchFonts", "copy:build", "webpack", "string-replace", "loadPostcssProcessors", "postcss", "copy:package"]);
 
   grunt.registerTask("build", ["shell:lint", "clean", "shell:build", "package", "shell:brotli_compress", "clean:tmp"]);
 

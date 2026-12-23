@@ -82,6 +82,15 @@ describe("Recipient first login", () => {
     cy.get('#toggle-visibility').click();
     cy.get('#AccountRecoveryKey').should('have.attr', 'type', 'password');
 
+    // The change replaces it with a new one, once confirmed with the password
+    cy.get('#AccountRecoveryKey').invoke('val').then((key) => {
+      cy.get("#change-recovery-key").click();
+      cy.get("#confirmation-message").should('be.visible');
+      cy.get("[name='secret']").type(Cypress.expose("user_password"));
+      cy.get("#confirm").click();
+      cy.get('#AccountRecoveryKey').should('not.have.value', key);
+    });
+
     cy.get("#close").click();
     cy.logout()
   });

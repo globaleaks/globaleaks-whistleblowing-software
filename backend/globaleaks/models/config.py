@@ -381,7 +381,9 @@ class ConfigFactory:
         reset = value is None or value in ('', [])
 
         inherited, inherited_value = self.inherited_value(k, p_result, d_result)
-        matches = inherited and value == inherited_value
+
+        # A protected key belongs to the site alone: equal to the default it is written all the same
+        matches = k not in protected_keys and inherited and value == inherited_value
 
         if k not in t_result:
             if not reset and not matches:
@@ -698,6 +700,11 @@ def _held_values(session, tid):
                   .filter(Config.tid == tid, Config.var_name.notin_(protected_keys))
 
 
+# The variables whose rows are never deleted while their tenant exists (see globaleaks.orm): the
+# users a tenant protects are changed by gl-admin alone
+UNDELETABLE_KEYS = ['protected_users']
+
+
 def _drop_inherited_values(session):
     """
     Drop from the tenants the values they hold equal to the ones they inherit, or empty
@@ -709,7 +716,8 @@ def _drop_inherited_values(session):
     application is an override on a tenant whose profile holds a different one, and is kept.
     """
     session.execute(delete(Config)
-                    .where(and_(Config.tid != DEFAULT_PROFILE_ID, Config.value == ''))
+                    .where(and_(Config.tid != DEFAULT_PROFILE_ID, Config.value == '',
+                                Config.var_name.notin_(UNDELETABLE_KEYS)))
                     .execution_options(synchronize_session=False))
 
     profiles = {tid: uuid for tid, uuid in session.query(Config.tid, Config.value)
@@ -727,6 +735,7 @@ def _drop_inherited_values(session):
 
     session.execute(delete(Config)
                     .where(and_(inheriting_from_default,
+                                Config.var_name.notin_(UNDELETABLE_KEYS),
                                 tuple_(Config.var_name, Config.value).in_(_held_values(session, DEFAULT_PROFILE_ID))))
                     .execution_options(synchronize_session=False))
 
@@ -738,6 +747,7 @@ def _drop_inherited_values(session):
 
         session.execute(delete(Config)
                         .where(and_(members,
+                                    Config.var_name.notin_(UNDELETABLE_KEYS),
                                     or_(tuple_(Config.var_name, Config.value).in_(_held_values(session, pid)),
                                         and_(Config.var_name.notin_(held_by_profile),
                                              tuple_(Config.var_name, Config.value).in_(_held_values(session, DEFAULT_PROFILE_ID))))))
@@ -757,10 +767,16 @@ def load_defaults(session, appdata):
     session.query(Config).filter(Config.tid != 1,
                                  Config.var_name.in_(platform_keys)).delete(synchronize_session=False)
 
-    session.query(Config).filter(Config.tid == DEFAULT_PROFILE_ID).delete(synchronize_session=False)
+    session.query(Config).filter(Config.tid == DEFAULT_PROFILE_ID,
+                                 Config.var_name.notin_(UNDELETABLE_KEYS)).delete(synchronize_session=False)
     session.query(ConfigL10N).filter(ConfigL10N.tid == DEFAULT_PROFILE_ID).delete(synchronize_session=False)
 
+    kept = {x[0] for x in session.query(Config.var_name).filter(Config.tid == DEFAULT_PROFILE_ID)}
+
     for key in ConfigDescriptor:
+        if key in kept:
+            continue
+
         session.add(Config({'tid': DEFAULT_PROFILE_ID, 'var_name': key, 'value': get_default(ConfigDescriptor[key].default)}))
 
     _load_default_texts(session, appdata)

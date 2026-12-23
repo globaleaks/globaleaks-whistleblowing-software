@@ -1,34 +1,35 @@
 import secrets
-import time
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 from twisted.internet.defer import inlineCallbacks
+from twisted.internet.threads import deferToThread
 
 from OpenSSL.crypto import load_certificate, FILETYPE_PEM
 
-from globaleaks.handlers.admin.https import db_acme_cert_request, db_load_tls_config
+from globaleaks.handlers.admin.https import acme_cert_request
 from globaleaks.handlers.admin.node import db_admin_serialize_node
 from globaleaks.handlers.admin.notification import db_get_notification
 from globaleaks.handlers.admin.user import db_get_users
 from globaleaks.jobs.job import DailyJob
 from globaleaks.orm import transact
+from globaleaks.settings import Settings
 from globaleaks.utils import letsencrypt
 from globaleaks.utils.log import log
-from globaleaks.utils.utility import deferred_sleep
+from globaleaks.utils.utility import datetime_now
 
 
 class CertificateCheck(DailyJob):
     interval = 24 * 3600
 
-    # Notify about failing HTTPS renewal starting from a week before
-    # expiration. This setting is choosen as the half of the
-    # letsencrypt renewal threshold. This particular choice is intended
-    # to limit the number of email sent enabling up 7 days of failing
-    # retries without sending emails.
-
+    # A certificate uploaded by an admin is notified as expiring a week
+    # before its expiration.
+    #
+    # A certificate issued by the ACME CA is renewed when the CA asks for it
+    # or, at the latest, when a third of its lifetime is left; the failure of
+    # the renewal is notified when half of that time has gone: this limits the
+    # number of emails sent, enabling days of failing retries in silence.
     notify_expr_within = 7
-    acme_try_renewal = 14
 
     @transact
     def certificate_mail_creation(self, session, mail_type, tid, expiration_date):
@@ -52,15 +53,15 @@ class CertificateCheck(DailyJob):
 
             self.state.format_and_send_mail(session, tid, user_desc['mail_address'], template_vars)
 
-    @transact
-    def renew_certificate(self, session, tid):
+    @inlineCallbacks
+    def renewal_window(self, tid, cert):
         try:
-            db_acme_cert_request(session, tid)
+            window = yield deferToThread(letsencrypt.get_renewal_window, Settings.acme_directory_url, cert)
         except Exception as e:
-            log.err('Automatic HTTPS renewal failed (%s)', e, tid=tid)
-            return False
+            log.info('Unable to ask the CA when to renew the HTTPS certificate (%s)', e, tid=tid)
+            window = None
 
-        return db_load_tls_config(session, tid)
+        return window
 
     def reload_tls_files(self):
         # Who provides the files renews them: they are read again every day, and a
@@ -77,40 +78,62 @@ class CertificateCheck(DailyJob):
                      letsencrypt.convert_asn1_date(cert.get_notAfter()))
 
     @inlineCallbacks
-    def operation(self):
-        # Randomize the execution of certificates checks and renewals
-        # https://letsencrypt.org/docs/faq/#why-should-my-let-s-encrypt-acme-client-run-at-a-random-time
-        yield deferred_sleep((1 + secrets.randbelow(3)) * 3600 + 900 + secrets.randbelow(1801))
+    def renew_certificate(self, tid):
+        try:
+            tls_config = yield acme_cert_request(tid)
+        except Exception as e:
+            log.err('Automatic HTTPS renewal failed (%s)', e, tid=tid)
+            return False
 
-        # Update start time in relation to delayed daily random start
-        self.start_time = int(time.time() * 1000)
+        return tls_config
 
-        if self.state.settings.tls_cert_file:
-            self.reload_tls_files()
+    @inlineCallbacks
+    def check_certificate(self, tid):
+        https_cert = self.state.tenants[tid].cache['https_cert']
+        cert = load_certificate(FILETYPE_PEM, https_cert)
+        not_before = letsencrypt.convert_asn1_date(cert.get_notBefore())
+        expiration_date = letsencrypt.convert_asn1_date(cert.get_notAfter())
 
-        now = datetime.now()
+        if self.state.tenants[tid].cache['acme']:
+            window = yield self.renewal_window(tid, https_cert)
 
-        for tid in self.state.tenants:
-            if not self.state.tenants[tid].cache['https_enabled']:
-                continue
-
-            cert = load_certificate(FILETYPE_PEM, self.state.tenants[tid].cache['https_cert'])
-            expiration_date = letsencrypt.convert_asn1_date(cert.get_notAfter())
-            if self.state.tenants[tid].cache['acme'] and now > expiration_date - timedelta(self.acme_try_renewal):
+            if letsencrypt.renewal_due(datetime_now(), not_before, expiration_date, window,
+                                       https_cert, timedelta(seconds=self.interval)):
                 tls_config = yield self.renew_certificate(tid)
 
                 if tls_config:
                     self.state.snimap.unload(tid)
                     self.state.snimap.load(tid, tls_config)
-                # Send an email to the admin cause this requires user intervention
-                elif now > expiration_date - timedelta(self.notify_expr_within) and \
-                    not self.state.tenants[tid].cache.notification.enable_notification_emails_admin:
-                    yield self.certificate_mail_creation('https_certificate_renewal_failure', tid, expiration_date)
+                else:
+                    # Send an email to the admin cause this requires user intervention
+                    backstop = letsencrypt.renewal_backstop(not_before, expiration_date)
+                    if datetime_now() > expiration_date - (expiration_date - backstop) / 2:
+                        yield self.certificate_mail_creation('https_certificate_renewal_failure', tid, expiration_date)
 
-            # Regular certificates expiration checks
-            elif now > expiration_date - timedelta(self.notify_expr_within):
-                log.info('The HTTPS Certificate is expiring on %s', expiration_date, tid=tid)
-                if not self.state.tenants[tid].cache.notification.enable_notification_emails_admin:
-                    yield self.certificate_mail_creation('https_certificate_expiration', tid, expiration_date)
+        # Regular certificates expiration checks
+        elif datetime_now() > expiration_date - timedelta(self.notify_expr_within):
+            log.info('The HTTPS Certificate is expiring on %s', expiration_date, tid=tid)
+            yield self.certificate_mail_creation('https_certificate_expiration', tid, expiration_date)
 
-            yield deferred_sleep(15)
+    @inlineCallbacks
+    def operation(self):
+        # Randomize the execution of certificates checks and renewals
+        # https://letsencrypt.org/docs/faq/#why-should-my-let-s-encrypt-acme-client-run-at-a-random-time
+        yield self.sleep((1 + secrets.randbelow(3)) * 3600 + 900 + secrets.randbelow(1801))
+
+        if self.state.settings.tls_cert_file:
+            self.reload_tls_files()
+
+        for tid in list(self.state.tenants.keys()):
+            if tid not in self.state.tenants or not self.state.tenants[tid].cache['https_enabled']:
+                continue
+
+            # A tenant whose check fails, as one with a certificate that
+            # cannot be loaded or one deleted while it is checked, is skipped:
+            # the failure would otherwise end the check of all the others.
+            try:
+                yield self.check_certificate(tid)
+            except Exception as e:
+                log.err('Unable to check the HTTPS certificate (%s)', e, tid=tid)
+
+            yield self.sleep(15)

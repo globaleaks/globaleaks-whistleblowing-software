@@ -37,13 +37,26 @@ them, feature by feature:
   it any more forgets it, and its first analyst gives it a new one.
 - Redaction log: the entries of the audit log recording a change of the
   temporary redaction name the redaction it replaced by its correct key.
+- Key of the logs: the data of the entries of the audit log is encrypted, with
+  the key of the report for the entries pertaining to a report and with the
+  key of the logs of the site for the others; the column crypto_key of an
+  entry tells which. The key of the logs is held by the administrators and the
+  auditors and kept for the escrow. On a site that encrypts, the migration
+  gives the keys the site misses to whoever can receive them, the accounts
+  holding a key and the escrow: the key of the logs to the administrators and
+  the auditors, the statistical key to the analysts; then it encrypts the
+  entries. A site that does not encrypt keeps its logs in the clear and
+  receives the keys when the encryption or the escrow is enabled; a site where
+  nobody can receive a key yet receives it with its first holder.
 """
 from sqlalchemy import func
 
 from globaleaks.db.migrations.update import MigrationBase
 from globaleaks.handlers.admin import tenant
+from globaleaks.handlers.auditlog import db_encrypt_clear_logs
+from globaleaks.handlers.user.keys import db_create_site_keys
 from globaleaks.models import Model, admin_permissions
-from globaleaks.models.config import db_set_config_variable, get_default
+from globaleaks.models.config import ConfigFactory, db_set_config_variable, get_default
 from globaleaks.models.enums import EnumStateFile, EnumUserRole, EnumVisibility
 from globaleaks.models.properties import *
 from globaleaks.utils.utility import datetime_never, datetime_now, datetime_null
@@ -55,6 +68,19 @@ from globaleaks.utils.utility import datetime_never, datetime_now, datetime_null
 # platform keeps alerting on the same horizon it was set to: leaving them
 # untouched would read 72 hours as 72 days and silence the alert for good.
 EXPIRATION_ALERT_DAYS = [3, 7, 14, 28]
+
+
+class AuditLog_v_70(Model):
+    __tablename__ = 'auditlog'
+    __table_args__ = {'sqlite_autoincrement': True}
+
+    id = Column(Integer, primary_key=True)
+    tid = Column(Integer, default=1)
+    date = Column(DateTime, default=datetime_now, nullable=False)
+    type = Column(UnicodeText(24), default='', nullable=False)
+    user_id = Column(UnicodeText(36))
+    object_id = Column(UnicodeText(36))
+    data = Column(JSON)
 
 
 class ReceiverTip_v_70(Model):
@@ -464,6 +490,22 @@ class MigrationScript(MigrationBase):
             if automatic and len(filled) < 2 and itip.status != 'closed':
                 itip.additional_questionnaire_id = automatic
 
+    def migrate_site_names(self):
+        """
+        Name after its organization a site that has no name of its own
+
+        Without a name the site would be called as the profile it inherits from.
+        """
+        config, subscriber = self.model_to['Config'], self.model_to['Subscriber']
+
+        self.session_new.flush()
+
+        names = dict(self.session_new.query(config.tid, config.value).filter(config.var_name == 'name'))
+
+        for tid, organization_name in self.session_new.query(subscriber.tid, subscriber.organization_name):
+            if tid != 1 and organization_name and not names.get(tid):
+                db_set_config_variable(self.session_new, tid, 'name', organization_name)
+
     def migrate_demo(self):
         """
         The demo mode became a variable of its own
@@ -531,6 +573,44 @@ class MigrationScript(MigrationBase):
                 data['old_temporary_redaction'] = data.pop('old_remporary_redaction')
                 entry.data = data
 
+    # The entries of the audit log about a file, a comment or a redaction of a report, and the key
+    # their data names it by
+    REPORT_LOG_OBJECTS = {
+        'upload_file': 'file_id',
+        'access_file': 'file_id',
+        'whistleblower_upload_file': 'file_id',
+        'whistleblower_access_file': 'file_id',
+        'add_comment': 'comment_id',
+        'whistleblower_add_comment': 'comment_id',
+        'update_redaction': 'redaction_id'
+    }
+
+    def migrate_report_logs(self):
+        """
+        Name the report as the object of the entries of the audit log about a file, a comment or a
+        redaction of it, and these in their data, that the entries of a report are found, and kept
+        by the cleaning, by its id; the entries of a redaction since deleted name no report and stay
+        """
+        m = self.model_to
+
+        reports = {}
+        for model in ('InternalFile', 'ReceiverFile', 'Comment', 'Redaction'):
+            reports.update(self.session_new.query(m[model].id, m[model].internaltip_id))
+
+        reports.update(self.session_new.query(m['WhistleblowerFile'].id, m['InternalFile'].internaltip_id)
+                                       .filter(m['WhistleblowerFile'].internalfile_id == m['InternalFile'].id))
+
+        audit_log = m['AuditLog']
+        for entry in self.session_new.query(audit_log).filter(audit_log.type.in_(list(self.REPORT_LOG_OBJECTS))):
+            data = dict(entry.data) if isinstance(entry.data, dict) else {}
+            itip_id = data.pop('internaltip_id', None) or reports.get(entry.object_id)
+            if not entry.object_id or not itip_id or itip_id == entry.object_id:
+                continue
+
+            data[self.REPORT_LOG_OBJECTS[entry.type]] = entry.object_id
+            entry.object_id = itip_id
+            entry.data = data
+
     def migrate_statistical_keys(self):
         """
         A site whose statistical key no analyst holds and the escrow does not keep forgets it: its
@@ -547,6 +627,20 @@ class MigrationScript(MigrationBase):
             if config.value and config.tid not in holders and config.tid not in escrowed:
                 config.value = ''
 
+    def migrate_site_keys(self):
+        """
+        A site that encrypts receives the keys it misses, the key of the logs and the statistical
+        key, and its entries of the audit log are encrypted
+        """
+        self.session_new.flush()
+
+        for t in self.session_new.query(self.model_to['Tenant']).filter(self.model_to['Tenant'].id < tenant.DEFAULT_PROFILE_ID):
+            if not ConfigFactory(self.session_new, t.id).get_val('encryption'):
+                continue
+
+            db_create_site_keys(self.session_new, t.id)
+            db_encrypt_clear_logs(self.session_new, t.id)
+
     def epilogue(self):
         tenant.db_create(self.session_new, {'active': False, 'mode': 'default', 'profile': 'default', 'name': 'GLOBALEAKS', 'subdomain': ''}, False)
         self.entries_count['SubmissionStatus'] += 3
@@ -562,10 +656,17 @@ class MigrationScript(MigrationBase):
 
         self.migrate_demo()
 
+        self.migrate_site_names()
+
         self.migrate_legacy_field_types()
 
         self.migrate_additional_questionnaires()
 
         self.migrate_redaction_logs()
 
+        # Before the encryption of the entries, that takes the key of the report they name
+        self.migrate_report_logs()
+
         self.migrate_statistical_keys()
+
+        self.migrate_site_keys()

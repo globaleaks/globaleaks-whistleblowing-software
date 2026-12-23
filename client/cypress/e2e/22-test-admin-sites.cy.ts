@@ -160,17 +160,17 @@ describe("admin configure, add, configure and delete tenants", () => {
     });
   };
 
-  // A channel names user profiles, not users
-  const add_profile_to_channel = (tenantUrl: string, channelName: string, profileName: string) => {
+  // A channel of a site names its recipients one by one
+  const add_recipient_to_channel = (tenantUrl: string, channelName: string, recipientName: string) => {
     cy.visit(`${tenantUrl}/#/admin/channels`);
     // await the channel by name: a snapshot taken while rendering missed channels
     cy.contains("form[name='editContext']", channelName).should("exist").within(() => {
       cy.get("[data-action='edit']").click();
       cy.get(".selection-list").then(($list) => {
-        if (!$list.text().includes(profileName)) {
+        if (!$list.text().includes(recipientName)) {
           cy.get(".add-receiver-btn").click();
           cy.get('ng-select[name="selected.value"]').click();
-          cy.get('ng-select[name="selected.value"]').contains(profileName).click();
+          cy.get('ng-select[name="selected.value"]').contains(recipientName).click();
         }
       });
       cy.get("[data-action='save']").click();
@@ -183,7 +183,7 @@ describe("admin configure, add, configure and delete tenants", () => {
     set_recipient_password(tenantUrl, recipientName);
     // only a recipient receives on a channel
     if (role === "receiver") {
-      add_profile_to_channel(tenantUrl, "Default", profileName);
+      add_recipient_to_channel(tenantUrl, "Default", recipientName);
     }
     complete_recipient_first_login(tenantUrl, recipientName);
   };
@@ -191,7 +191,7 @@ describe("admin configure, add, configure and delete tenants", () => {
   const upload_logo = (tenantUrl = "") => {
     cy.visit(`${tenantUrl}/#/admin/settings`);
     cy.intercept("POST", "**/api/admin/files/logo*").as("uploadLogo");
-    cy.get("#projectImageLoader[type='file']").selectFile({
+    cy.get("#projectImageLoader[type='file']").first().selectFile({
       contents: Cypress.Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVQYV2NgYAAAAAMAAWgmWQ0AAAAASUVORK5CYII=", "base64"),
       fileName: "site-logo.png",
       mimeType: "image/png"
@@ -218,7 +218,9 @@ describe("admin configure, add, configure and delete tenants", () => {
       upload_logo(tenantUrl);
       configure_transmitting_recipient(tenantUrl, `${name} Storage Profile`, recipientName);
 
-      pages.WhistleblowerPage.performSubmission(1, `${tenantUrl}/#/`);
+      // a query makes the visit a new page: the one left on the login of the site is not reloaded
+      // by a change of the hash alone, and keeps the session it has just closed
+      pages.WhistleblowerPage.performSubmission(1, `${tenantUrl}/?site=${encodeURIComponent(name)}#/`);
       cy.login_receiver(recipientName, Cypress.expose("user_password"), `${tenantUrl}/#/login`);
       cy.visit(`${tenantUrl}/#/recipient/reports`);
       cy.get("#tip-0").first().click();
@@ -293,7 +295,6 @@ describe("admin configure, add, configure and delete tenants", () => {
 
     cy.get('[data-cy="advanced"]').click();
     cy.get('input[name="disable_submissions"]').click();
-    cy.get('input[name="node.dataModel.pgp"]').click();
 
     // The profile leaves the sites naming it the address of their own support, and holds the
     // rest: the lock beside the field says which of the two, and says it where the field is
@@ -341,7 +342,6 @@ describe("admin configure, add, configure and delete tenants", () => {
       cy.get('[data-cy="advanced"]').click();
       // What the profile holds reaches the site, which reads it and does not write it
       cy.get('input[name="disable_submissions"]').should('be.checked').and('be.disabled');
-      cy.get('input[name="node.dataModel.pgp"]').should('be.checked').and('be.disabled');
 
       // What the profile leaves free the site writes, and keeps
       cy.get('input[name="customSupportURL"]').should('have.value', profileSupportURL)
@@ -621,7 +621,8 @@ describe("admin configure exchanges", () => {
       cy.get("[data-action='edit']").click();
       cy.get(".add-receiver-btn").click();
       cy.get('ng-select[name="selected.value"]').click();
-      cy.get('ng-select[name="selected.value"]').contains("Profile1").click();
+      // "Recipient" is a piece of "Recipient2": the option is matched whole
+      cy.get('ng-select[name="selected.value"] .ng-option').contains(/^\s*Recipient\s*$/).click();
       cy.get("[data-action='save']").click();
     });
 
@@ -694,7 +695,8 @@ describe("the life of a tenant profile", () => {
     cy.get("#add-btn").click();
     cy.contains(".profileList", userProfileName).should("exist");
 
-    // a channel names user profiles, not users
+    // a channel of a tenant profile names user profiles: the accounts created with them on the
+    // sites start on the channel derived from it
     cy.get("#admin_channels").click();
     cy.get(".show-add-context-btn").click();
     cy.get("[name='new_context.name']").type(channelName);

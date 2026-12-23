@@ -2,17 +2,22 @@ import os
 import shutil
 import tempfile
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from globaleaks.utils.crypto import GCE
 from twisted.internet.defer import inlineCallbacks, succeed
 from twisted.trial import unittest
 
 from globaleaks import models
+from globaleaks.db import refresh_tenant_cache
+from globaleaks.handlers.admin import tenant
 from globaleaks.handlers.whistleblower.submission import db_assign_submission_progressive
+from globaleaks.jobs import notification as notification_job
 from globaleaks.jobs.delivery import Delivery, write_plaintext_file
 from globaleaks.jobs.notification import MailGenerator, Notification
 from globaleaks.models.config import db_set_config_variable
 from globaleaks.orm import transact, tw
+from globaleaks.settings import Settings
 from globaleaks.tests import helpers
 from globaleaks.utils.securetempfile import SecureTemporaryFile
 from globaleaks.utils.utility import datetime_never, datetime_now, datetime_null
@@ -67,8 +72,240 @@ class TestSecondarySMTPRouting(helpers.TestGLWithPopulatedDB):
         yield Delivery().run()
 
         notification = Notification()
-        notification.skip_sleep = True
+        self.patch(Notification, 'sleep', lambda *_: succeed(None))
         yield notification.generate_emails()
+
+
+class TestDelivery(helpers.TestGLWithPopulatedDB):
+    @transact
+    def count_files_to_deliver(self, session):
+        return session.query(models.InternalFile).filter(models.InternalFile.new.is_(True)).count()
+
+    @inlineCallbacks
+    def test_a_file_whose_writing_fails_is_delivered_at_the_following_run(self):
+        """
+        A file is marked as delivered only once written: marked before, a
+        failed writing lost the file for good, leaving on the disk what was
+        written of it
+        """
+        from globaleaks.jobs import delivery
+
+        # The uploads left by the tests that precede are not of this test
+        others = len(self.state.TempUploadFiles)
+
+        yield self.perform_full_submission_actions()
+
+        def failing_write(key, sf, dest_path):
+            with sf.open('r') as f, open(dest_path, 'wb') as partial:
+                partial.write(f.read(1))
+
+            raise OSError('No space left on device')
+
+        with patch.object(delivery, 'write_encrypted_file', failing_write):
+            yield Delivery().run()
+
+        self.assertEqual(os.listdir(Settings.attachments_path), [])
+        self.assertEqual((yield self.count_files_to_deliver()), 4)
+        yield self.test_model_count(models.WhistleblowerFile, 0)
+        self.assertEqual(len(self.state.TempUploadFiles), others + 4)
+
+        yield Delivery().run()
+
+        self.assertEqual(len(os.listdir(Settings.attachments_path)), 4)
+        self.assertEqual((yield self.count_files_to_deliver()), 0)
+        yield self.test_model_count(models.WhistleblowerFile, 8)
+        self.assertEqual(len(self.state.TempUploadFiles), others)
+
+    def use_clock(self):
+        """
+        Let the time of the retries of the delivery be the one moved by the test
+        """
+        from globaleaks.jobs import delivery
+
+        self.now = 0
+        self.patch(delivery, 'time', SimpleNamespace(monotonic=lambda: self.now))
+
+    @inlineCallbacks
+    def test_a_file_whose_writing_keeps_failing_is_written_less_and_less_often_and_given_up(self):
+        """
+        A file that cannot be written was written again, whole, at every
+        run and without an end, keeping its upload from expiring
+        """
+        from globaleaks.jobs import delivery
+
+        self.use_clock()
+        others = len(self.state.TempUploadFiles)
+
+        yield self.perform_full_submission_actions()
+
+        attempts = []
+
+        def failing_write(key, sf, dest_path):
+            attempts.append(dest_path)
+            raise OSError('Read-only file system')
+
+        self.patch(delivery, 'write_encrypted_file', failing_write)
+
+        job = Delivery()
+
+        for i in range(1, delivery.MAX_ATTEMPTS):
+            yield job.run()
+            self.assertEqual(len(attempts), 4 * i)
+            self.assertEqual(len(self.state.TempUploadFiles), others + 4)
+
+            # the following attempt waits, each time the double
+            self.now += min(delivery.MAX_RETRY_DELAY, delivery.RETRY_DELAY * 2 ** (i - 1)) - 1
+            yield job.run()
+            self.assertEqual(len(attempts), 4 * i)
+            self.now += 1
+
+        # the last attempt: the files are given up
+        yield job.run()
+        self.assertEqual(len(attempts), 4 * delivery.MAX_ATTEMPTS)
+        self.assertEqual(os.listdir(Settings.attachments_path), [])
+        self.assertEqual((yield self.count_files_to_deliver()), 0)
+        self.assertEqual(len(self.state.TempUploadFiles), others)
+
+        self.now += delivery.MAX_RETRY_DELAY
+        yield job.run()
+        self.assertEqual(len(attempts), 4 * delivery.MAX_ATTEMPTS)
+
+    @inlineCallbacks
+    def test_a_file_written_but_not_marked_as_delivered_is_written_less_and_less_often_and_given_up(self):
+        """
+        A file written whose marking as delivered failed (e.g. a database
+        that cannot be written) was written again, whole, at every run and
+        without an end, keeping its upload from expiring
+        """
+        from globaleaks.jobs import delivery
+
+        self.use_clock()
+        others = len(self.state.TempUploadFiles)
+
+        yield self.perform_full_submission_actions()
+
+        attempts = []
+        write_encrypted_file = delivery.write_encrypted_file
+
+        def counting_write(key, sf, dest_path):
+            attempts.append(dest_path)
+            return write_encrypted_file(key, sf, dest_path)
+
+        def failing_delivery(*args):
+            raise Exception('database is locked')
+
+        self.patch(delivery, 'write_encrypted_file', counting_write)
+        failing = patch.object(delivery, 'file_delivery', failing_delivery)
+        failing.start()
+        self.addCleanup(failing.stop)
+
+        job = Delivery()
+
+        yield job.run()
+        self.assertEqual(len(attempts), 4)
+
+        # the following attempt waits
+        self.now += delivery.RETRY_DELAY - 1
+        yield job.run()
+        self.assertEqual(len(attempts), 4)
+
+        for _ in range(delivery.MAX_ATTEMPTS - 1):
+            self.now += delivery.MAX_RETRY_DELAY
+            yield job.run()
+
+        # the files are given up: their uploads are no longer kept from
+        # expiring and they are no longer written, only marked once possible
+        self.assertEqual(len(attempts), 4 * delivery.MAX_ATTEMPTS)
+        self.assertEqual(len(self.state.TempUploadFiles), others)
+        self.assertEqual((yield self.count_files_to_deliver()), 4)
+
+        failing.stop()
+
+        self.now += delivery.MAX_RETRY_DELAY
+        yield job.run()
+        self.assertEqual(len(attempts), 4 * delivery.MAX_ATTEMPTS)
+        self.assertEqual(len(os.listdir(Settings.attachments_path)), 4)
+        self.assertEqual((yield self.count_files_to_deliver()), 0)
+        yield self.test_model_count(models.WhistleblowerFile, 8)
+        self.assertEqual(job.failures, {})
+
+    @transact
+    def delete_the_reports(self, session):
+        from globaleaks.handlers.recipient.rtip import db_delete_itip
+
+        for itip_id, in session.query(models.InternalTip.id):
+            db_delete_itip(session, itip_id)
+
+    @inlineCallbacks
+    def test_the_failures_of_the_files_no_longer_to_be_delivered_are_forgotten(self):
+        """
+        The failures of a file that is deleted while waiting for its
+        following attempt (e.g. with its report) were kept for good
+        """
+        from globaleaks.jobs import delivery
+
+        yield self.perform_full_submission_actions()
+
+        def failing_write(key, sf, dest_path):
+            raise OSError('Read-only file system')
+
+        self.patch(delivery, 'write_encrypted_file', failing_write)
+
+        job = Delivery()
+
+        yield job.run()
+        self.assertEqual(len(job.failures), 4)
+
+        yield self.delete_the_reports()
+
+        yield job.run()
+        self.assertEqual(job.failures, {})
+
+    @inlineCallbacks
+    def test_a_file_whose_upload_is_removed_from_the_disk_is_not_delivered_empty(self):
+        """
+        An upload removed from the disk (see Cleaning) was created again
+        empty by its reading, and delivered as a file of no content
+        """
+        yield self.perform_full_submission_actions()
+
+        for sf in self.state.TempUploadFiles.values():
+            if os.path.exists(sf.filepath):
+                os.unlink(sf.filepath)
+
+        yield Delivery().run()
+
+        self.assertEqual(os.listdir(Settings.attachments_path), [])
+        self.assertEqual(os.listdir(Settings.tmp_path), [])
+        self.assertEqual((yield self.count_files_to_deliver()), 0)
+
+    def test_a_file_is_written_from_its_beginning_under_its_name_only_once_complete(self):
+        from globaleaks.jobs import delivery
+        from globaleaks.utils.securetempfile import SecureTemporaryFile
+
+        sf = SecureTemporaryFile(Settings.tmp_path)
+        with sf.open('w') as f:
+            f.write(b'content')
+
+        # a previous writing has stopped after reading part of the file
+        with sf.open('r') as f:
+            f.read(3)
+
+        dest_path = os.path.join(Settings.attachments_path, 'file')
+
+        # On the disk with its name before the file is marked as delivered:
+        # the file before it is renamed, the directory after
+        synced = []
+        fsync = delivery.fsync
+        self.patch(delivery, 'fsync', lambda path: synced.append((path, os.listdir(Settings.attachments_path))) or fsync(path))
+
+        delivery.write_file(None, sf, dest_path)
+
+        self.assertEqual(synced, [(dest_path + '.tmp', ['file.tmp']), (Settings.attachments_path, ['file'])])
+
+        self.assertEqual(os.listdir(Settings.attachments_path), ['file'])
+        with open(dest_path, 'rb') as f:
+            self.assertEqual(f.read(), b'content')
 
 
 class TestNotification(helpers.TestGLWithPopulatedDB):
@@ -104,7 +341,7 @@ class TestNotification(helpers.TestGLWithPopulatedDB):
         yield self.test_model_count(models.Mail, 0)
 
         notification = Notification()
-        notification.skip_sleep = True
+        self.patch(Notification, 'sleep', lambda *_: succeed(None))
 
         yield notification.generate_emails()
 
@@ -132,6 +369,206 @@ class TestNotification(helpers.TestGLWithPopulatedDB):
         yield notification.spool_emails()
 
         yield self.test_model_count(models.Mail, 0)
+
+
+class TestNotificationSpool(helpers.TestGLWithPopulatedDB):
+    def setUp(self):
+        self.patch(Notification, 'sleep', lambda *_: succeed(None))
+        self.patch(notification_job, 'time', SimpleNamespace(monotonic=lambda: self.now))
+        self.now = 0
+        return helpers.TestGLWithPopulatedDB.setUp(self)
+
+    @transact
+    def add_mails(self, session, tid, count, age=0, name='user'):
+        for i in range(count):
+            mail = models.Mail({'tid': tid, 'address': '%s%d@example.org' % (name, i), 'subject': 'subject', 'body': 'body'})
+            mail.creation_date = datetime_now() - timedelta(minutes=age)
+            session.add(mail)
+
+    def answer(self, results):
+        """
+        Let sendmail answer with the results given, in turn, recording the tenants of the mails tried
+        """
+        attempts = []
+
+        def sendmail(state, tid, address, subject, body, use_smtp2=False):
+            attempts.append(tid)
+            return succeed(results(len(attempts)))
+
+        self.patch(type(self.state), 'sendmail', sendmail)
+
+        return attempts
+
+    @inlineCallbacks
+    def test_failing_server_does_not_hold_the_pool(self):
+        """
+        A server failing mails in a row is left alone for a while; the mails
+        it has failed are tried again after the others, just after the pause:
+        tried first, two mails failing alone (e.g. for a mailbox full) made
+        the server be paused at every run, and no other mail was ever sent
+        """
+        yield self.add_mails(1, 2, 60, 'full')
+        yield self.add_mails(1, 2)
+        sent = []
+
+        tried = []
+
+        def sendmail(state, tid, address, subject, body, use_smtp2=False):
+            tried.append(address)
+            if address in failing:
+                return succeed(False)
+
+            sent.append(address)
+            return succeed(True)
+
+        failing = ['full0@example.org', 'full1@example.org']
+        self.patch(type(self.state), 'sendmail', sendmail)
+
+        notification = Notification()
+        yield notification.spool_emails()
+        self.assertEqual(sent, [])
+
+        yield notification.spool_emails()
+        self.assertEqual(sent, [])
+
+        self.now += notification_job.SERVER_RETRY_DELAY
+        yield notification.spool_emails()
+        self.assertEqual(sorted(sent), ['user0@example.org', 'user1@example.org'])
+
+        # The server having sent the others, they fail alone: they are not
+        # tried first again just after their pause, making it be paused again
+        attempts = len(tried)
+        self.now += notification_job.SERVER_RETRY_DELAY
+        yield notification.spool_emails()
+        self.assertEqual(len(tried), attempts)
+
+        failing.clear()
+        self.now += notification_job.MAIL_RETRY_DELAY
+        yield notification.spool_emails()
+        yield self.test_model_count(models.Mail, 0)
+
+    @inlineCallbacks
+    def test_failing_server_is_paused_also_when_it_fails_a_mail_a_run(self):
+        """
+        The failures of a server are counted across the runs: a mail alone in
+        the pool would otherwise be tried at every run while the server fails
+        """
+        yield self.add_mails(1, 1)
+        attempts = self.answer(lambda n: False)
+
+        notification = Notification()
+        for _ in range(5):
+            yield notification.spool_emails()
+
+        self.assertEqual(len(attempts), notification_job.MAX_CONSECUTIVE_FAILURES)
+
+    @inlineCallbacks
+    def test_the_mails_of_a_pause_not_yet_resolved_are_kept(self):
+        """
+        The server paused again before sending any mail keeps the mails that
+        made it be paused the first time, tried again with the others
+        """
+        failing = notification_job.MAX_CONSECUTIVE_FAILURES
+        yield self.add_mails(1, failing, 60, 'first')
+        self.answer(lambda n: False)
+
+        notification = Notification()
+        yield notification.spool_emails()
+        self.assertEqual(len(notification.pausing_mails[1]), failing)
+
+        self.now += notification_job.SERVER_RETRY_DELAY
+        yield self.add_mails(1, failing, 60, 'second')
+        yield notification.spool_emails()
+
+        self.assertEqual(len(notification.pausing_mails[1]), 2 * failing)
+
+    @inlineCallbacks
+    def test_a_mail_failing_alone_is_left_alone_for_a_while(self):
+        """
+        A mail failed by a server that sends the following ones fails alone
+        (e.g. too large for it): the server is never paused for it, and tried
+        first at every run it would be tried for ever
+        """
+        yield self.add_mails(1, 1, 60, 'large')
+        yield self.add_mails(1, 2)
+        attempts = []
+
+        def sendmail(state, tid, address, subject, body, use_smtp2=False):
+            attempts.append(address)
+            return succeed(address != 'large0@example.org')
+
+        self.patch(type(self.state), 'sendmail', sendmail)
+
+        notification = Notification()
+        for _ in range(3):
+            yield notification.spool_emails()
+            self.now += notification.interval
+
+        self.assertEqual(attempts.count('large0@example.org'), 1)
+
+        self.now += notification_job.SERVER_RETRY_DELAY
+        yield notification.spool_emails()
+        self.assertEqual(attempts.count('large0@example.org'), 2)
+
+    @inlineCallbacks
+    def test_refused_mails_do_not_pause_the_server(self):
+        """
+        A mail refused by the server (e.g. for its recipient) is not a
+        failure of the server, and it is tried again only after a while
+        """
+        yield self.add_mails(1, 4)
+        attempts = self.answer(lambda n: None if n <= 3 else True)
+
+        notification = Notification()
+        yield notification.spool_emails()
+        self.assertEqual(len(attempts), 4)
+        yield self.test_model_count(models.Mail, 3)
+
+        yield notification.spool_emails()
+        self.assertEqual(len(attempts), 4)
+
+        self.answer(lambda n: True)
+        self.now += notification_job.MAIL_RETRY_DELAY
+        yield notification.spool_emails()
+        yield self.test_model_count(models.Mail, 0)
+
+    @inlineCallbacks
+    def test_a_failing_server_does_not_hold_the_mails_of_the_other_servers(self):
+        """
+        The oldest mails, of a server that is paused, are not fetched:
+        fetched, the hundred of them were all that every run read
+        """
+        t = yield tenant.create({'active': True, 'profile': 'default', 'name': 'T2', 'subdomain': 't2'})
+        yield refresh_tenant_cache()
+        yield self.add_mails(1, 200, 60)
+        yield self.add_mails(t['id'], 1)
+        attempts = self.answer(lambda n: n > notification_job.MAX_CONSECUTIVE_FAILURES)
+
+        notification = Notification()
+        yield notification.spool_emails()
+        yield notification.spool_emails()
+
+        self.assertEqual(attempts[notification_job.MAX_CONSECUTIVE_FAILURES:], [t['id']])
+
+    @inlineCallbacks
+    def test_mails_of_a_disabled_tenant_do_not_hold_the_pool(self):
+        """
+        The mails of a tenant that has been disabled are not sent, and are
+        not fetched either: fetched, the oldest hundred of them would be all
+        that every run reads, leaving the mails of every other tenant unsent
+        """
+        t = yield tenant.create({'active': True, 'name': 'T2', 'subdomain': 't2', 'profile': 'default'})
+        yield self.add_mails(t['id'], 100, 60)
+        yield tenant.update(t['id'], dict(t, active=False), 'en')
+        yield refresh_tenant_cache()
+
+        yield self.add_mails(1, 1)
+        attempts = self.answer(lambda n: True)
+
+        yield Notification().spool_emails()
+
+        self.assertEqual(attempts, [1])
+        yield self.test_model_count(models.Mail, 100)
 
 
 class TestAntivirusDeliveryToggle(helpers.TestGLWithPopulatedDB):
@@ -238,7 +675,7 @@ class TestPeriodicExpirationReminders(helpers.TestGLWithPopulatedDB):
         Simulate notifications with optional periodic daily downtime period.
         """
         notif = Notification()
-        notif.skip_sleep = True
+        self.patch(Notification, 'sleep', lambda *_: succeed(None))
         MailGenerator.simulate_mode = True
         MailGenerator.reset_stats()
 

@@ -17,6 +17,8 @@ key_regexp = r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$|^[
 key_regexp_or_empty = r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$|^[a-z_]{0,100}$|^$'
 uuid_regexp = r'^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$'
 uuid_regexp_or_empty = r'^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$|^$'
+# The questions of the identity of the whistleblower have an id that is not a UUID
+field_id_regexp = uuid_regexp + r'|^[a-z_]{1,128}$'
 user_role_regexp = r'^(admin|analyst|auditor|custodian|receiver|transmitter)$'
 default_user_profile_regexp = r'^(admin|analyst|custodian|recipient)$|^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$|^$'
 profile_regexp = r'^default$|^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$'
@@ -131,7 +133,6 @@ FileDesc = {
 
 
 AuthDesc = {
-    'tid': int,
     'username': str,
     'password': str,
     'authcode': str
@@ -173,10 +174,6 @@ AdminUserDesc = {
     'password_change_needed': bool,
     'enabled': bool,
     'mail_address': email_regexp,
-    'pgp_key_remove': bool,
-    'pgp_key_fingerprint': str,
-    'pgp_key_expiration': str,
-    'pgp_key_public': str,
     'language': str,
     'notification': bool,
     'forcefully_selected': bool,
@@ -208,10 +205,6 @@ UserUserDesc = {
     'role': user_role_regexp,
     'password_change_needed': bool,
     'mail_address': email_regexp,
-    'pgp_key_remove': bool,
-    'pgp_key_fingerprint': str,
-    'pgp_key_expiration': str,
-    'pgp_key_public': str,
     'language': str,
     'profile': dict,
     'notification': bool
@@ -232,6 +225,21 @@ InsertedReportDesc = {
     'context_id': uuid_regexp,
     'answers': dict,
     'receipt': str
+}
+
+RedactionDesc = {
+    'internaltip_id': uuid_regexp,
+    'reference_id': field_id_regexp,
+    'entry': str,
+    'temporary_redaction': list
+}
+
+RedactionUpdateDesc = {
+    'internaltip_id': uuid_regexp,
+    'operation': str,
+    'content_type': str,
+    'temporary_redaction': list,
+    'permanent_redaction': list
 }
 
 OpsDesc = {
@@ -318,7 +326,6 @@ AdminNodeDesc = {
     'two_factor': bool,
     'adminonly': bool,
     'custom_support_url': url_regexp_or_empty,
-    'pgp': bool,
     'primary_color': hex_color_regexp,
     'user_privacy_policy_text': str,
     'user_privacy_policy_url': str,

@@ -1,4 +1,6 @@
-from datetime import datetime, timedelta
+import copy
+
+from datetime import timedelta
 from unittest.mock import patch
 
 from OpenSSL.crypto import FILETYPE_PEM, load_certificate
@@ -18,25 +20,17 @@ EXPIRATION = letsencrypt.convert_asn1_date(
     load_certificate(FILETYPE_PEM, helpers.HTTPS_DATA['cert']).get_notAfter())
 
 
-def days_before_expiration(days):
-    """
-    A clock stopped the given number of days before the certificate expires
-    """
-    moment = EXPIRATION - timedelta(days=days)
-
-    class Now(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return moment
-
-    return Now
+# The certificate of the tests lasts ten years: it is due for renewal when a
+# third of them is left, and its renewal is reported as failing from the half
+# of that time
+FAR, DUE, LATE = 2000, 1000, 300
 
 
 class TestCertificateCheck(helpers.TestGLWithPopulatedDB):
     """
     The certificate of a site is watched: one issued by the ACME CA is renewed
-    on its own two weeks before it expires, and one that cannot be renewed has
-    the administrators of the site warned in its last week of validity.
+    on its own when the CA asks for it or a third of its lifetime is left, and
+    one that cannot be renewed has the administrators of the site warned.
     """
     @inlineCallbacks
     def setUp(self):
@@ -49,6 +43,9 @@ class TestCertificateCheck(helpers.TestGLWithPopulatedDB):
         self.state.snimap.configs_by_tid.clear()
 
         self.job = CertificateCheck()
+
+        # what the CA says about the renewal of the certificate
+        self.window = {'return_value': None}
 
     @transact
     def db_configure_https(self, session, acme):
@@ -66,8 +63,9 @@ class TestCertificateCheck(helpers.TestGLWithPopulatedDB):
 
     @inlineCallbacks
     def check(self, days):
-        with patch.object(certificate_check, 'deferred_sleep', lambda _: succeed(None)), \
-             patch.object(certificate_check, 'datetime', days_before_expiration(days)):
+        with patch.object(CertificateCheck, 'sleep', lambda *_: succeed(None)), \
+             patch.object(certificate_check, 'datetime_now', lambda: EXPIRATION - timedelta(days=days)), \
+             patch.object(letsencrypt, 'get_renewal_window', **self.window) as self.asked:
             yield self.job.operation()
 
     @inlineCallbacks
@@ -121,14 +119,28 @@ class TestCertificateCheck(helpers.TestGLWithPopulatedDB):
         yield self.test_model_count(models.Mail, 0)
 
     @inlineCallbacks
-    def test_an_acme_certificate_is_renewed_two_weeks_before_its_expiration(self):
+    def test_a_site_whose_check_fails_does_not_prevent_the_check_of_the_others(self):
+        broken = copy.deepcopy(self.state.tenants[1])
+        broken.cache.https_cert = 'not a certificate'
+
+        # the broken site comes first
+        self.patch(self.state, 'tenants', {2: broken, 1: self.state.tenants[1]})
+
+        yield self.check(3)
+
+        yield self.test_model_count(models.Mail, 1)
+
+    @inlineCallbacks
+    def test_an_acme_certificate_is_renewed_when_a_third_of_its_lifetime_is_left(self):
         yield self.configure_https(acme=True)
 
-        request = yield self.renewal(10, {'return_value': (helpers.HTTPS_DATA['cert'],
-                                                           helpers.HTTPS_DATA['chain'])})
+        request = yield self.renewal(DUE, {'return_value': (helpers.HTTPS_DATA['cert'],
+                                                            helpers.HTTPS_DATA['chain'])})
 
         request.assert_called_once()
         self.assertEqual(request.call_args[0][0], self.state.tenants[1].cache.hostname)
+        # the CA is told which certificate the one requested replaces
+        self.assertEqual(request.call_args[0][5], letsencrypt.certificate_id(helpers.HTTPS_DATA['cert']))
         # the site is served with what the CA issued, without a restart
         self.assertEqual(self.state.snimap.configs_by_tid[1]['ssl_cert'],
                          helpers.HTTPS_DATA['cert'])
@@ -138,26 +150,56 @@ class TestCertificateCheck(helpers.TestGLWithPopulatedDB):
     def test_an_acme_certificate_not_yet_due_is_left_as_it_is(self):
         yield self.configure_https(acme=True)
 
-        request = yield self.renewal(20, {'return_value': None})
+        request = yield self.renewal(FAR, {'return_value': None})
 
+        self.asked.assert_called_once()
         request.assert_not_called()
         yield self.test_model_count(models.Mail, 0)
 
     @inlineCallbacks
-    def test_a_failed_renewal_is_retried_in_silence_until_the_last_week(self):
+    def test_an_acme_certificate_is_renewed_as_soon_as_the_ca_asks_for_it(self):
         yield self.configure_https(acme=True)
 
-        request = yield self.renewal(10, {'side_effect': Exception('the CA is unreachable')})
+        now = EXPIRATION - timedelta(days=FAR)
+        self.window = {'return_value': (now - timedelta(days=2), now - timedelta(days=1))}
+
+        request = yield self.renewal(FAR, {'return_value': (helpers.HTTPS_DATA['cert'],
+                                                            helpers.HTTPS_DATA['chain'])})
+
+        request.assert_called_once()
+
+    @inlineCallbacks
+    def test_a_ca_not_telling_when_to_renew_does_not_prevent_the_renewal(self):
+        yield self.configure_https(acme=True)
+
+        self.window = {'side_effect': Exception('the CA is unreachable')}
+
+        request = yield self.renewal(DUE, {'return_value': (helpers.HTTPS_DATA['cert'],
+                                                            helpers.HTTPS_DATA['chain'])})
+
+        request.assert_called_once()
+
+    @inlineCallbacks
+    def test_the_ca_is_not_asked_about_a_certificate_it_has_not_issued(self):
+        yield self.check(FAR)
+
+        self.asked.assert_not_called()
+
+    @inlineCallbacks
+    def test_a_failed_renewal_is_retried_in_silence_until_half_of_the_time_left(self):
+        yield self.configure_https(acme=True)
+
+        request = yield self.renewal(DUE, {'side_effect': Exception('the CA is unreachable')})
 
         request.assert_called_once()
         self.assertNotIn(1, self.state.snimap.configs_by_tid)
         yield self.test_model_count(models.Mail, 0)
 
     @inlineCallbacks
-    def test_a_renewal_still_failing_in_the_last_week_is_reported_to_the_admins(self):
+    def test_a_renewal_still_failing_past_half_of_the_time_left_is_reported_to_the_admins(self):
         yield self.configure_https(acme=True)
 
-        yield self.renewal(3, {'side_effect': Exception('the CA is unreachable')})
+        yield self.renewal(LATE, {'side_effect': Exception('the CA is unreachable')})
 
         yield self.test_model_count(models.Mail, 1)
 

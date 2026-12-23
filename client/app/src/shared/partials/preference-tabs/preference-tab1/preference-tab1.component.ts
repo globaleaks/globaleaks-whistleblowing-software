@@ -1,4 +1,4 @@
-import {ChangeDetectorRef, Component, ElementRef, OnInit, inject, viewChild} from "@angular/core";
+import {ChangeDetectorRef, Component, OnInit, inject} from "@angular/core";
 import {AppConfigService} from "@app/services/root/app-config.service";
 import {Constants} from "@app/shared/constants/constants";
 import {PreferenceResolver} from "@app/shared/resolvers/preference.resolver";
@@ -17,15 +17,16 @@ import {ConfirmationWith2faComponent} from "@app/shared/modals/confirmation-with
 import {
   ConfirmationWithPasswordComponent
 } from "@app/shared/modals/confirmation-with-password/confirmation-with-password.component";
-import {DatePipe} from "@angular/common";
 import {FormsModule} from "@angular/forms";
 import {NgSelectComponent} from "@ng-select/ng-select";
+
+type InlineField = "name" | "public_name" | "mail_address";
 
 @Component({
     selector: "src-preference-tab1",
     templateUrl: "./preference-tab1.component.html",
     standalone: true,
-    imports: [FormsModule, NgSelectComponent, DatePipe, TranslatePipe]
+    imports: [FormsModule, NgSelectComponent, TranslatePipe]
 })
 export class PreferenceTab1Component implements OnInit {
   private readonly cdr = inject(ChangeDetectorRef);
@@ -42,12 +43,10 @@ export class PreferenceTab1Component implements OnInit {
 
   protected readonly Constants = Constants;
 
-  editingName: boolean;
-  editingPublicName: boolean;
-  editingEmailAddress: boolean;
+  editing: Record<InlineField, boolean> = {name: false, public_name: false, mail_address: false};
+  draft: Record<InlineField, string> = {name: "", public_name: "", mail_address: ""};
   languageModel = "";
   role = "";
-  readonly uploaderInput = viewChild<ElementRef<HTMLInputElement>>('uploader');
   userRole: string;
   roleOptions: { value: string, role: string }[] = [];
 
@@ -67,17 +66,30 @@ export class PreferenceTab1Component implements OnInit {
     this.userRole = this.preferenceResolver.dataModel.role;
   }
 
-  toggleNameEditing() {
-    this.editingName = !this.editingName;
-  };
+  startEditing(field: InlineField) {
+    this.draft[field] = this.preferenceResolver.dataModel[field];
+    this.editing[field] = true;
+  }
 
-  togglePublicNameEditing() {
-    this.editingPublicName = !this.editingPublicName;
-  };
+  cancelEditing(field: InlineField) {
+    this.editing[field] = false;
+  }
 
-  toggleEmailAddressEditing() {
-    this.editingEmailAddress = !this.editingEmailAddress;
-  };
+  saveField(field: InlineField) {
+    const request = {...this.preferenceResolver.dataModel, [field]: this.draft[field]};
+    this.httpService.updatePreferenceResource(JSON.stringify(request)).subscribe(
+      {
+        next: (user) => {
+          const dataModel = this.preferenceResolver.dataModel;
+          dataModel.name = user.name;
+          dataModel.public_name = user.public_name;
+          dataModel.mail_address = user.mail_address;
+          dataModel.change_email_address = user.change_email_address;
+          this.editing[field] = false;
+        }
+      }
+    );
+  }
 
   toggle2FA(event: Event) {
     if (!this.preferenceResolver.dataModel.two_factor) {
@@ -123,6 +135,16 @@ export class PreferenceTab1Component implements OnInit {
     this.preferenceResolver.dataModel.profile.role = role;
   }
 
+  showEncryptionRecoveryKey(text: string) {
+    this.preferenceResolver.dataModel.clicked_recovery_key = true;
+    const modalRef = this.modalService.open(EncryptionRecoveryKeyComponent, {
+      backdrop: 'static',
+      keyboard: false,
+      ariaLabelledBy: 'modal-title'
+    });
+    modalRef.componentInstance.erk = text.match(/.{1,4}/g)!.join("-");
+  }
+
   getEncryptionRecoveryKeyTrigger(result: any, event: Event) {
     const data = {
       "operation": "get_recovery_key",
@@ -132,27 +154,13 @@ export class PreferenceTab1Component implements OnInit {
     this.httpService.requestOperationsRecovery(data, this.utilsService.encodeString(result)).subscribe(
       {
         next: response => {
-          this.preferenceResolver.dataModel.clicked_recovery_key = true;
-          const erk = response.data["text"].match(/.{1,4}/g).join("-");
-          const modalRef = this.modalService.open(EncryptionRecoveryKeyComponent, {
-            backdrop: 'static',
-            keyboard: false,
-            ariaLabelledBy: 'modal-title'
-          });
-          modalRef.componentInstance.erk = erk;
+          this.showEncryptionRecoveryKey(response.data["text"]);
         },
         error: (error: any) => {
           if (error.error["error_message"] === "Authentication Failed" || error.error["error_message"] === "Two Factor authentication required") {
             this.getEncryptionRecoveryKey(event);
           } else {
-            this.preferenceResolver.dataModel.clicked_recovery_key = true;
-            const erk = error.error["text"].match(/.{1,4}/g).join("-");
-            const modalRef = this.modalService.open(EncryptionRecoveryKeyComponent, {
-              backdrop: 'static',
-              keyboard: false,
-              ariaLabelledBy: 'modal-title'
-            });
-            modalRef.componentInstance.erk = erk;
+            this.showEncryptionRecoveryKey(error.error["text"]);
           }
         }
       }
@@ -173,30 +181,7 @@ export class PreferenceTab1Component implements OnInit {
   }
 
   save() {
-    if (this.preferenceResolver.dataModel.pgp_key_remove) {
-      this.preferenceResolver.dataModel.pgp_key_public = "";
-    }
-    const requestObservable = this.httpService.updatePreferenceResource(JSON.stringify(this.preferenceResolver.dataModel));
-    requestObservable.subscribe(
-      {
-        error: () =>{
-          const uploaderInput = this.uploaderInput();
-          if (uploaderInput) {
-            uploaderInput.nativeElement.value = "";
-          }
-        }
-      }
-    );
-  };
-
-  loadPublicKeyFile(files: any) {
-    if (files && files.length > 0) {
-      this.utilsService.readFileAsText(files[0])
-        .subscribe((txt: string) => {
-          this.preferenceResolver.dataModel.pgp_key_public = txt;
-          return this.save();
-        });
-    }
+    this.httpService.updatePreferenceResource(JSON.stringify(this.preferenceResolver.dataModel)).subscribe();
   };
 
   onlanguagechange() {

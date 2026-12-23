@@ -145,6 +145,8 @@ def create_invite(session, request_tid, user_session, request, language):
 
 @transact
 def get_invite(session, token):
+    # Asked by the organization invited, before any login: the invitations expired are deleted,
+    # with their sites, on behalf of the system
     db_delete_expired_invites(session)
 
     ret = _invited_subscribers(session) \

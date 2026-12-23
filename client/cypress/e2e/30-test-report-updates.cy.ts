@@ -1,4 +1,6 @@
 describe("updates of the reports", () => {
+  const notice = "#MessagesConsoleBox .alert-warning";
+
   beforeEach(() => {
     cy.on("window:before:load", (win: any) => {
       win.WebSocket = class {
@@ -21,13 +23,13 @@ describe("updates of the reports", () => {
     cy.get("#link-reload").should("have.class", "btn-outline-secondary");
 
     push("report");
+    cy.get(notice).should("contain", "Refresh the page to see the new contents.");
     cy.get("#link-reload").should("have.class", "btn-warning").click();
+    cy.get(notice).should("not.exist");
     cy.get("#link-reload").should("have.class", "btn-outline-secondary");
   });
 
   it("should notify the update of the report that is open", () => {
-    const notice = "#MessagesConsoleBox .alert-warning";
-
     cy.login_receiver();
     cy.visit("/#/recipient/reports");
     cy.get("#tip-0").first().click();
@@ -38,16 +40,15 @@ describe("updates of the reports", () => {
     cy.get(notice).should("not.exist");
 
     cy.url().then(url => push(url.split("/").pop() as string));
-    cy.get(notice).should("contain", "The report has been updated.");
+    cy.get(notice).should("contain", "Refresh the page to see the new contents.");
     cy.get("#link-reload").should("have.class", "btn-warning");
     cy.get(notice + " .close-btn").click();
     cy.get(notice).should("not.exist");
 
     cy.url().then(url => push(url.split("/").pop() as string));
     cy.get(notice).should("be.visible");
-    cy.get(notice).should("not.exist");
-
     cy.get("#link-reload").should("have.class", "btn-warning").click();
+    cy.get(notice).should("not.exist");
     cy.get("#link-reload").should("have.class", "btn-outline-secondary");
     cy.contains("The report has been updated since your last visit.").should("not.exist");
   });

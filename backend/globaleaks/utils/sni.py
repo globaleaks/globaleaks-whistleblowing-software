@@ -123,6 +123,10 @@ class SNIMap:
         self.default_context.set_tlsext_servername_callback(self.select_context)
 
     def load(self, tid, conf):
+        if not conf['ssl_key']:
+            # Not valid (see KeyValidator): a TLS context is not created to tell it
+            return
+
         chnv = ChainValidator()
         ok, err = chnv.validate(conf, check_expiration=False)
         if not ok or err is not None:

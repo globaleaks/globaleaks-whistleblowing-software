@@ -1,12 +1,18 @@
 import io
+import os
+import sqlite3
 import zipfile
 
-from globaleaks import models
+from globaleaks import models, rekeying
 from globaleaks.handlers.recipient import export, rtip
 from globaleaks.jobs.delivery import Delivery
 from globaleaks.orm import transact
+from globaleaks.settings import Settings
+from globaleaks.state import State
 from globaleaks.tests import helpers
+from globaleaks.utils.crypto import GCE
 from twisted.internet.defer import DeferredList, inlineCallbacks
+from twisted.trial.unittest import SkipTest
 
 
 @transact
@@ -35,10 +41,108 @@ def set_redaction_privileges(session, user_id, value):
             session.delete(row)
 
 
+class TestUniqueName(helpers.TestGL):
+    def test_unique_name(self):
+        # The names are compared ignoring the case, as some file systems do,
+        # and a name already made unique is made unique again
+        names = {'files/a.pdf', 'files/a (2).pdf'}
+        self.assertEqual(export.unique_name(names, 'files/A.PDF'), 'files/A (3).PDF')
+        self.assertEqual(export.unique_name(names, 'files/a (2).pdf'), 'files/a (2) (2).pdf')
+        self.assertEqual(export.unique_name(names, 'files/a'), 'files/a')
+        self.assertEqual(export.unique_name(names, 'files/a'), 'files/a (2)')
+
+    def test_archive_name(self):
+        # Made unique as the archive writes them: without the NUL and what
+        # follows it, the separators and the dots
+        names = set()
+        self.assertEqual([export.archive_name(names, 'files', x) for x in ['a.pdf', '..\\a.pdf', 'a.pdf\x00.exe', '..', '']],
+                         ['files/a.pdf', 'files/a (2).pdf', 'files/a (3).pdf', 'files/file', 'files/file (2)'])
+
+
+class TestPDFReport(helpers.TestGL):
+    """
+    The PDF of a report: the text written from right to left, shaped when the
+    package of the Arabic script is available, and the indentation of the lines
+    """
+    texts = {
+        'latin': 'Question\n  Answer\n    Comment\n\n  Another answer',
+        'arabic': 'Question\n  \u0645\u0631\u062d\u0628\u0627 \u0628\u0627\u0644\u0639\u0627\u0644\u0645\n    \u0627\u0644\u0639\u0631\u0628\u064a\u0629',
+        'hebrew': 'Question\n  \u05e9\u05dc\u05d5\u05dd \u05e2\u05d5\u05dc\u05dd\n\n',
+        'mixed': '  Answer \u0645\u0631\u062d\u0628\u0627 and \u05e9\u05dc\u05d5\u05dd',
+    }
+
+    def setUp(self):
+        if export.REPORTPDF is None:
+            raise SkipTest('fpdf is not available')
+
+        return helpers.TestGL.setUp(self)
+
+    def create_pdf(self, text):
+        pdf = export.create_pdf_report(text, {'tip': {'progressive': 1, 'id': 'id'}})
+        content = pdf.read()
+        self.assertTrue(content.startswith(b'%PDF'))
+        return content
+
+    def test_the_text_is_written(self):
+        for text in self.texts.values():
+            self.create_pdf(text)
+
+    def test_the_text_is_written_without_the_package_of_the_arabic_script(self):
+        self.patch(export, 'ARABIC_RESHAPER', None)
+
+        for text in self.texts.values():
+            self.create_pdf(text)
+
+
+class TestExportOfFilesOfTheSameName(helpers.TestHandlerWithPopulatedDB):
+    _handler = export.ExportHandler
+
+    @inlineCallbacks
+    def setUp(self):
+        yield helpers.TestHandlerWithPopulatedDB.setUp(self)
+        self.patch(self, 'get_dummy_attachment', lambda **kwargs: helpers.get_dummy_attachment(name='a.pdf'))
+        yield self.perform_minimal_submission_actions()
+        yield Delivery().run()
+
+    @inlineCallbacks
+    def test_export(self):
+        # The files of the same name would replace each other at the extraction
+        rtip_desc = (yield self.get_rtips())[0]
+
+        handler = self.request({}, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield handler.get(rtip_desc['id'])
+
+        with zipfile.ZipFile(io.BytesIO(handler.request.getResponseBody())) as zf:
+            self.assertEqual(sorted(n for n in zf.namelist() if n.startswith('files/')),
+                             ['files/a (2).pdf', 'files/a.pdf'])
+
+
+class TestExportOfAReportWithoutEncryption(helpers.TestHandlerWithPopulatedDB):
+    _handler = export.ExportHandler
+
+    @inlineCallbacks
+    def setUp(self):
+        yield helpers.TestHandlerWithPopulatedDB.setUp(self)
+        State.tenants[1].cache.encryption = False
+        yield self.perform_minimal_submission_actions()
+        yield Delivery().run()
+
+    @inlineCallbacks
+    def test_export(self):
+        # The files of a report without a key are exported as the others
+        rtip_desc = (yield self.get_rtips())[0]
+
+        handler = self.request({}, role='receiver', user_id=rtip_desc['receiver_id'])
+        yield handler.get(rtip_desc['id'])
+
+        with zipfile.ZipFile(io.BytesIO(handler.request.getResponseBody())) as zf:
+            names = [n for n in zf.namelist() if n.startswith('files/')]
+            self.assertEqual(len(names), len(rtip_desc['wbfiles']))
+            self.assertNotEqual(len(names), 0)
+
+
 class TestExportHandler(helpers.TestHandlerWithPopulatedDB):
     _handler = export.ExportHandler
-    # Disable PGP wrapping so the exported ZIP body can be inspected directly.
-    pgp_configuration = 'NONE'
 
     # All of the setup here is used by the templating that goes into the data.txt file.
     @inlineCallbacks
@@ -73,6 +177,9 @@ class TestExportHandler(helpers.TestHandlerWithPopulatedDB):
         yield handler.get(rtips_desc[0]['id'])
         self.assertNotEqual(handler.request.getResponseBody(), b'')
 
+        # The keys of the files of the report can be upgraded again
+        self.assertFalse(rekeying.files_in_use)
+
     @inlineCallbacks
     def test_concurrent_exports_same_user_serialized_and_cleaned_up(self):
         # Two concurrent exports from the same user must both succeed (queued,
@@ -104,6 +211,60 @@ class TestExportHandler(helpers.TestHandlerWithPopulatedDB):
 
         # The lock is released and removed once the user's exports complete.
         self.assertEqual(self.state.download_locks, {})
+
+    @inlineCallbacks
+    def test_export_of_the_files_of_a_report_of_the_previous_encryption_models(self):
+        # The files of the reports of the previous encryption models are
+        # encrypted for the key of their files, held by the recipients encrypted
+        # for their key: exported as the ones encrypted for the key of the report
+        rtip_desc = (yield self.get_rtips())[0]
+        files_prv_key, files_pub_key = helpers.GCE_orig_generate_keypair()
+
+        @transact
+        def get_tip_key(session):
+            rtip = session.query(models.ReceiverTip).filter(models.ReceiverTip.internaltip_id == rtip_desc['id'],
+                                                            models.ReceiverTip.receiver_id == rtip_desc['receiver_id']).one()
+            return GCE.asymmetric_decrypt_b64(helpers.USER_PRV_KEY, rtip.crypto_tip_prv_key)
+
+        tip_prv_key = yield get_tip_key()
+        self.assertTrue(rtip_desc['wbfiles'])
+
+        # The files, encrypted again for the key of the files
+        plain = {}
+        for wbfile in rtip_desc['wbfiles']:
+            path = os.path.join(Settings.attachments_path, wbfile['id'])
+            if not os.path.exists(path):
+                path = os.path.join(Settings.attachments_path, wbfile['ifile_id'])
+
+            with GCE.streaming_encryption_open('DECRYPT', tip_prv_key, path) as f:
+                data = b''
+                while True:
+                    chunk = f.read(1 << 20)
+                    if not chunk:
+                        break
+                    data += chunk
+
+            with GCE.streaming_encryption_open('ENCRYPT', files_pub_key, path) as f:
+                f.encrypt_chunk(data, True)
+
+            plain[wbfile['name']] = data
+
+        # The key of the files, with a connection of its own as no code of the
+        # application writes it but with the report
+        connection = sqlite3.connect(Settings.db_file_path)
+        connection.execute("UPDATE receivertip SET deprecated_crypto_files_prv_key = ? WHERE internaltip_id = ? AND receiver_id = ?",
+                           (GCE.asymmetric_encrypt_b64(helpers.USER_PUB_KEY, files_prv_key), rtip_desc['id'], rtip_desc['receiver_id']))
+        connection.commit()
+        connection.close()
+
+        handler = self.request({}, role='receiver')
+        handler.session.user_id = rtip_desc['receiver_id']
+        yield handler.get(rtip_desc['id'])
+
+        with zipfile.ZipFile(io.BytesIO(handler.request.getResponseBody())) as zf:
+            exported = [zf.read(n) for n in zf.namelist() if n.startswith('files/')]
+
+        self.assertEqual(sorted(exported), sorted(plain.values()))
 
     @inlineCallbacks
     def test_export_never_includes_masked_wbfiles(self):
@@ -163,34 +324,3 @@ class TestExportHandler(helpers.TestHandlerWithPopulatedDB):
 
         names = yield self.export_zip_names(itip_id, receiver_id)
         self.assertFalse(any(n.startswith('files_attached_from_recipients/') for n in names))
-
-
-class TestExportHandlerPGP(helpers.TestHandlerWithPopulatedDB):
-    _handler = export.ExportHandler
-    # Keep PGP wrapping enabled (the default) to exercise the export path that
-    # assembles the full archive off the reactor and then PGP-encrypts it.
-    pgp_configuration = 'ALL'
-
-    @inlineCallbacks
-    def setUp(self):
-        yield helpers.TestHandlerWithPopulatedDB.setUp(self)
-
-        yield self.perform_full_submission_actions()
-
-        yield Delivery().run()
-
-    @inlineCallbacks
-    def test_export_pgp(self):
-        rtips_desc = yield self.get_rtips()
-
-        handler = self.request({}, role='receiver')
-        handler.session.user_id = rtips_desc[0]['receiver_id']
-
-        yield handler.get(rtips_desc[0]['id'])
-
-        # The body is the PGP-wrapped archive (not a plain ZIP) and the download
-        # is advertised with the .pgp extension.
-        self.assertNotEqual(handler.request.getResponseBody(), b'')
-
-        content_disposition = handler.request.responseHeaders.getRawHeaders(b'content-disposition')[0]
-        self.assertIn(b'.zip.pgp', content_disposition)

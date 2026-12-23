@@ -1,4 +1,4 @@
-import {AfterViewInit, Component, contentChild, inject, input, model, OnChanges, SimpleChanges, TemplateRef} from '@angular/core';
+import {AfterViewInit, Component, contentChild, inject, input, model, OnChanges, output, SimpleChanges, TemplateRef} from '@angular/core';
 import {NgTemplateOutlet} from '@angular/common';
 import {FormsModule} from '@angular/forms';
 import {UtilsService} from "@app/shared/services/utils.service";
@@ -40,6 +40,14 @@ export class PaginatedInterfaceComponent<T> implements AfterViewInit, OnChanges 
    */
   readonly trackKey = input<(item: T) => unknown>();
 
+  /** Optional: the ids of the items matching the search on contents the
+   *  items do not carry (e.g. searched by the server), matched in addition
+   *  to the search in the items */
+  readonly searchMatches = input<ReadonlySet<string> | null>(null);
+
+  /** The search text, at every change */
+  readonly searchChange = output<string>();
+
   /** Templates (auto-detected if mode not set) */
   readonly header = contentChild<TemplateRef<any>>('header');
   readonly content = contentChild<TemplateRef<any>>('content');
@@ -70,7 +78,7 @@ export class PaginatedInterfaceComponent<T> implements AfterViewInit, OnChanges 
   }
 
   ngOnChanges(changes: SimpleChanges): void {
-    if (changes['items'] || changes['filter'] || changes['orderBy'] || changes['orderDesc'] || changes['focusItemId']) {
+    if (changes['items'] || changes['filter'] || changes['orderBy'] || changes['orderDesc'] || changes['focusItemId'] || changes['searchMatches']) {
       // A shorter list may no longer hold the page in view
       this.currentPage = 1;
       this.update();
@@ -105,7 +113,12 @@ export class PaginatedInterfaceComponent<T> implements AfterViewInit, OnChanges 
 
     // Apply searchText filter
     if (this.searchText) {
+      const searchMatches = this.searchMatches();
       this.filteredItems = this.filteredItems.filter(item => {
+        if (searchMatches?.has((item as any).id)) {
+          return true;
+        }
+
         const filterField = this.filterField();
         if (filterField) {
           // Search in specific field
@@ -160,5 +173,6 @@ export class PaginatedInterfaceComponent<T> implements AfterViewInit, OnChanges 
   onSearchUpdate(): void {
     this.currentPage = 1;
     this.update();
+    this.searchChange.emit(this.searchText);
   }
 }

@@ -3,10 +3,12 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 
 from twisted.internet.defer import inlineCallbacks
+from twisted.internet.threads import deferToThread
 
 from globaleaks import models
 from globaleaks.handlers.base import BaseHandler
-from globaleaks.models.config import ConfigFactory
+from globaleaks.models.config import ConfigFactory, get_default
+from globaleaks.models.config_desc import ConfigDescriptor
 from globaleaks.orm import db_log, transact, tw
 from globaleaks.rest import errors, requests
 from globaleaks.settings import Settings
@@ -23,16 +25,18 @@ def db_load_tls_config(session, tid, test=False):
     :param test: A boolean to indicate if we are performing a test on the actual config
     :return: The serialized TLS configuration for the specified tenant
     """
-    node = ConfigFactory(session, tid)
+    return tls_config(tid, ConfigFactory(session, tid).get_val, test)
 
-    if test or node.get_val('https_enabled'):
-        key = node.get_val('https_key')
-        cert = node.get_val('https_cert')
-        chain = node.get_val('https_chain')
-        hostname = node.get_val('hostname')
+
+def tls_config(tid, get_val, test=False):
+    if test or get_val('https_enabled'):
+        key = get_val('https_key')
+        cert = get_val('https_cert')
+        chain = get_val('https_chain')
+        hostname = get_val('hostname')
     else:
-        key = node.get_val('https_selfsigned_key')
-        cert = node.get_val('https_selfsigned_cert')
+        key = get_val('https_selfsigned_key')
+        cert = get_val('https_selfsigned_cert')
         chain = ''
         hostname = '127.0.0.1'
 
@@ -41,53 +45,112 @@ def db_load_tls_config(session, tid, test=False):
         'ssl_key': key,
         'ssl_cert': cert,
         'ssl_intermediate': chain,
-        'https_enabled': node.get_val('https_enabled'),
+        'https_enabled': get_val('https_enabled'),
         'hostname': hostname
     }
 
 
+TLS_CONFIG_VARIABLES = ['hostname', 'https_cert', 'https_chain', 'https_enabled', 'https_key',
+                        'https_selfsigned_cert', 'https_selfsigned_key']
+
+
 def db_load_tls_configs(session):
-    return [db_load_tls_config(session, tid[0]) for tid in session.query(models.Tenant.id).filter(models.Tenant.active.is_(True))]
+    """
+    Load the TLS configuration of the active tenants, reading the variables
+    of all of them in a query: a query for each variable of each tenant takes
+    seconds at the startup of a system with thousands of tenants
+    """
+    values = {tid: {} for tid, in session.query(models.Tenant.id).filter(models.Tenant.active.is_(True))}
+
+    for tid, var_name, value in session.query(models.Config.tid, models.Config.var_name, models.Config.value) \
+                                       .filter(models.Config.var_name.in_(TLS_CONFIG_VARIABLES)):
+        if tid in values:
+            values[tid][var_name] = value
+
+    def get_val(tid):
+        return lambda var_name: values[tid][var_name] if var_name in values[tid] else get_default(ConfigDescriptor[var_name].default)
+
+    return [tls_config(tid, get_val(tid)) for tid in sorted(values)]
 
 
-def db_generate_acme_key(session, tid):
-    priv_fact = ConfigFactory(session, tid)
+def db_acme_account_key(session):
+    """
+    The key of the account by which the certificates are requested to the CA.
 
-    key = tls.gen_rsa_key(Settings.rsa_key_bits)
-    priv_fact.set_val('acme_accnt_key', key)
+    The account is one for all the tenants and is kept on the root one: an
+    account for each tenant, or for each request, would meet the limit the CA
+    puts on the accounts registered from an address.
+    """
+    config = ConfigFactory(session, 1)
+
+    key = config.get_val('acme_accnt_key')
+    if not key:
+        key = tls.gen_rsa_key(Settings.rsa_key_bits).decode()
+        config.set_val('acme_accnt_key', key)
 
     return key
 
 
-def db_acme_cert_request(session, tid):
-    priv_fact = ConfigFactory(session, tid)
-    hostname = priv_fact.get_val('hostname')
+def db_acme_cert_request_prepare(session, tid):
+    config = ConfigFactory(session, tid)
 
-    acme_accnt_key = ConfigFactory(session, 1).get_val('acme_accnt_key').encode()
+    return {
+        'hostname': config.get_val('hostname'),
+        'accnt_key': db_acme_account_key(session),
+        'https_key': config.get_val('https_key'),
+        # only a certificate issued by the CA can be said replaced to it
+        'replaces': letsencrypt.certificate_id(config.get_val('https_cert')) if config.get_val('acme') else None
+    }
 
-    if not acme_accnt_key:
-        acme_accnt_key = db_generate_acme_key(session, tid)
 
-    acme_accnt_key = serialization.load_pem_private_key(acme_accnt_key,
-                                                        password=None,
-                                                        backend=default_backend())
+def db_acme_cert_request_store(session, tid, https_key, https_cert, https_chain):
+    config = ConfigFactory(session, tid)
 
-    https_key = priv_fact.get_val('https_key')
+    if config.get_val('https_key') != https_key:
+        raise Exception('The HTTPS key has changed while the certificate was being requested')
 
-    https_cert, https_chain = letsencrypt.request_new_certificate(hostname,
-                                                                  acme_accnt_key,
-                                                                  https_key,
-                                                                  State.tenants[tid].acme_tmp_chall_dict,
-                                                                  Settings.acme_directory_url)
-
-    priv_fact.set_val('acme', True)
-    priv_fact.set_val('https_cert', https_cert)
-    priv_fact.set_val('https_chain', https_chain)
+    config.set_val('acme', True)
+    config.set_val('https_cert', https_cert)
+    config.set_val('https_chain', https_chain)
     State.tenants[tid].cache.https_cert = https_cert
     State.tenants[tid].cache.https_chain = https_chain
 
+    return db_load_tls_config(session, tid)
+
+
+@inlineCallbacks
+def acme_cert_request(tid):
+    """
+    Request a certificate to the ACME CA for the hostname of a tenant.
+
+    The exchange with the CA takes up to minutes: it runs outside of the
+    transactions reading what it needs and writing what it gets, so that it
+    never holds the database.
+
+    :return: the TLS configuration of the tenant with the certificate issued
+    """
+    request = yield tw(db_acme_cert_request_prepare, tid)
+
+    accnt_key = serialization.load_pem_private_key(request['accnt_key'].encode(),
+                                                   password=None,
+                                                   backend=default_backend())
+
+    https_cert, https_chain = yield deferToThread(letsencrypt.request_new_certificate,
+                                                  request['hostname'],
+                                                  accnt_key,
+                                                  request['https_key'],
+                                                  State.tenants[tid].acme_tmp_chall_dict,
+                                                  Settings.acme_directory_url,
+                                                  request['replaces'])
+
+    tls_config = yield tw(db_acme_cert_request_store, tid, request['https_key'], https_cert, https_chain)
+
+    return tls_config
+
 
 def db_load_https_key(session, tid, data=None):
+    db_check_https_disabled(session, tid)
+
     if not data:
       data = tls.gen_ecc_key()
 
@@ -104,6 +167,8 @@ def db_load_https_key(session, tid, data=None):
 
 
 def db_load_https_cert(session, tid, data):
+    db_check_https_disabled(session, tid)
+
     db_cfg = db_load_tls_config(session, tid, True)
     db_cfg['ssl_cert'] = data
 
@@ -118,6 +183,8 @@ def db_load_https_cert(session, tid, data):
 
 
 def db_load_https_chain(session, tid, data):
+    db_check_https_disabled(session, tid)
+
     db_cfg = db_load_tls_config(session, tid, True)
     db_cfg['ssl_intermediate'] = data
 
@@ -179,7 +246,9 @@ def db_reset_https_config(session, tid, user_id):
     config.set_val('https_cert', '')
     config.set_val('https_chain', '')
     config.set_val('acme', False)
-    config.set_val('acme_accnt_key', '')
+
+    # The account by which the certificates are requested is not part of
+    # the configuration of a tenant: it is the one of all of them (see db_acme_account_key)
 
     State.tenants[tid].cache.https_enabled = False
 
@@ -188,6 +257,17 @@ def db_reset_https_config(session, tid, user_id):
     State.snimap.load(tid, db_load_tls_config(session, tid))
 
     db_log(session, tid=tid, type='reset_https_config', user_id=user_id)
+
+
+def db_check_https_disabled(session, tid):
+    """
+    Refuse to remove or to replace a file of the TLS configuration in use: the
+    HTTPS would be left enabled on a configuration that does not load (e.g. a
+    key replaced, that the certificate does not match), and served until the
+    next restart only
+    """
+    if ConfigFactory(session, tid).get_val('https_enabled'):
+        raise errors.ForbiddenOperation
 
 
 class FileResource:
@@ -212,11 +292,6 @@ class FileResource:
     def db_serialize(session, tid):
         raise errors.MethodNotImplemented
 
-    @classmethod
-    @transact
-    def serialize(cls, session, tid):
-        return cls.db_serialize(session)
-
 
 class KeyFileRes(FileResource):
     @classmethod
@@ -227,6 +302,7 @@ class KeyFileRes(FileResource):
     @staticmethod
     @transact
     def delete_file(session, tid):
+        db_check_https_disabled(session, tid)
         config = ConfigFactory(session, tid)
         config.set_val('https_key', '')
 
@@ -243,6 +319,7 @@ class CertFileRes(FileResource):
     @staticmethod
     @transact
     def delete_file(session, tid):
+        db_check_https_disabled(session, tid)
         ConfigFactory(session, tid).set_val('https_cert', '')
         State.tenants[tid].cache.https_cert = ''
 
@@ -271,6 +348,7 @@ class ChainFileRes(FileResource):
     @staticmethod
     @transact
     def delete_file(session, tid):
+        db_check_https_disabled(session, tid)
         ConfigFactory(session, tid).set_val('https_chain', '')
 
     @staticmethod
@@ -407,7 +485,10 @@ class AcmeHandler(BaseHandler):
 
     @inlineCallbacks
     def post(self):
-        yield tw(db_acme_cert_request, self.request.tid)
+        # As the upload of a certificate (see db_check_https_disabled): the
+        # one in use is replaced by the job renewing it
+        yield tw(db_check_https_disabled, self.request.tid)
+        yield acme_cert_request(self.request.tid)
         yield tw(db_log, tid=self.request.tid, type='request_acme_cert', user_id=self.session.user_id)
 
 

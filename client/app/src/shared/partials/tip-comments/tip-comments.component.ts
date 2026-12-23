@@ -37,6 +37,7 @@ export class TipCommentsComponent {
 
   collapsed = false;
   newCommentContent = "";
+  private sending = false;
   newComments: Comment;
 
   public toggleCollapse() {
@@ -48,14 +49,31 @@ export class TipCommentsComponent {
   }
 
   newComment() {
-    const response = this.tipService().newComment(this.newCommentContent, this.key());
-    this.newCommentContent = "";
+    // The text stays in the field while it is being sent: a second click
+    // must not send it twice
+    if (this.sending) {
+      return;
+    }
 
-    response.subscribe(
-      (data) => {
+    this.sending = true;
+
+    const content = this.newCommentContent;
+    const response = this.tipService().newComment(content, this.key());
+
+    response.subscribe({
+      next: (data) => {
+        // The text is cleared only once saved: cleared before, it was lost
+        // when the request failed; and only if not written further meanwhile
+        this.sending = false;
+        if (this.newCommentContent === content) {
+          this.newCommentContent = "";
+        }
         this.tipService().tip.comments = [data, ...this.tipService().tip.comments];
+      },
+      error: () => {
+        this.sending = false;
       }
-    );
+    });
   }
 
   getSortedComments(data: Comment[]): Comment[] {

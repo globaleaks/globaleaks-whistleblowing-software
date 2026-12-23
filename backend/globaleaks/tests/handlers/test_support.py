@@ -6,8 +6,9 @@ from globaleaks.handlers import support
 from globaleaks.handlers.admin.notification import db_get_notification
 from globaleaks.handlers.admin.tenant import create_and_initialize
 from globaleaks.handlers.admin.user import create_user, db_update_user
+from globaleaks.handlers.user.keys import db_share_site_keys
 from globaleaks.models.config import ConfigFactory
-from globaleaks.orm import transact, tw
+from globaleaks.orm import allow_key_change, transact, tw
 from globaleaks.rest import errors
 from globaleaks.sessions import Session
 from globaleaks.tests import helpers
@@ -73,8 +74,9 @@ class TestSupport(helpers.TestHandlerWithPopulatedDB):
         Bring the account back to the state of one that has not completed its
         """
         user = session.query(models.User).filter(models.User.id == user_id).one()
-        user.crypto_pub_key = ''
-        user.crypto_prv_key = ''
+        with allow_key_change(session):
+            user.crypto_pub_key = ''
+            user.crypto_prv_key = ''
 
     @transact
     def bind_idp_identity(self, session, user_id, subject):
@@ -195,6 +197,28 @@ class TestSupport(helpers.TestHandlerWithPopulatedDB):
         self.assertEqual(admin_key, root_support_private_key)
         self.assertIsNone(receiver_key)
 
+    @transact
+    def drop_user_support_key(self, session, user_id):
+        session.query(models.User).filter(models.User.id == user_id).one().crypto_support_prv_key = ''
+
+    @transact
+    def share_site_keys(self, session, tid, user_id, cc):
+        user = session.query(models.User).filter(models.User.id == user_id).one()
+        db_share_site_keys(session, tid, user, cc)
+
+    @inlineCallbacks
+    def test_support_key_is_handed_over_by_any_administrator_holding_it(self):
+        # As at the login or at the change of the password of an administrator holding the key
+        root_support_private_key = yield self.get_user_support_key(1, self.root_admin['id'])
+
+        new_admin = yield create_user(1, self.admin_session(), self.new_user_desc('admin', 'admin2'), 'en')
+        yield self.drop_user_support_key(new_admin['id'])
+        self.assertIsNone((yield self.get_user_support_key(1, new_admin['id'])))
+
+        yield self.share_site_keys(1, self.root_admin['id'], self.root_admin['cc'])
+
+        self.assertEqual((yield self.get_user_support_key(1, new_admin['id'])), root_support_private_key)
+
     #
     # 3. The key of a secondary tenant is created with the tenant and wrapped to the root key
     #
@@ -268,7 +292,6 @@ class TestSupport(helpers.TestHandlerWithPopulatedDB):
         request = dict(demoted)
         request['role'] = 'receiver'
         request['roles'] = ['receiver']
-        request['pgp_key_remove'] = False
         yield tw(db_update_user, 2, self.admin_session(2, self.tenant_admin), demoted['id'], request, 'en')
 
         holders = yield self.get_users_holding_key(2)
@@ -314,7 +337,6 @@ class TestSupport(helpers.TestHandlerWithPopulatedDB):
         request = dict(demoted)
         request['role'] = 'receiver'
         request['roles'] = ['receiver']
-        request['pgp_key_remove'] = False
         yield tw(db_update_user, 2, self.admin_session(2, self.tenant_admin), demoted['id'], request, 'en')
 
         support_requests = yield support.get_admin_support_requests(2, demoted_session)

@@ -1750,6 +1750,10 @@ body .dropdown-visible > div.multiselect-dropdown > div > span.dropdown-btn {
   width: max-content;
 }
 
+.inline-edit {
+  max-width: 30rem;
+}
+
 /* On a phone the same sections are the first items of the menu of the header, drawn as the links of
    the session after them: as tall as a finger, in the weight of the menu, the one of the
    current page in the color of the brand */

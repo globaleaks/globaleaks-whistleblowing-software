@@ -5,7 +5,9 @@ from twisted.internet.defer import inlineCallbacks
 from twisted.web.test.requesthelper import DummyRequest
 from zipfile import ZipFile
 
+from globaleaks.settings import Settings
 from globaleaks.tests import helpers
+from globaleaks.utils.crypto import GCE
 from globaleaks.utils.zipstream import ZipStream, ZipStreamProducer
 
 _THIS_FILE = os.path.abspath(__file__)
@@ -41,6 +43,52 @@ class TestZipStream(helpers.TestGL):
                     self.assertTrue(ff.file_size == len(self.unicode_seq.encode()))
                 else:
                     self.assertTrue(ff.file_size == os.stat(_THIS_FILE).st_size)
+
+    def test_file_encrypted_for_the_fallback_key(self):
+        # A file of a report of the previous encryption models is encrypted
+        # for the key of its files, the following ones for the key of the report
+        payload = os.urandom(1024)
+        report_key, files_key = helpers.GCE_orig_generate_keypair(), helpers.GCE_orig_generate_keypair()
+        files = []
+        for i, pub_key in enumerate([files_key[1], report_key[1]]):
+            path = os.path.join(Settings.tmp_path, 'zipstream-%d' % i)
+            with GCE.streaming_encryption_open('ENCRYPT', pub_key, path) as f:
+                f.encrypt_chunk(payload, True)
+
+            files.append({'name': '%d.bin' % i, 'path': path, 'key': report_key[0], 'fallback_keys': [files_key[0]]})
+
+        output = BytesIO(b''.join(ZipStream(files)))
+
+        with ZipFile(output, 'r') as f:
+            self.assertEqual(f.namelist(), ['0.bin', '1.bin'])
+            for name in f.namelist():
+                self.assertEqual(f.read(name), payload)
+
+    def test_file_read_in_part_is_not_listed(self):
+        # A file failing while being read has been written in part: it is
+        # not listed, in place of an entry corrupted or passing for complete,
+        # and the files following it are readable.
+        class FailingFile(BytesIO):
+            def read(self, size=-1):
+                if self.tell():
+                    raise OSError("Input/output error")
+
+                return BytesIO.read(self, size)
+
+        payload = os.urandom(64 * 1024)
+        files = [
+            {'name': 'a.bin', 'fo': BytesIO(payload)},
+            {'name': 'b.bin', 'fo': FailingFile(payload)},
+            {'name': 'c.bin', 'fo': BytesIO(payload)},
+        ]
+
+        output = BytesIO(b''.join(ZipStream(files)))
+
+        with ZipFile(output, 'r') as f:
+            self.assertIsNone(f.testzip())
+            self.assertEqual(f.namelist(), ['a.bin', 'c.bin'])
+            for name in f.namelist():
+                self.assertEqual(f.read(name), payload)
 
     def test_zipstreamproducer_streams_complete_archive(self):
         # Content larger than a single producer chunk forces multiple

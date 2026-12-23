@@ -5,7 +5,6 @@
 # that is initially derived from zipfile.py and then changed heavily for
 # our purpose (that's the reason why is not in third party)
 import binascii
-import contextlib
 import struct
 import time
 import zlib
@@ -14,6 +13,7 @@ from twisted.internet import abstract
 from twisted.internet.defer import Deferred
 
 from globaleaks.utils.crypto import GCE
+from globaleaks.utils.log import log
 
 __all__ = ["ZipStream"]
 
@@ -199,12 +199,19 @@ class ZipStream:
 
         yield header
 
-        while True:
-             buf = fo.read(8 * 1024)
-             if not buf:
-               break
+        try:
+            while True:
+                buf = fo.read(8 * 1024)
+                if not buf:
+                    break
 
-             yield self.zipinfo_update(zipinfo, cmpr, buf)
+                yield self.zipinfo_update(zipinfo, cmpr, buf)
+        except Exception:
+            # A file read in part is not listed in the central directory:
+            # what has been written of it is ignored by the readers of the
+            # archive, in place of an entry corrupted or passing for complete
+            self.filelist.remove(zipinfo)
+            raise
 
         yield self.zipinfo_close(zipinfo, cmpr)
 
@@ -300,9 +307,9 @@ class ZipStream:
         for f in self.files:
             # Per-entry resilience: skip a single unreadable/corrupt file
             # rather than aborting the whole archive download.
-            with contextlib.suppress(Exception):
+            try:
                 if 'key' in f:
-                    with GCE.streaming_encryption_open('DECRYPT', f['key'], f['path']) as fo:
+                    with open_with_keys([f['key']] + f.get('fallback_keys', []), f['path']) as fo:
                         for data in self.zip_fo(fo, f['name']):
                             yield data
                 elif 'fo' in f:
@@ -313,8 +320,25 @@ class ZipStream:
                     with open(f['path'], "rb") as fo:
                         for data in self.zip_fo(fo, f['name']):
                             yield data
+            except Exception as e:
+                # The name of a file is part of the content of a report: not logged
+                log.err("Unable to add the file %s to the archive: %s", f.get('id', ''), e)
 
         yield self.archive_footer()
+
+
+def open_with_keys(keys, path):
+    """
+    Open for decryption a file encrypted for one of the keys given, tried in
+    order (e.g. the key of a report, then the key of the files of the
+    previous encryption models, see handlers.base.open_tip_file)
+    """
+    for i, key in enumerate(keys):
+        try:
+            return GCE.streaming_encryption_open('DECRYPT', key, path)
+        except Exception:
+            if i == len(keys) - 1:
+                raise
 
 
 class ZipStreamProducer:

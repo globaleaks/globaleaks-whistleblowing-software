@@ -11,12 +11,21 @@ import mimetypes
 import os
 import secrets
 import shutil
+import sqlite3
+import struct
 import tempfile
 
 from datetime import timedelta
 
+from nacl.bindings import (
+    crypto_secretstream_xchacha20poly1305_init_push,
+    crypto_secretstream_xchacha20poly1305_push,
+    crypto_secretstream_xchacha20poly1305_state,
+    crypto_secretstream_xchacha20poly1305_TAG_FINAL,
+)
 from nacl.encoding import Base32Encoder, Base64Encoder
-from nacl.public import PrivateKey
+from nacl.secret import SecretBox
+from nacl.utils import random as nacl_random
 
 from urllib.parse import urlsplit  # pylint: disable=import-error
 
@@ -30,9 +39,10 @@ from twisted.web.test.requesthelper import DummyRequest
 
 from . import TEST_DIR
 
-from globaleaks import db, models, orm, jobs, __version__, DATABASE_VERSION
+from globaleaks import db, models, orm, jobs, rekeying, __version__, DATABASE_VERSION
 from globaleaks.db.appdata import load_appdata
 from globaleaks.orm import transact, tw
+from globaleaks.handlers import auth
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.handlers.admin.context import create_context, get_context
 from globaleaks.handlers.admin.field import create_field, db_create_field
@@ -56,7 +66,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 from globaleaks.utils import dpop as dpop_utils
-from globaleaks.utils import tempdict
+from globaleaks.utils import crypto, tempdict
 from globaleaks.utils.crypto import GCE, generateRandomKey, sha256, sha512
 from globaleaks.utils.securetempfile import SecureTemporaryFile
 from globaleaks.utils.utility import datetime_now, uuid4
@@ -82,6 +92,7 @@ STAT_PRV_KEY, STAT_PUB_KEY = GCE.generate_keypair()
 KEY = GCE.generate_key()
 USER_KEY = Base64Encoder.decode(GCE.derive_key(VALID_PASSWORD, VALID_SALT).encode())
 USER_PRV_KEY, USER_PUB_KEY = GCE.generate_keypair()
+REPORT_PRV_KEY, REPORT_PUB_KEY = GCE.generate_keypair(content_key=True)
 USER_PRV_KEY_ENC = Base64Encoder.encode(GCE.symmetric_encrypt(USER_KEY, USER_PRV_KEY))
 USER_BKP_KEY, USER_REC_KEY = GCE.generate_recovery_key(USER_PRV_KEY)
 USER_REC_KEY_PLAIN = GCE.asymmetric_decrypt(USER_PRV_KEY, Base64Encoder.decode(USER_REC_KEY))
@@ -92,9 +103,77 @@ USER_ESCROW_PRV_KEY = Base64Encoder.encode(GCE.asymmetric_encrypt(USER_PUB_KEY, 
 GCE_orig_generate_key = GCE.generate_key
 GCE_orig_generate_keypair = GCE.generate_keypair
 
+
+class LegacyStreamingEncryptionObject(crypto._StreamingEncryptionObject):
+    """
+    Writer of the stream formats v1 and v2 of the previous versions of the software
+    """
+    def _init_encrypt(self):
+        self.key = nacl_random(32)
+        self.partial_nonce = nacl_random(16)
+        self.version = self.WRITE_VERSION
+        sealed = GCE.asymmetric_encrypt(self.user_key, self.key)
+        if self.version == crypto.VERSION_V2:
+            self.use_secretstream = True
+            self.ss_state = crypto_secretstream_xchacha20poly1305_state()
+            self.fd.write(crypto.MAGIC + struct.pack('>B', crypto.VERSION_V2) + sealed + self.partial_nonce +
+                          crypto_secretstream_xchacha20poly1305_init_push(self.ss_state, self.key))
+        else:
+            self.fd.write(sealed + self.partial_nonce)
+            self.box = SecretBox(self.key)
+            self.index = 0
+
+    def encrypt_chunk(self, chunk, last=0):
+        chunk = crypto._convert_to_bytes(chunk)
+        if self.version == crypto.VERSION_V2:
+            tag = crypto_secretstream_xchacha20poly1305_TAG_FINAL if last else 0
+            frame = crypto_secretstream_xchacha20poly1305_push(self.ss_state, self._pad_bytes(chunk), b"", tag)
+            self.fd.write(struct.pack('>I', len(frame)) + frame)
+        else:
+            nonce = self.getNextNonce(last)
+            self.fd.write(struct.pack('>BI', last, len(chunk)) + self.box.encrypt(chunk, nonce).ciphertext)
+
+
+def legacy_stream_format(version):
+    """
+    Return a streaming encryption object writing a stream format of the previous versions of the software
+    """
+    assert version in (1, crypto.VERSION_V2)
+    return type('LegacyStreamingEncryptionObject', (LegacyStreamingEncryptionObject,), {'WRITE_VERSION': version})
+
+
 TOKEN = b"61af2d7fb2796730c9fb9e357ed4c0f9c87d8c6f6976c4ca3731238db43e87b0"
 TOKEN_SALT = b"eed1d4c5a8e97f4f953d4bddd62957ac5f9e94af6a025c6b95300d72ba41b57e"
 TOKEN_ANSWER = b"61af2d7fb2796730c9fb9e357ed4c0f9c87d8c6f6976c4ca3731238db43e87b0:142"
+
+def set_protected_users(tid, user_ids):
+    """
+    Set the users protected from deletion and password reset as gl-admin does,
+    with a connection of its own: the connections of the application cannot
+    change them (see globaleaks.orm)
+    """
+    conn = sqlite3.connect(Settings.db_file_path)
+    try:
+        conn.execute("INSERT OR REPLACE INTO config (tid, var_name, value, update_date) VALUES (?, 'protected_users', ?, '1970-01-01 00:00:00')",
+                     (tid, json.dumps(user_ids)))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def tid_of_user(user_id):
+    """
+    Return the tenant of a user, the root tenant for a user not in the database: the sessions of
+    the mock requests are opened on it, so that their principal writes on behalf of its tenant
+    """
+    conn = sqlite3.connect(Settings.db_file_path)
+    try:
+        row = conn.execute('SELECT tid FROM user WHERE id = ?', (user_id,)).fetchone()
+    finally:
+        conn.close()
+
+    return row[0] if row else 1
+
 
 def mock_nullfunction(*args, **kwargs):
     return
@@ -119,8 +198,7 @@ def _public_key_of_copy(prv_key, copy):
     if not copy:
         return ''
 
-    tip_prv_key = GCE.asymmetric_decrypt(prv_key, Base64Encoder.decode(copy))
-    return PrivateKey(tip_prv_key, Base64Encoder).public_key.encode(Base64Encoder).decode()
+    return GCE.get_public_key(GCE.asymmetric_decrypt_b64(prv_key, copy)).decode()
 
 
 @transact
@@ -135,7 +213,12 @@ def get_report_key_copies(session):
             for itip in session.query(models.InternalTip)}
 
 
-def mock_gce_generate_keypair():
+def mock_gce_generate_keypair(pq=None, content_key=False):
+    # The key of a report follows the keys of the users (e.g. legacy keys
+    # set by the tests of the previous versions of the software)
+    if content_key and GCE.is_pq_key(USER_PRV_KEY):
+        return REPORT_PRV_KEY, REPORT_PUB_KEY
+
     return USER_PRV_KEY, USER_PUB_KEY
 
 
@@ -144,13 +227,7 @@ GCE.generate_keypair = mock_gce_generate_keypair
 # END MOCKS NECESSARY FOR DETERMINISTIC ENCRYPTION
 ################################################################################
 
-PGPKEYS = {}
-
 DATA_DIR = os.path.join(TEST_DIR, 'data')
-kp = os.path.join(DATA_DIR, 'gpg')
-for filename in os.listdir(kp):
-    with open(os.path.join(kp, filename)) as pgp_file:
-        PGPKEYS[filename] = pgp_file.read()
 
 
 log.print = mock_nullfunction
@@ -194,6 +271,9 @@ def init_state():
 
     Settings.eval_paths()
 
+    # The database file of the previous test is removed
+    orm.dispose_engines()
+
     if os.path.exists(Settings.working_path):
         shutil.rmtree(Settings.working_path)
 
@@ -209,6 +289,8 @@ def init_state():
     State.init_environment()
 
     Sessions.clear()
+
+    rekeying.reset_state()
 
 
 def get_token():
@@ -267,10 +349,10 @@ def dpop_htu(request):
 _orig_sessions_new = Sessions.new
 
 
-def _test_sessions_new(tid, user_id, user_tid, user_username, user_role, cc='', ek='',
-                       roles=None, permissions=None, sk='', dpop_jkt=''):
+def _test_sessions_new(tid, user_id, user_tid, user_username, user_role, cc='', ek=False,
+                       roles=None, permissions=None, sk='', dpop_jkt='', parent=None):
     return _orig_sessions_new(tid, user_id, user_tid, user_username, user_role, cc, ek,
-                              roles, permissions, sk, dpop_jkt or DPOP_JKT)
+                              roles, permissions, sk, dpop_jkt or DPOP_JKT, parent)
 
 
 Sessions.new = _test_sessions_new
@@ -382,10 +464,6 @@ class MockDict:
             'notification': True,
             'password_change_needed': False,
             'password_change_date': '1970-01-01 00:00:00.000000',
-            'pgp_key_fingerprint': '',
-            'pgp_key_public': '',
-            'pgp_key_expiration': '1970-01-01 00:00:00.000000',
-            'pgp_key_remove': False,
             'profile_id': 'none',
             'contexts': [],
             'forcefully_selected': True,
@@ -499,7 +577,6 @@ class MockDict:
             'basic_auth_password': '',
             'custom_support_url': '',
             'support_escalation': 'all',
-            'pgp': False,
             'primary_color': '#0978CF',
             'antivirus_enabled': False,
             'antivirus_clamd_ip': 'localhost',
@@ -615,7 +692,7 @@ def get_dummy_attachment(name=None, content=None):
     }
 
 
-def check_confirmation(self):
+def check_confirmation(self, password=False):
     return
 
 
@@ -733,7 +810,6 @@ def drop_database_templates():
 
 class TestGL(unittest.TestCase):
     initialize_test_database_using_archived_db = False
-    pgp_configuration = 'ALL'
     clientside_hashing = True
 
     @inlineCallbacks
@@ -742,6 +818,12 @@ class TestGL(unittest.TestCase):
 
         jobs.job.reactor = self.test_reactor
         tempdict.TempDict.reactor = self.test_reactor
+
+        # The workers of trial -j fire the shutdown at the end of every run,
+        # stopping the pool of the derivations, that would then discard the
+        # following ones (see auth.get_legacy_kdf_pool)
+        if auth.legacy_kdf_pool is not None and auth.legacy_kdf_pool.joined:
+            auth.legacy_kdf_pool = None
 
         self.state = State
 
@@ -797,16 +879,6 @@ class TestGL(unittest.TestCase):
         self.dummy_custodian = self.get_dummy_user('custodian', 'custodian')
         self.dummy_receiver_1 = self.get_dummy_receiver('receiver1')
         self.dummy_receiver_2 = self.get_dummy_receiver('receiver2')
-
-        if self.pgp_configuration == 'ALL':
-            self.dummy_receiver_1['pgp_key_public'] = PGPKEYS['VALID_PGP_KEY1_PUB']
-            self.dummy_receiver_2['pgp_key_public'] = PGPKEYS['VALID_PGP_KEY2_PUB']
-        elif self.pgp_configuration == 'ONE_VALID_ONE_EXPIRED':
-            self.dummy_receiver_1['pgp_key_public'] = PGPKEYS['VALID_PGP_KEY1_PUB']
-            self.dummy_receiver_2['pgp_key_public'] = PGPKEYS['EXPIRED_PGP_KEY_PUB']
-        elif self.pgp_configuration == 'NONE':
-            self.dummy_receiver_1['pgp_key_public'] = ''
-            self.dummy_receiver_2['pgp_key_public'] = ''
 
         self.dummy_node = dummy_stuff.dummy_node
 
@@ -1064,11 +1136,14 @@ class TestGLWithPopulatedDB(TestGL):
         """
         return '-'.join(str(x) for x in (self.population_of_tenants,
                                          self.wb_legacy_receipt_seed,
-                                         self.pgp_configuration,
                                          self.clientside_hashing,
                                          # a population whose keys are all the same
                                          # is not the population of one whose keys differ
-                                         GCE.generate_keypair is mock_gce_generate_keypair))
+                                         GCE.generate_keypair is mock_gce_generate_keypair,
+                                         # nor the one of a test replacing the keys of the
+                                         # users or disabling the hybrid keys (e.g. the rekeying)
+                                         sha256(USER_PUB_KEY + ESCROW_PUB_KEY).decode(),
+                                         crypto.PQ_ENABLED))
 
     @inlineCallbacks
     def setUp(self):
@@ -1101,32 +1176,36 @@ class TestGLWithPopulatedDB(TestGL):
         OLD_USER_KEY, OLD_USER_KEY_HASH = GCE.calculate_key_and_hash(VALID_PASSWORD, VALID_SALT)
         OLD_USER_PRV_KEY_ENC = Base64Encoder.encode(GCE.symmetric_encrypt(OLD_USER_KEY, USER_PRV_KEY))
 
-        db_set_config_variable(session, 1, 'receipt_salt', VALID_SALT)
-        db_set_config_variable(session, 1, 'crypto_escrow_pub_key', ESCROW_PUB_KEY)
-        db_set_config_variable(session, 1, 'crypto_stat_pub_key', STAT_PUB_KEY)
+        # The keys the users received at their creation are replaced with the ones of the tests
+        with orm.allow_key_change(session):
+            db_set_config_variable(session, 1, 'receipt_salt', VALID_SALT)
+            db_set_config_variable(session, 1, 'crypto_escrow_pub_key', ESCROW_PUB_KEY)
+            db_set_config_variable(session, 1, 'crypto_stat_pub_key', STAT_PUB_KEY)
 
-        for user in session.query(models.User):
-            if user.id == self.dummy_admin['id']:
-                user.crypto_escrow_prv_key = Base64Encoder.encode(GCE.asymmetric_encrypt(USER_PUB_KEY, ESCROW_PRV_KEY))
+            for user in session.query(models.User):
+                if user.id == self.dummy_admin['id']:
+                    user.crypto_escrow_prv_key = Base64Encoder.encode(GCE.asymmetric_encrypt(USER_PUB_KEY, ESCROW_PRV_KEY))
 
-            # The statistical key is held by the analysts alone
-            if user.id == self.dummy_analyst['id']:
-                user.crypto_global_stat_prv_key = Base64Encoder.encode(GCE.asymmetric_encrypt(USER_PUB_KEY, STAT_PRV_KEY))
+                # The statistical key is held by the analysts alone
+                if user.id == self.dummy_analyst['id']:
+                    user.crypto_global_stat_prv_key = Base64Encoder.encode(GCE.asymmetric_encrypt(USER_PUB_KEY, STAT_PRV_KEY))
 
-            if self.clientside_hashing:
-                user.salt = VALID_SALT
-                user.hash = VALID_HASH
-                user.crypto_prv_key = USER_PRV_KEY_ENC
-            else:
-                user.salt = VALID_SALT
-                user.hash = OLD_USER_KEY_HASH
-                user.crypto_prv_key = OLD_USER_PRV_KEY_ENC
+                if self.clientside_hashing:
+                    user.salt = VALID_SALT
+                    user.hash = VALID_HASH
+                    user.crypto_prv_key = USER_PRV_KEY_ENC
+                else:
+                    user.salt = VALID_SALT
+                    user.hash = OLD_USER_KEY_HASH
+                    user.crypto_prv_key = OLD_USER_PRV_KEY_ENC
 
-            user.crypto_pub_key = USER_PUB_KEY
-            user.crypto_bkp_key = USER_BKP_KEY
-            user.crypto_rec_key = USER_REC_KEY
+                user.crypto_pub_key = USER_PUB_KEY
+                user.crypto_bkp_key = USER_BKP_KEY
+                user.crypto_rec_key = USER_REC_KEY
 
-            user.crypto_escrow_bkp1_key = Base64Encoder.encode(GCE.asymmetric_encrypt(ESCROW_PUB_KEY, USER_PRV_KEY))
+                user.crypto_escrow_bkp1_key = Base64Encoder.encode(GCE.asymmetric_encrypt(ESCROW_PUB_KEY, USER_PRV_KEY))
+
+            session.flush()
 
     @inlineCallbacks
     def fill_data(self):
@@ -1241,14 +1320,16 @@ class TestGLWithPopulatedDB(TestGL):
             yield rtip.create_comment(1,
                                       rtip_desc['receiver_id'],
                                       rtip_desc['id'],
-                                      'comment')
+                                      'comment',
+                                      user_cc=USER_PRV_KEY)
 
         self.dummy_wbtips = yield self.get_wbtips()
 
         for wbtip_desc in self.dummy_wbtips:
             yield wbtip.create_comment(1,
                                        wbtip_desc['id'],
-                                       'comment')
+                                       'comment',
+                                       user_cc=USER_PRV_KEY)
 
     @inlineCallbacks
     def perform_minimal_submission_actions(self):
@@ -1323,7 +1404,7 @@ class TestHandler(TestGLWithPopulatedDB):
             session = initialize_submission_session(1, dpop_jkt=DPOP_JKT)
         else:
             escrow_prv_key = USER_ESCROW_PRV_KEY if role == 'admin' else ''
-            session = Sessions.new(tid, user_id, 1, user_id, role, USER_PRV_KEY, escrow_prv_key, [role], permissions, dpop_jkt=DPOP_JKT)
+            session = Sessions.new(tid, user_id, tid_of_user(user_id), user_id, role, USER_PRV_KEY, escrow_prv_key, [role], permissions, dpop_jkt=DPOP_JKT)
 
         session.permissions = self._session_permissions(role, permissions)
 

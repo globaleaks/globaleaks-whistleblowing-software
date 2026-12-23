@@ -1,6 +1,10 @@
+// Before Font Awesome, which takes the MutationObserver as its module is loaded
+import { restoreMutationObserver } from './icons-observer';
 import { config, library, dom } from '@fortawesome/fontawesome-svg-core';
 import * as solidIcons from '@fortawesome/free-solid-svg-icons';
 import { faGlobaleaks, faTorBrowser } from '@fortawesome/free-brands-svg-icons';
+
+restoreMutationObserver();
 
 // disable auto CSS injection
 config.autoAddCss = false;
@@ -11,6 +15,7 @@ const icons = [
   solidIcons.faArrowDown,
   solidIcons.faArrowLeft,
   solidIcons.faArrowRight,
+  solidIcons.faArrowRightArrowLeft,
   solidIcons.faArrowUp,
   solidIcons.faArrowsRotate,
   solidIcons.faAsterisk,

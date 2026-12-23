@@ -44,7 +44,7 @@ test("is the official GlobaLeaks palette for the default color", () => {
   assert.equal(palette.exact, true);
 
   // The palette of the Visual Identity Guidelines v3.0
-  assert.deepEqual(OFFICIAL_PRIMARY, ["#ECF5FE", "#7BBBFE", "#0978CF", "#025A9F", "#002445"]);
+  assert.deepEqual(OFFICIAL_PRIMARY, ["#ECF5FE", "#7BBBFE", "#0978CF", "#025A9F", "#002242"]);
   assert.deepEqual(OFFICIAL_NEUTRAL, ["#F2F4F7", "#A5ACB6", "#6E7783", "#525964", "#1F1F1F"]);
 });
 

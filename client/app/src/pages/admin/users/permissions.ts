@@ -39,8 +39,6 @@ export const RECIPIENT_PERMISSIONS: PermissionItem[] = [
   {key: "can_mask_information", label: "Mask information"},
   {key: "can_redact_information", label: "Redact information"},
   {key: "can_delete_submission", label: "Delete reports"},
-  {key: "can_change_status", label: "Change report status"},
-  {key: "can_change_label", label: "Change report labels"},
   {key: "can_postpone_expiration", label: "Postpone expiration date"},
   {key: "can_send_communications", label: "Send communication to other organizations"},
   {key: "can_grant_access_to_reports", label: "Grant access to reports"},

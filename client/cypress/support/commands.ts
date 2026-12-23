@@ -243,7 +243,8 @@ Cypress.Commands.add("takeScreenshot", (filename: string, locator?: string) => {
     cy.wrap(null, {log: false}).then(() => new Cypress.Promise<void>((resolve) => {
       const start = Date.now();
       const check = () => {
-        const scope = (locator && doc.querySelector(locator)) || doc.body;
+        // a locator may be a jQuery one (:contains), which querySelector refuses
+        const scope: Element = (locator && Cypress.$(locator, doc)[0]) || doc.body;
         const pending = scope.querySelectorAll('i[class*="fa-"]:not(:has(svg))').length;
         if (!pending || Date.now() - start > 3000) {
           resolve();

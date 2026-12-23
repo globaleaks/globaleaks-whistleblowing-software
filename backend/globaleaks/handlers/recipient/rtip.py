@@ -8,26 +8,28 @@ import time
 
 from datetime import datetime
 
-from nacl.encoding import Base64Encoder
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, event, or_
 from sqlalchemy.orm import aliased
 from twisted.internet.threads import deferToThread
 from twisted.internet.defer import inlineCallbacks
 
 from globaleaks import models
-from globaleaks.handlers.auditlog import db_get_report_audit_log, decrypt_log_hashes
+from globaleaks.handlers.auditlog import db_get_report_audit_log, decrypt_report_log
 from globaleaks.handlers.admin.context import admin_serialize_context
 from globaleaks.handlers.admin.node import db_admin_serialize_node
 from globaleaks.handlers.admin.notification import db_get_notification
-from globaleaks.handlers.base import BaseHandler
+from globaleaks.handlers.base import BaseHandler, db_tip_key, open_tip_file_and_metadata, with_tip_key
+from globaleaks.handlers.custodian import db_get_custodians
 from globaleaks.handlers.operation import OperationHandler
 from globaleaks.handlers.public import db_get_submission_statuses
-from globaleaks.handlers.whistleblower.submission import db_create_receivertip, decrypt_tip, MAX_ANSWERS_DEPTH
+from globaleaks.handlers.whistleblower.submission import db_create_receivertip, decrypt_tip, index_answers, MAX_ANSWERS_DEPTH
 from globaleaks.handlers.user import serialize_user
 from globaleaks.models import serializers
 
-from globaleaks.orm import db_get, db_del, db_log, transact
+from globaleaks.orm import db_get, db_del, db_log, db_write_lock, transact
+from globaleaks.rekeying import release_tip_files, use_tip_files
 from globaleaks.rest import errors, requests
+from globaleaks.sessions import Sessions
 from globaleaks.state import State
 from globaleaks.transactions import db_complete_report_key_copies
 from globaleaks.utils.antivirus import enqueue_antivirus_scan, enqueue_tip_files_for_rescan, get_av_result, prepare_file_download, serialize_files_metadata_csv
@@ -80,7 +82,7 @@ def db_notify_grant_access(session, user):
     }))
 
 
-def db_grant_tip_access(session, tid, user_session, itip, rtip, receiver_id):
+def db_grant_tip_access(session, tid, user_session, itip, rtip, receiver_id, tip_keys=None):
     """
     Transaction for granting a user access to a report
 
@@ -90,6 +92,7 @@ def db_grant_tip_access(session, tid, user_session, itip, rtip, receiver_id):
     :param itip: An itip on which to perform operation
     :param rtip: An rtip on which to perform operation
     :param receiver_id: A user ID of the the user to which grant access to the report
+    :param tip_keys: The copies of the key of the report decrypted (see with_tip_key)
     """
     user_cc = user_session.cc
 
@@ -112,15 +115,23 @@ def db_grant_tip_access(session, tid, user_session, itip, rtip, receiver_id):
 
     _tip_key = b''
     if itip.crypto_tip_pub_key:
-        _tip_key = GCE.asymmetric_decrypt(user_cc, Base64Encoder.decode(rtip.crypto_tip_prv_key))
+        if tip_keys is not None:
+            _tip_key = db_tip_key(tip_keys, rtip.crypto_tip_prv_key)
+        else:
+            # The grants of many reports at once (see recipient.perform_tips_operation) and the
+            # ones of the clone of a user decrypt the key here
+            _tip_key = GCE.asymmetric_decrypt_b64(user_cc, rtip.crypto_tip_prv_key)
+
+        if not GCE.check_public_key(_tip_key, itip.crypto_tip_pub_key):
+            raise ValueError("The key of the report does not match its public key")
+
         _tip_key = GCE.asymmetric_encrypt(new_receiver.crypto_pub_key, _tip_key)
 
     new_rtip = db_create_receivertip(session, new_receiver, itip, _tip_key)
     new_rtip.new = False
     if itip.deprecated_crypto_files_pub_key:
-        _files_key = GCE.asymmetric_decrypt(user_cc, Base64Encoder.decode(rtip.deprecated_crypto_files_prv_key))
-        new_rtip.deprecated_crypto_files_prv_key = Base64Encoder.encode(
-            GCE.asymmetric_encrypt(new_receiver.crypto_pub_key, _files_key))
+        _files_key = GCE.asymmetric_decrypt_b64(user_cc, rtip.deprecated_crypto_files_prv_key)
+        new_rtip.deprecated_crypto_files_prv_key = GCE.asymmetric_encrypt_b64(new_receiver.crypto_pub_key, _files_key)
 
     wbfiles = session.query(models.WhistleblowerFile) \
                      .filter(models.WhistleblowerFile.receivertip_id == rtip.id)
@@ -158,12 +169,20 @@ def db_revoke_tip_access(session, tid, user_id, itip, receiver_id):
 
     session.delete(rtip)
 
+    # The keys of the reports kept by the sessions of the user are removed
+    # with the access: they would not be used, being of a report it has no
+    # longer access to, and are not kept. They are removed once the access
+    # is: a listing reading the database before would keep them again
+    event.listen(session, 'after_commit', lambda _: Sessions.remove_tip_keys(receiver_id), once=True)
+
     return True
 
 
 @transact
-def grant_tip_access(session, tid, user_session, itip_id, receiver_id):
+def _grant_tip_access(session, tid, user_session, itip_id, receiver_id, tip_keys=None):
     user_id = user_session.user_id
+
+    db_write_lock(session)
 
     log_data = {
         'recipient_id': receiver_id
@@ -174,11 +193,18 @@ def grant_tip_access(session, tid, user_session, itip_id, receiver_id):
     if user_id == receiver_id or not user_session.permissions.can_grant_access_to_reports:
         raise errors.ForbiddenOperation
 
-    new_receiver, _ = db_grant_tip_access(session, tid, user_session, itip, rtip, receiver_id)
+    new_receiver, _ = db_grant_tip_access(session, tid, user_session, itip, rtip, receiver_id, tip_keys)
     if new_receiver:
         db_notify_grant_access(session, new_receiver)
         db_push_report_update(session, itip.id, user_id)
         db_log(session, tid=tid, type='grant_access', user_id=user_id, object_id=itip.id, data=log_data)
+
+
+def grant_tip_access(tid, user_session, itip_id, receiver_id):
+    """
+    Perform _grant_tip_access with the key of the report, decrypted before (see with_tip_key)
+    """
+    return with_tip_key(tid, 'receiver', user_session.user_id, itip_id, user_session.cc, _grant_tip_access, tid, user_session, itip_id, receiver_id)
 
 
 @transact
@@ -201,8 +227,10 @@ def revoke_tip_access(session, tid, user_session, itip_id, receiver_id):
 
 
 @transact
-def transfer_tip_access(session, tid, user_session, itip_id, receiver_id):
+def _transfer_tip_access(session, tid, user_session, itip_id, receiver_id, tip_keys=None):
     user_id = user_session.user_id
+
+    db_write_lock(session)
 
     log_data = {
         'recipient_id': receiver_id
@@ -212,7 +240,7 @@ def transfer_tip_access(session, tid, user_session, itip_id, receiver_id):
     if user_id == receiver_id or not user_session.permissions.can_transfer_access_to_reports:
         raise errors.ForbiddenOperation
 
-    new_receiver, _ = db_grant_tip_access(session, tid, user_session, itip, rtip, receiver_id)
+    new_receiver, _ = db_grant_tip_access(session, tid, user_session, itip, rtip, receiver_id, tip_keys)
     if new_receiver:
         db_push_report_update(session, itip.id, user_id)
 
@@ -221,6 +249,13 @@ def transfer_tip_access(session, tid, user_session, itip_id, receiver_id):
 
         db_notify_grant_access(session, new_receiver)
         db_log(session, tid=tid, type='transfer_access', user_id=user_id, object_id=itip.id, data=log_data)
+
+
+def transfer_tip_access(tid, user_session, itip_id, receiver_id):
+    """
+    Perform _transfer_tip_access with the key of the report, decrypted before (see with_tip_key)
+    """
+    return with_tip_key(tid, 'receiver', user_session.user_id, itip_id, user_session.cc, _transfer_tip_access, tid, user_session, itip_id, receiver_id)
 
 
 def db_get_ttl(session, orm_object_model, orm_object_id):
@@ -332,11 +367,12 @@ def db_update_temporary_redaction(session, tid, user_id, redaction, redaction_da
     new_temporary_redaction = get_new_temporary_redaction(redaction_data['temporary_redaction'], redaction.permanent_redaction)
 
     log_data = {
+        'redaction_id': redaction.id,
         'old_temporary_redaction': redaction.temporary_redaction,
         'new_temporary_redaction': new_temporary_redaction
     }
 
-    db_log(session, tid=tid, type='update_redaction', user_id=user_id, object_id=redaction.id, data=log_data)
+    db_log(session, tid=tid, type='update_redaction', user_id=user_id, object_id=redaction.internaltip_id, data=log_data)
 
     if len(new_temporary_redaction) == 0 and (not redaction.permanent_redaction or len(redaction.permanent_redaction) == 0):
         session.delete(redaction)
@@ -400,13 +436,14 @@ def db_redact_data(session, tid, user_id, redaction, temporary_redaction, perman
     :param permanent_redaction: existing temporary ranges that are marked
     """
     log_data = {
+        'redaction_id': redaction.id,
         'old_temporary_redaction': redaction.temporary_redaction,
         'new_temporary_redaction': temporary_redaction,
         'old_permanent_redaction': redaction.permanent_redaction,
         'new_permanent_redaction': permanent_redaction,
     }
 
-    db_log(session, tid=tid, type='update_redaction', user_id=user_id, object_id=redaction.id, data=log_data)
+    db_log(session, tid=tid, type='update_redaction', user_id=user_id, object_id=redaction.internaltip_id, data=log_data)
 
     redaction.temporary_redaction = temporary_redaction
     redaction.permanent_redaction = permanent_redaction
@@ -431,26 +468,14 @@ def validate_ranges(current_mask, new_mask):
 
 
 def merge_and_sort_ranges(list1, list2):
-    list2_merged = []
-    current_range = None
-
-    if not list1 and not list2:
+    """
+    Merge the ranges of two lists, in whatever order they are given: a range
+    preceding the one it follows in a request was lost, and its content was
+    neither masked nor redacted
+    """
+    combined_ranges = sorted((dict(x) for x in list1 + list2), key=lambda x: x['start'])
+    if not combined_ranges:
         return []
-
-    for range_item in list2:
-        if current_range is None:
-            current_range = range_item
-        elif range_item['start'] <= current_range['end'] + 1:
-            current_range['end'] = max(current_range['end'], range_item['end'])
-        else:
-            list2_merged.append(current_range)
-            current_range = range_item
-
-    if current_range:
-        list2_merged.append(current_range)
-
-    combined_ranges = list1 + list2_merged
-    combined_ranges.sort(key=lambda x: x['start'])
 
     merged_ranges = []
     current_range = combined_ranges[0]
@@ -499,17 +524,35 @@ def get_new_temporary_redaction(current_mask, new_mask):
     return merge_and_sort_ranges(result, [])
 
 
-def db_redact_comment(session, tid, user_id, itip_id, redaction, redaction_data, tip_data):
-    current_masked_data = next((masked_content for masked_content in tip_data['redactions'] if
-                              masked_content['id'] == redaction_data['id']), None)
+def db_stored_redaction(redaction):
+    """
+    The ranges of a redaction as stored, read by the transaction changing them
 
-    if not current_masked_data or not validate_ranges(current_masked_data['temporary_redaction'], redaction_data['permanent_redaction']):
-        return
+    The report read by the request before the transaction is not considered:
+    another redaction may have been applied meanwhile, and the content and
+    the ranges of that copy written back would undo it.
+    """
+    return {
+        'temporary_redaction': copy.deepcopy(redaction.temporary_redaction or []),
+        'permanent_redaction': copy.deepcopy(redaction.permanent_redaction or [])
+    }
 
-    current_masked_content = next((masked_content for masked_content in tip_data.get('comments', []) if
-                                 masked_content['id'] == redaction_data['reference_id']), None)
 
-    if not current_masked_content:
+def db_stored_content(itip, content, tip_prv_key, parse=False):
+    """
+    A content of a report as stored, read by the transaction redacting it (see db_stored_redaction)
+    """
+    if itip.crypto_tip_pub_key:
+        content = GCE.content_decrypt_b64(tip_prv_key, content).decode()
+        return json.loads(content) if parse else content
+
+    return copy.deepcopy(content)
+
+
+def db_redact_comment(session, tid, user_id, itip_id, redaction, redaction_data, tip_data, tip_prv_key=None):
+    current_masked_data = db_stored_redaction(redaction)
+
+    if not validate_ranges(current_masked_data['temporary_redaction'], redaction_data['permanent_redaction']):
         return
 
     new_temporary_redaction = get_new_temporary_redaction(current_masked_data['temporary_redaction'],
@@ -518,17 +561,32 @@ def db_redact_comment(session, tid, user_id, itip_id, redaction, redaction_data,
     new_permanent_redaction = merge_and_sort_ranges(current_masked_data['permanent_redaction'],
                                                     redaction_data['permanent_redaction'])
 
+    comment = session.get(models.Comment, redaction.reference_id)
+    if comment is None:
+        return
+
     db_redact_data(session, tid, user_id, redaction, new_temporary_redaction, new_permanent_redaction)
 
-    content = redact_content(current_masked_content.get('content'), new_permanent_redaction)
+    content = redact_content(db_stored_content(itip_id, comment.content, tip_prv_key), new_permanent_redaction)
 
-    comment = session.get(models.Comment, redaction_data['reference_id'])
-    comment.content = Base64Encoder.encode(GCE.asymmetric_encrypt(itip_id.crypto_tip_pub_key, content)).decode()
+    # The comments of a report without a key are stored in clear
+    if itip_id.crypto_tip_pub_key:
+        content = GCE.content_encrypt_b64(itip_id.crypto_tip_pub_key, content, tip_prv_key)
+
+    comment.content = content
 
 
-def db_redact_answers(answers, redaction, depth=0):
+def db_redact_answers(answers, redaction, ranges=None, depth=0):
+    """
+    Redact the answer a redaction refers to
+
+    :return: True if the answer has been found and redacted
+    """
     if depth >= MAX_ANSWERS_DEPTH:
-        return
+        return False
+
+    if ranges is None:
+        ranges = redaction.permanent_redaction
 
     for key in answers:
         if not re.match(requests.uuid_regexp, key) or \
@@ -538,10 +596,12 @@ def db_redact_answers(answers, redaction, depth=0):
         for answer in answers[key]:
             if 'value' in answer:
                 if key == redaction.reference_id and answer['index'] == redaction.entry:
-                    answer['value'] = redact_content(answer['value'], redaction.permanent_redaction)
-                    return
-            else:
-                db_redact_answers(answer, redaction, depth + 1)
+                    answer['value'] = redact_content(answer['value'], ranges)
+                    return True
+            elif db_redact_answers(answer, redaction, ranges, depth + 1):
+                return True
+
+    return False
 
 
 def db_redact_whistleblower_identities(whistleblower_identities, redaction, ranges=None, character='0x2588', depth=0):
@@ -550,8 +610,10 @@ def db_redact_whistleblower_identities(whistleblower_identities, redaction, rang
     # therefore matched by reference id only (never by entry/index). The write
     # path masks it destructively with the permanent redaction; the consumption
     # path passes the temporary redaction and the lighter mask character.
+    #
+    # Returns True if the identity field has been found and redacted.
     if depth >= MAX_ANSWERS_DEPTH:
-        return
+        return False
 
     if ranges is None:
         ranges = redaction.permanent_redaction
@@ -569,16 +631,17 @@ def db_redact_whistleblower_identities(whistleblower_identities, redaction, rang
             if 'value' in whistleblower_identity:
                 if key == redaction.reference_id:
                     whistleblower_identity['value'] = redact_content(whistleblower_identity['value'], ranges, character)
-                    return
-            else:
-                db_redact_whistleblower_identities(whistleblower_identity, redaction, ranges, character, depth + 1)
+                    return True
+            elif db_redact_whistleblower_identities(whistleblower_identity, redaction, ranges, character, depth + 1):
+                return True
+
+    return False
 
 
-def db_redact_answers_recursively(session, tid, user_id, itip_id, redaction, redaction_data, tip_data):
-    current_masked_data = next((masked_content for masked_content in tip_data['redactions'] if
-                              masked_content['id'] == redaction_data['id']), None)
+def db_redact_answers_recursively(session, tid, user_id, itip_id, redaction, redaction_data, tip_data, tip_prv_key=None):
+    current_masked_data = db_stored_redaction(redaction)
 
-    if not current_masked_data or not validate_ranges(current_masked_data['temporary_redaction'], redaction_data['permanent_redaction']):
+    if not validate_ranges(current_masked_data['temporary_redaction'], redaction_data['permanent_redaction']):
         return
 
     index = next((i for i, q in enumerate(tip_data['questionnaires'])
@@ -592,32 +655,55 @@ def db_redact_answers_recursively(session, tid, user_id, itip_id, redaction, red
     new_permanent_redaction = merge_and_sort_ranges(current_masked_data['permanent_redaction'],
                                                     redaction_data['permanent_redaction'])
 
+    itip_answers = session.query(models.InternalTipAnswers) \
+                          .filter_by(internaltip_id=itip_id.id) \
+                          .order_by(models.InternalTipAnswers.creation_date.asc()) \
+                          .offset(index).limit(1).one_or_none()
+
+    if itip_answers is None:
+        return
+
+    answers = db_stored_content(itip_id, itip_answers.answers, tip_prv_key, True)
+    index_answers(answers)
+
+    # The ranges become permanent only if the content has been redacted: a
+    # mask turned into a deletion that never happened would show the content
+    if not db_redact_answers(answers, redaction, new_permanent_redaction):
+        return
+
     db_redact_data(session, tid, user_id, redaction, new_temporary_redaction, new_permanent_redaction)
-
-    answers = tip_data['questionnaires'][index]['answers']
-
-    db_redact_answers(answers, redaction)
 
     _content = answers
 
     if itip_id.crypto_tip_pub_key:
-        _content = Base64Encoder.encode(
-            GCE.asymmetric_encrypt(itip_id.crypto_tip_pub_key, json.dumps(_content, cls=JSONEncoder).encode())).decode()
+        _content = GCE.content_encrypt_b64(itip_id.crypto_tip_pub_key, json.dumps(_content, cls=JSONEncoder).encode(), tip_prv_key)
 
-    itip_answers = session.query(models.InternalTipAnswers) \
-                          .filter_by(internaltip_id=current_masked_data['internaltip_id']) \
-                          .order_by(models.InternalTipAnswers.creation_date.asc()) \
-                          .offset(index).limit(1).one_or_none()
-
-    if itip_answers:
-        itip_answers.answers = _content
+    itip_answers.answers = _content
 
 
-def db_redact_whistleblower_identity(session, tid, user_id, itip_id, redaction, redaction_data, tip_data):
-    current_masked_data = next((masked_content for masked_content in tip_data['redactions'] if
-                              masked_content['id'] == redaction_data['id']), None)
+def db_redact_whistleblower_identity(session, tid, user_id, itip_id, redaction, redaction_data, tip_data, tip_prv_key=None):
+    current_masked_data = db_stored_redaction(redaction)
 
-    if not current_masked_data or not validate_ranges(current_masked_data['temporary_redaction'], redaction_data['permanent_redaction']):
+    if not validate_ranges(current_masked_data['temporary_redaction'], redaction_data['permanent_redaction']):
+        return
+
+    # The identity may be missing, or not disclosed to the recipients
+    if not isinstance(tip_data['data'].get('whistleblower_identity'), dict):
+        return
+
+    itip_whistleblower_identity = session.query(models.InternalTipData) \
+                        .filter_by(internaltip_id=itip_id.id,
+                                   key='whistleblower_identity').first()
+    if itip_whistleblower_identity is None:
+        return
+
+    whistleblower_identity = db_stored_content(itip_id, itip_whistleblower_identity.value, tip_prv_key, True)
+
+    # As at its reading (see decrypt_tip, issue #2612)
+    if isinstance(whistleblower_identity, list):
+        whistleblower_identity = whistleblower_identity[0]
+
+    if not isinstance(whistleblower_identity, dict):
         return
 
     new_temporary_redaction = get_new_temporary_redaction(current_masked_data['temporary_redaction'],
@@ -626,21 +712,17 @@ def db_redact_whistleblower_identity(session, tid, user_id, itip_id, redaction, 
     new_permanent_redaction = merge_and_sort_ranges(current_masked_data['permanent_redaction'],
                                                     redaction_data['permanent_redaction'])
 
-    db_redact_data(session, tid, user_id, redaction, new_temporary_redaction, new_permanent_redaction)
+    # As for the answers: no content redacted, no range made permanent
+    if not db_redact_whistleblower_identities(whistleblower_identity, redaction, new_permanent_redaction):
+        return
 
-    whistleblower_identity = tip_data['data']['whistleblower_identity']
-    db_redact_whistleblower_identities(whistleblower_identity, redaction)
+    db_redact_data(session, tid, user_id, redaction, new_temporary_redaction, new_permanent_redaction)
 
     _content = whistleblower_identity
     if itip_id.crypto_tip_pub_key:
-        _content = Base64Encoder.encode(
-            GCE.asymmetric_encrypt(itip_id.crypto_tip_pub_key, json.dumps(_content, cls=JSONEncoder).encode())).decode()
+        _content = GCE.content_encrypt_b64(itip_id.crypto_tip_pub_key, json.dumps(_content, cls=JSONEncoder).encode(), tip_prv_key)
 
-    itip_whistleblower_identity = session.query(models.InternalTipData) \
-                        .filter_by(internaltip_id=current_masked_data['internaltip_id'],
-                                   key='whistleblower_identity').first()
-    if itip_whistleblower_identity:
-        itip_whistleblower_identity.value = _content
+    itip_whistleblower_identity.value = _content
 
 
 @transact
@@ -747,7 +829,7 @@ def db_access_rfile(session, tid, user_id, rfile_id):
 
 
 @transact
-def register_rfile_on_db(session, tid, user_id, itip_id, uploaded_file):
+def _register_rfile_on_db(session, tid, user_id, itip_id, uploaded_file, tip_keys=None):
     """
     Register a file on the database
 
@@ -757,20 +839,22 @@ def register_rfile_on_db(session, tid, user_id, itip_id, uploaded_file):
     :param uploaded_file: A file to be attached
     :return: A descriptor of the file
     """
+    # The visibility is a parameter of the upload, missing or of any value
+    visibility = uploaded_file['visibility']
+    if isinstance(visibility, bytes):
+        visibility = visibility.decode(errors='replace')
+
+    if visibility not in ('public', 'internal', 'personal'):
+        raise errors.InputValidationError
+
+    db_write_lock(session)
+
     rtip, itip = session.query(models.ReceiverTip, models.InternalTip) \
                         .filter(models.InternalTip.id == itip_id,
                                 models.ReceiverTip.receiver_id == user_id,
                                 models.ReceiverTip.internaltip_id == models.InternalTip.id,
                                 models.User.id == user_id,
                                 models.User.tid == tid).one()
-
-    visibility = uploaded_file['visibility']
-    if isinstance(visibility, bytes):
-        visibility = visibility.decode()
-    uploaded_file['visibility'] = visibility
-
-    if visibility not in ('public', 'internal', 'personal'):
-        raise errors.InputValidationError
 
     rtip.last_access = datetime_now()
     if visibility == 'public':
@@ -780,10 +864,13 @@ def register_rfile_on_db(session, tid, user_id, itip_id, uploaded_file):
         db_push_report_update(session, itip.id, user_id)
 
     if itip.crypto_tip_pub_key:
+        # Encrypted in a copy: the transaction may be performed again
+        uploaded_file = dict(uploaded_file)
+        tip_prv_key = db_tip_key(tip_keys, rtip.crypto_tip_prv_key)
         for k in ['name', 'description', 'type', 'size', 'hash_sha256', 'hash_sha512']:
             if k == 'size':
                 uploaded_file[k] = str(uploaded_file[k])
-            uploaded_file[k] = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, uploaded_file[k]))
+            uploaded_file[k] = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, uploaded_file[k], tip_prv_key)
 
     new_file = models.ReceiverFile()
     new_file.id = uploaded_file['filename']
@@ -793,15 +880,22 @@ def register_rfile_on_db(session, tid, user_id, itip_id, uploaded_file):
     new_file.content_type = uploaded_file['type']
     new_file.size = uploaded_file['size']
     new_file.internaltip_id = itip.id
-    new_file.visibility = uploaded_file['visibility']
+    new_file.visibility = visibility
     new_file.hash_sha256 = uploaded_file['hash_sha256']
     new_file.hash_sha512 = uploaded_file['hash_sha512']
 
     session.add(new_file)
 
-    db_log(session, tid=tid, type='upload_file', user_id=user_id, object_id=new_file.id, data={'internaltip_id': itip.id})
+    db_log(session, tid=tid, type='upload_file', user_id=user_id, object_id=itip.id, data={'file_id': new_file.id})
 
     return serializers.serialize_rfile(session, new_file), itip.crypto_tip_pub_key
+
+
+def register_rfile_on_db(tid, user_id, itip_id, uploaded_file, user_cc=None):
+    """
+    Perform _register_rfile_on_db with the key of the report, decrypted in a thread (see with_tip_key)
+    """
+    return with_tip_key(tid, 'receiver', user_id, itip_id, user_cc, _register_rfile_on_db, tid, user_id, itip_id, uploaded_file)
 
 
 def db_get_rtip(session, tid, user_id, itip_id, language, user_cc=None):
@@ -816,6 +910,10 @@ def db_get_rtip(session, tid, user_id, itip_id, language, user_cc=None):
     :param user_cc: The private key of the user, completing the copies of the key of the report
     :return:  The serialized descriptor of the rtip
     """
+    # Under the write lock the key of the report and its content are read
+    # consistently, and never in the middle of an upgrade of the key
+    db_write_lock(session)
+
     _, rtip, itip = db_access_rtip(session, tid, user_id, itip_id)
 
     db_complete_report_key_copies(session, itip, rtip.crypto_tip_prv_key, user_cc)
@@ -876,7 +974,7 @@ def db_get_rtip(session, tid, user_id, itip_id, language, user_cc=None):
     if itip.type == 'request':
         report['receipt_valid'] = db_receipt_is_valid(session, itip)
 
-    return report, Base64Encoder.decode(rtip.crypto_tip_prv_key)
+    return report, rtip.crypto_tip_prv_key
 
 
 @transact
@@ -951,6 +1049,12 @@ def db_user_can_bypass_masking(session, user_id):
 
 @transact
 def redact_report(session, user_session, report, enforce=False):
+    # The answers of a report without a key are not indexed at their reading,
+    # as the ones decrypted are (see decrypt_tip): every reader needs the index,
+    # also the ones holding the permission to redact, to refer to an answer
+    for q in report['questionnaires']:
+        index_answers(q['answers'])
+
     redactions = session.query(models.Redaction).filter(models.Redaction.internaltip_id == report['id']).all()
 
     if not len(redactions):
@@ -1036,6 +1140,26 @@ def db_enforce_report_ownership(tid, itip):
     """
     if not itip.is_owned_by(tid):
         raise errors.ForbiddenOperation
+def datetime_from_timestamp_ms(value, maximum=None):
+    """
+    Return the date of a timestamp in milliseconds sent with a request
+
+    :param value: The value sent with the request
+    :param maximum: The timestamp in seconds that longer ones are limited to
+    :return: A datetime
+    """
+    # What is not a number or is not a date is an error of who sends it
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise errors.InputValidationError
+
+    try:
+        value = value / 1000
+        if maximum is not None:
+            value = min(value, maximum)
+
+        return datetime.fromtimestamp(value)
+    except (ValueError, OverflowError, OSError):
+        raise errors.InputValidationError
 
 
 def db_postpone_expiration(session, itip, expiration_date):
@@ -1048,8 +1172,7 @@ def db_postpone_expiration(session, itip, expiration_date):
     """
     policy = db_get_ttl(session, models.Context, itip.context_id)
 
-    expiration_date = expiration_date / 1000
-    expiration_date = datetime.fromtimestamp(expiration_date)
+    expiration_date = datetime_from_timestamp_ms(expiration_date)
 
     # Enable to anticipate but not before 90 days since current day
     min_date = time.time() + 90 * 86400
@@ -1086,11 +1209,7 @@ def db_set_reminder(session, itip, reminder_date):
     :param itip: A submission model to be postponed
     :param reminder_date: The date timestamp to be set in milliseconds
     """
-    reminder_date = reminder_date / 1000
-    reminder_date = min(reminder_date, 32503680000)
-    reminder_date = datetime.fromtimestamp(reminder_date)
-
-    itip.reminder_date = reminder_date
+    itip.reminder_date = datetime_from_timestamp_ms(reminder_date, 32503680000)
 
 
 @transact
@@ -1345,7 +1464,7 @@ def db_decide_request(session, tid, user_id, itip, value):
 
 
 @transact
-def set_internaltip_variable(session, tid, user_id, itip_id, key, value):
+def _set_internaltip_variable(session, tid, user_id, itip_id, key, value, tip_keys=None):
     """
     Transaction for setting properties of a submission
 
@@ -1356,6 +1475,8 @@ def set_internaltip_variable(session, tid, user_id, itip_id, key, value):
     :param key: A key of the property to be set
     :param value: A value to be assigned to the property
     """
+    db_write_lock(session)
+
     user, rtip, itip = db_access_rtip(session, tid, user_id, itip_id)
 
     if key == 'allow_transmission':
@@ -1367,7 +1488,8 @@ def set_internaltip_variable(session, tid, user_id, itip_id, key, value):
         db_enforce_report_ownership(tid, itip)
 
     if itip.crypto_tip_pub_key and value and key in ['label']:
-        value = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, value))
+        tip_prv_key = db_tip_key(tip_keys, rtip.crypto_tip_prv_key)
+        value = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, value, tip_prv_key)
 
     setattr(itip, key, value)
 
@@ -1465,6 +1587,13 @@ def request_additional_questionnaire(session, tid, user_id, itip_id, questionnai
            data={'questionnaire_id': questionnaire.id})
 
 
+def set_internaltip_variable(tid, user_id, itip_id, key, value, user_cc=None):
+    """
+    Perform _set_internaltip_variable with the key of the report, decrypted in a thread (see with_tip_key)
+    """
+    return with_tip_key(tid, 'receiver', user_id, itip_id, user_cc, _set_internaltip_variable, tid, user_id, itip_id, key, value)
+
+
 @transact
 def set_receivertip_variable(session, tid, user_id, itip_id, key, value):
     """
@@ -1481,21 +1610,24 @@ def set_receivertip_variable(session, tid, user_id, itip_id, key, value):
     setattr(rtip, key, value)
 
 
-def db_create_identityaccessrequest_notifications(session, itip, rtip, iar):
+def db_create_identityaccessrequest_notifications(session, itip, rtip, iar, custodians):
     """
     Transaction for the creation of notifications related to identity access requests
     :param session: An ORM session
     :param itip: A itip ID of the tip involved in the request
     :param rtip: A rtip ID of the rtip involved in the request
     :param iar: A identity access request model
+    :param custodians: The custodians the request is addressed to: the
+                       others could not find it, nor reply to it
     """
     notif = State.tenants[itip.tid].cache.notification
     if notif and not notif.enable_custodian_notification_emails:
         return
 
-    for user in session.query(models.User).filter(models.User.role == 'custodian',
-                                                  models.User.tid == itip.tid,
-                                                  models.User.notification.is_(True)):
+    for user in custodians:
+        if not user.notification:
+            continue
+
         context = session.query(models.Context).filter(models.Context.id == itip.context_id).one()
 
         data = {
@@ -1522,7 +1654,7 @@ def db_create_identityaccessrequest_notifications(session, itip, rtip, iar):
 
 
 @transact
-def create_identityaccessrequest(session, tid, user_session, itip_id, request):
+def _create_identityaccessrequest(session, tid, user_id, itip_id, request, tip_keys=None):
     """
     Transaction for the creation of notifications related to identity access requests
     :param session: An ORM session
@@ -1531,8 +1663,7 @@ def create_identityaccessrequest(session, tid, user_session, itip_id, request):
     :param itip_id: A itip_id ID of the rtip involved in the request
     :param request: The request data
     """
-    user_id = user_session.user_id
-    user_cc = user_session.cc
+    db_write_lock(session)
 
     user, rtip, itip = db_access_rtip(session, tid, user_id, itip_id)
 
@@ -1546,26 +1677,57 @@ def create_identityaccessrequest(session, tid, user_session, itip_id, request):
                       models.IdentityAccessRequest.reply == 'authorized').count():
         raise errors.ForbiddenOperation
 
-    crypto_tip_prv_key = GCE.asymmetric_decrypt(user_cc, Base64Encoder.decode(rtip.crypto_tip_prv_key))
+    # A pending request keeps another one from being issued, that a recipient
+    # could otherwise repeat at will mailing every custodian each time, only
+    # as long as one of the custodians it was addressed to is still there to
+    # reply to it: the report would otherwise be left without a way to ask
+    # for the identity.
+    if session.query(models.IdentityAccessRequest) \
+              .filter(models.IdentityAccessRequest.internaltip_id == itip.id,
+                      models.IdentityAccessRequest.reply == 'pending',
+                      models.IdentityAccessRequestCustodian.identityaccessrequest_id == models.IdentityAccessRequest.id,
+                      models.User.id == models.IdentityAccessRequestCustodian.custodian_id,
+                      models.User.tid == tid,
+                      models.User.role == 'custodian',
+                      models.User.enabled.is_(True)).count():
+        raise errors.ForbiddenOperation
+
+    crypto_tip_prv_key = db_tip_key(tip_keys, rtip.crypto_tip_prv_key)
+
+    # The request is addressed to the custodians able to reply to it: the
+    # ones still to perform their first login have no key to which the key
+    # of the report could be given. With no one of them able to reply the
+    # request is refused, that with no custodian at all is instead authorized
+    custodians = db_get_custodians(session, tid).all()
+    if itip.crypto_tip_pub_key:
+        activated_custodians = [custodian for custodian in custodians if custodian.crypto_pub_key]
+        if custodians and not activated_custodians:
+            raise errors.ForbiddenOperation
+
+        custodians = activated_custodians
 
     iar = models.IdentityAccessRequest()
     iar.internaltip_id = itip.id
     iar.request_user_id = user.id
-    iar.request_motivation = Base64Encoder.encode(
-        GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, request['request_motivation']))
+    # A report without a key, created with the encryption disabled, keeps
+    # the motivation in clear as its comments, and gives no key to the
+    # custodians
+    iar.request_motivation = request['request_motivation']
+    if itip.crypto_tip_pub_key:
+        iar.request_motivation = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, iar.request_motivation, crypto_tip_prv_key)
+
     session.add(iar)
     session.flush()
 
     db_log(session, tid=tid, type='request_identity_access', user_id=user_id, object_id=itip.id)
 
-    custodians = 0
-    for custodian in session.query(models.User).filter(models.User.tid == tid, models.User.role == 'custodian', models.User.enabled == True):
+    for custodian in custodians:
         iarc = models.IdentityAccessRequestCustodian()
         iarc.identityaccessrequest_id = iar.id
         iarc.custodian_id = custodian.id
-        iarc.crypto_tip_prv_key = Base64Encoder.encode(GCE.asymmetric_encrypt(custodian.crypto_pub_key, crypto_tip_prv_key))
+        if itip.crypto_tip_pub_key:
+            iarc.crypto_tip_prv_key = GCE.asymmetric_encrypt_b64(custodian.crypto_pub_key, crypto_tip_prv_key)
         session.add(iarc)
-        custodians += 1
 
     if not custodians:
         iar.reply_date = datetime_now()
@@ -1573,13 +1735,20 @@ def create_identityaccessrequest(session, tid, user_session, itip_id, request):
         iar.reply = 'authorized'
         db_log(session, tid=tid, type='authorize_identity_access', user_id=user_id, object_id=itip.id)
 
-    db_create_identityaccessrequest_notifications(session, itip, rtip, iar)
+    db_create_identityaccessrequest_notifications(session, itip, rtip, iar, custodians)
 
     return serializers.serialize_identityaccessrequest(session, iar)
 
 
+def create_identityaccessrequest(tid, user_session, itip_id, request):
+    """
+    Perform _create_identityaccessrequest with the key of the report, decrypted in a thread (see with_tip_key)
+    """
+    return with_tip_key(tid, 'receiver', user_session.user_id, itip_id, user_session.cc, _create_identityaccessrequest, tid, user_session.user_id, itip_id, request)
+
+
 @transact
-def create_comment(session, tid, user_id, itip_id, content, visibility='public'):
+def _create_comment(session, tid, user_id, itip_id, content, visibility='public', tip_keys=None):
     """
     Transaction for registering a new comment
     :param session: An ORM session
@@ -1590,10 +1759,12 @@ def create_comment(session, tid, user_id, itip_id, content, visibility='public')
     :param visibility: The visibility type of the comment
     :return: A serialized descriptor of the comment
     """
-    user, rtip, itip = db_access_rtip(session, tid, user_id, itip_id)
-
     if visibility not in ('public', 'internal', 'personal'):
         raise errors.InputValidationError
+
+    db_write_lock(session)
+
+    _, rtip, itip = db_access_rtip(session, tid, user_id, itip_id)
 
     rtip.last_access = datetime_now()
     if visibility == 'public':
@@ -1608,9 +1779,10 @@ def create_comment(session, tid, user_id, itip_id, content, visibility='public')
     _hash_sha256 = hash_sha256.decode()
     _hash_sha512 = hash_sha512.decode()
     if itip.crypto_tip_pub_key:
-        _content = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, content)).decode()
-        _hash_sha256 = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, hash_sha256)).decode()
-        _hash_sha512 = Base64Encoder.encode(GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, hash_sha512)).decode()
+        tip_prv_key = db_tip_key(tip_keys, rtip.crypto_tip_prv_key)
+        _content = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, content, tip_prv_key)
+        _hash_sha256 = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, hash_sha256, tip_prv_key)
+        _hash_sha512 = GCE.content_encrypt_b64(itip.crypto_tip_pub_key, hash_sha512, tip_prv_key)
 
     comment = models.Comment()
     comment.internaltip_id = itip.id
@@ -1623,13 +1795,20 @@ def create_comment(session, tid, user_id, itip_id, content, visibility='public')
     session.add(comment)
     session.flush()
 
-    db_log(session, tid=tid, type='add_comment', user_id=user_id, object_id=comment.id, data={'internaltip_id': itip.id})
+    db_log(session, tid=tid, type='add_comment', user_id=user_id, object_id=itip.id, data={'comment_id': comment.id})
 
     ret = serializers.serialize_comment(session, comment)
     ret['content'] = content
     ret['hash_sha256'] = hash_sha256
     ret['hash_sha512'] = hash_sha512
     return ret
+
+
+def create_comment(tid, user_id, itip_id, content, visibility='public', user_cc=None):
+    """
+    Perform _create_comment with the key of the report, decrypted in a thread (see with_tip_key)
+    """
+    return with_tip_key(tid, 'receiver', user_id, itip_id, user_cc, _create_comment, tid, user_id, itip_id, content, visibility)
 
 
 def validate_redaction_ranges(ranges):
@@ -1652,11 +1831,82 @@ def validate_redaction_ranges(ranges):
 
 
 def validate_redaction_request(data):
-    # An empty field ('' or []) carries no range and is left to the callee.
     for key in ('temporary_redaction', 'permanent_redaction'):
-        ranges = data.get(key)
-        if ranges:
-            validate_redaction_ranges(ranges)
+        if key in data:
+            validate_redaction_ranges(data[key])
+
+
+def is_file_range(r):
+    return r.get('start') == '-inf' and r.get('end') == 'inf'
+
+
+def is_text_range(r):
+    return isinstance(r.get('start'), int) and isinstance(r.get('end'), int)
+
+
+def check_redaction_ranges(content_type, *args):
+    # The ranges of a file (the '-inf'/'inf' sentinel) and the ones of a text
+    # are not comparable: the ones sent and the ones stored (a JSON column
+    # with no descriptor) are of the kind of the content, or the range math
+    # (validate_ranges/merge_and_sort_ranges/get_new_temporary_redaction) fails.
+    check = is_file_range if content_type == 'file' else is_text_range
+
+    for ranges in args:
+        if not isinstance(ranges, list) or \
+                not all(isinstance(r, dict) and check(r) for r in ranges) or \
+                (content_type == 'file' and len(ranges) > 1):
+            raise errors.InputValidationError
+
+
+def has_identity_field(data, field_id, depth=0):
+    """
+    Return True if the identity of the whistleblower has an answer for a field
+    """
+    if depth >= MAX_ANSWERS_DEPTH or not isinstance(data, dict):
+        return False
+
+    for key, entries in data.items():
+        if not isinstance(entries, list):
+            continue
+
+        if key == field_id:
+            return True
+
+        if any(has_identity_field(entry, field_id, depth + 1) for entry in entries):
+            return True
+
+    return False
+
+
+def db_get_redaction_type(session, itip, redaction, tip_data):
+    """
+    Return the type of the content a redaction refers to.
+
+    The type is the one of what the reference of the redaction points at in
+    the report, and not the one sent with a request: a deletion performed as
+    of another type would find no content to delete.
+    """
+    reference_id = redaction.reference_id
+
+    if session.query(models.Comment.id) \
+              .filter(models.Comment.id == reference_id,
+                      models.Comment.internaltip_id == itip.id).count():
+        return 'comment'
+
+    # The ranges tell a file even when it does not exist anymore
+    if any(isinstance(r, dict) and is_file_range(r) for r in redaction.temporary_redaction or []) or \
+            session.query(models.ReceiverFile.id) \
+                   .filter(models.ReceiverFile.id == reference_id,
+                           models.ReceiverFile.internaltip_id == itip.id).count() or \
+            session.query(models.InternalFile.id) \
+                   .filter(models.InternalFile.id == reference_id,
+                           models.InternalFile.internaltip_id == itip.id).count():
+        return 'file'
+
+    if has_identity_field(tip_data.get('data', {}).get('whistleblower_identity'), reference_id):
+        return 'whistleblower_identity'
+
+    return 'answer'
 
 
 @transact
@@ -1710,8 +1960,27 @@ def create_redaction(session, tid, user_session, data):
                                      ~models.Comment.author_id.in_(same_tenant_authors)))).first()):
         raise errors.InputValidationError
 
+    # A file of the identity of the whistleblower is not reachable while the
+    # access to the identity is not authorized, as at its download
+    identity_file = session.query(models.InternalFile.reference_id) \
+                           .filter(models.InternalFile.id == reference_id,
+                                   models.InternalFile.internaltip_id == itip.id).scalar()
+    if identity_file and identity_file[:36] in serializers.db_get_denied_identity_files(session, itip.id):
+        raise errors.ResourceNotFound
+
+    # The ranges are of the kind of the content, as checked at every change
+    # (see _update_redaction): stored of another kind, or mixed, the
+    # redaction could never be changed nor removed
+    is_file = session.query(models.ReceiverFile.id) \
+                     .filter(models.ReceiverFile.id == reference_id,
+                             models.ReceiverFile.internaltip_id == itip.id).count() or \
+              session.query(models.InternalFile.id) \
+                     .filter(models.InternalFile.id == reference_id,
+                             models.InternalFile.internaltip_id == itip.id).count()
+
+    check_redaction_ranges('file' if is_file else 'text', data['temporary_redaction'])
+
     redaction = models.Redaction()
-    redaction.id = data.get('id')
     redaction.reference_id = data.get('reference_id')
     redaction.entry = data.get('entry', '0')
     redaction.internaltip_id = itip.id
@@ -1721,19 +1990,20 @@ def create_redaction(session, tid, user_session, data):
     session.flush()
 
     log_data = {
+        'redaction_id': redaction.id,
         'old_temporary_redaction': [],
         'new_temporary_redaction': redaction.temporary_redaction,
         'old_permanent_redaction': [],
         'new_permanent_redaction': redaction.permanent_redaction,
     }
 
-    db_log(session, tid=tid, type='update_redaction', user_id=user_id, object_id=redaction.id, data=log_data)
+    db_log(session, tid=tid, type='update_redaction', user_id=user_id, object_id=redaction.internaltip_id, data=log_data)
 
     return serializers.serialize_redaction(session, redaction)
 
 
 @transact
-def update_redaction(session, tid, user_session, redaction_id, redaction_data, tip_data):
+def _update_redaction(session, tid, user_session, redaction_id, redaction_data, tip_data, tip_keys=None):
     """
     Transaction for updating tip redaction
 
@@ -1744,16 +2014,42 @@ def update_redaction(session, tid, user_session, redaction_id, redaction_data, t
     """
     user_id = user_session.user_id
 
+    db_write_lock(session)
+
     user, rtip, itip = db_access_rtip(session, tid, user_id, redaction_data['internaltip_id'])
     db_enforce_report_ownership(tid, itip)
 
     redaction = session.get(models.Redaction, redaction_id)
 
     operation = redaction_data['operation']
-    content_type = redaction_data['content_type']
 
     if not redaction or redaction.internaltip_id != itip.id:
         return
+
+    # A personal comment or file is read only by its author: the redactions of
+    # its content, listed with the others of the report, are changed only by
+    # the author, as they are created (see create_redaction)
+    if session.query(models.Comment.id) \
+              .filter(models.Comment.id == redaction.reference_id,
+                      models.Comment.internaltip_id == itip.id,
+                      models.Comment.visibility == 2,
+                      models.Comment.author_id != user_id).count() or \
+            session.query(models.ReceiverFile.id) \
+                   .filter(models.ReceiverFile.id == redaction.reference_id,
+                           models.ReceiverFile.internaltip_id == itip.id,
+                           models.ReceiverFile.visibility == 2,
+                           models.ReceiverFile.author_id != user_id).count():
+        raise errors.ForbiddenOperation
+
+    content_type = db_get_redaction_type(session, itip, redaction, tip_data)
+    if redaction_data['content_type'] != content_type:
+        raise errors.InputValidationError
+
+    check_redaction_ranges(content_type,
+                           redaction_data['temporary_redaction'],
+                           redaction_data['permanent_redaction'],
+                           redaction.temporary_redaction or [],
+                           redaction.permanent_redaction or [])
 
     if operation.endswith('mask') and user_session.permissions.can_mask_information:
         db_update_temporary_redaction(session, tid, user_id, redaction, redaction_data)
@@ -1765,22 +2061,25 @@ def update_redaction(session, tid, user_session, redaction_id, redaction_data, t
                 session.delete(redaction)
 
     elif operation == 'redact' and user_session.permissions.can_redact_information:
+        tip_prv_key = db_tip_key(tip_keys, rtip.crypto_tip_prv_key) if itip.crypto_tip_pub_key else None
+
         if content_type == "answer":
-            db_redact_answers_recursively(session, tid, user_id, itip, redaction, redaction_data, tip_data)
+            db_redact_answers_recursively(session, tid, user_id, itip, redaction, redaction_data, tip_data, tip_prv_key)
         elif content_type == "comment":
-            db_redact_comment(session, tid, user_id, itip, redaction, redaction_data, tip_data)
+            db_redact_comment(session, tid, user_id, itip, redaction, redaction_data, tip_data, tip_prv_key)
         elif content_type == 'file':
             if len(redaction.temporary_redaction) == 1 and \
                     redaction.temporary_redaction[0].get('start', False) == '-inf' and \
                     redaction.temporary_redaction[0].get('end', False) == 'inf':
                 log_data = {
+                    'redaction_id': redaction.id,
                     'old_temporary_redaction': redaction.temporary_redaction,
                     'new_temporary_redaction': [],
                     'old_permanent_redaction': redaction.permanent_redaction,
                     'new_permanent_redaction': [],
                 }
 
-                db_log(session, tid=tid, type='update_redaction', user_id=user_id, object_id=redaction.id, data=log_data)
+                db_log(session, tid=tid, type='update_redaction', user_id=user_id, object_id=redaction.internaltip_id, data=log_data)
 
                 if session.query(models.ReceiverFile) \
                           .filter(models.ReceiverFile.id == redaction.reference_id).count():
@@ -1790,7 +2089,14 @@ def update_redaction(session, tid, user_session, redaction_id, redaction_data, t
 
                 session.delete(redaction)
         elif content_type == 'whistleblower_identity':
-            db_redact_whistleblower_identity(session, tid, user_id, itip, redaction, redaction_data, tip_data)
+            db_redact_whistleblower_identity(session, tid, user_id, itip, redaction, redaction_data, tip_data, tip_prv_key)
+
+
+def update_redaction(tid, user_session, redaction_id, redaction_data, tip_data):
+    """
+    Perform _update_redaction with the key of the report, decrypted in a thread (see with_tip_key)
+    """
+    return with_tip_key(tid, 'receiver', user_session.user_id, redaction_data['internaltip_id'], user_session.cc, _update_redaction, tid, user_session, redaction_id, redaction_data, tip_data)
 
 
 def db_delete_rfile(session, tid, user_id, file_id):
@@ -1836,16 +2142,24 @@ class RTipRedactionCollection(BaseHandler):
         }
 
     def post(self):
-        payload = self.request.content.read().decode('utf-8')
-        data = json.loads(payload)
+        try:
+            request = json.loads(self.request.content.read())
+        except Exception:
+            raise errors.InputValidationError
+
+        # The entry is not sent for the answers of the identity of the
+        # whistleblower, that are not indexed: they are the entry '0'
+        if isinstance(request, dict):
+            request.setdefault('entry', '0')
+
+        data = self.validate_request(request, requests.RedactionDesc)
         validate_redaction_request(data)
 
         return create_redaction(self.request.tid, self.session, data)
 
     @inlineCallbacks
     def put(self, redaction_id):
-        payload = self.request.content.read().decode('utf-8')
-        data = json.loads(payload)
+        data = self.validate_request(self.request.content.read(), requests.RedactionUpdateDesc)
         validate_redaction_request(data)
 
         tip, crypto_tip_prv_key = yield get_rtip(self.request.tid, self.session.user_id, data['internaltip_id'], self.request.language)
@@ -1868,13 +2182,18 @@ class RTipInstance(OperationHandler):
     def get(self, tip_id):
         tip, crypto_tip_prv_key = yield get_rtip(self.request.tid, self.session.user_id, tip_id, self.request.language, self.session.cc)
 
-        if State.tenants[self.request.tid].cache.antivirus_enabled and crypto_tip_prv_key:
-            enqueue_tip_files_for_rescan(tip, GCE.asymmetric_decrypt(self.session.cc, crypto_tip_prv_key))
+        # Decrypted once for the content and for the files (a hybrid decapsulation)
+        tip_key = None
+        if crypto_tip_prv_key:
+            tip_key = yield deferToThread(GCE.asymmetric_decrypt_b64, self.session.cc, crypto_tip_prv_key)
 
-        tip = yield serializers.process_logs(tip, tip['id'])
+        if State.tenants[self.request.tid].cache.antivirus_enabled and tip_key:
+            enqueue_tip_files_for_rescan(tip, tip_key)
+
+        tip = yield serializers.process_logs(tip, tip['id'], self.session.cc, crypto_tip_prv_key)
 
         if crypto_tip_prv_key:
-            tip = yield deferToThread(decrypt_tip, self.session.cc, crypto_tip_prv_key, tip)
+            tip = yield deferToThread(decrypt_tip, self.session.cc, crypto_tip_prv_key, tip, tip_key)
 
         tip = yield redact_report(self.session, tip)
 
@@ -1894,17 +2213,22 @@ class RTipInstance(OperationHandler):
         }
 
     def set_tip_val(self, req_args, itip_id, *args, **kwargs):
-        value = req_args['value']
-        key = req_args['key']
+        value = req_args.get('value')
+        key = req_args.get('key')
+
+        if not isinstance(key, str):
+            raise errors.InputValidationError
+
+        # The value is written as it is in the column of the key
+        if key in ['enable_notifications', 'important', 'label'] and \
+                not isinstance(value, str if key == 'label' else bool):
+            raise errors.InputValidationError
 
         if key == 'enable_notifications':
             return set_receivertip_variable(self.request.tid, self.session.user_id, itip_id, key, value)
 
         elif key in ['important', 'label', 'allow_transmission']:
-            if key == 'label' and not self.session.has_permission('can_change_label'):
-                raise errors.ForbiddenOperation
-
-            return set_internaltip_variable(self.request.tid, self.session.user_id, itip_id, key, value)
+            return set_internaltip_variable(self.request.tid, self.session.user_id, itip_id, key, value, self.session.cc)
 
         raise errors.ForbiddenOperation
 
@@ -1919,22 +2243,19 @@ class RTipInstance(OperationHandler):
         return transfer_tip_access(self.request.tid, self.session, itip_id, req_args['receiver'])
 
     def postpone_expiration(self, req_args, itip_id, *args, **kwargs):
-        return postpone_expiration(self.request.tid, self.session, itip_id, req_args['value'])
+        return postpone_expiration(self.request.tid, self.session, itip_id, req_args.get('value'))
 
     def reset_expiration(self, req_args, itip_id, *args, **kwargs):
         return reset_expiration(self.request.tid, self.session, itip_id)
 
     def set_reminder(self, req_args, itip_id, *args, **kwargs):
-        return set_reminder(self.request.tid, self.session.user_id, itip_id, req_args['value'])
+        return set_reminder(self.request.tid, self.session.user_id, itip_id, req_args.get('value'))
 
     def request_additional_questionnaire(self, req_args, itip_id, *args, **kwargs):
         return request_additional_questionnaire(self.request.tid, self.session.user_id, itip_id,
                                                 req_args.get('questionnaire', ''))
 
     def update_submission_status(self, req_args, rtip_id, *args, **kwargs):
-        if not self.session.has_permission('can_change_status'):
-            raise errors.ForbiddenOperation
-
         return update_tip_submission_status(self.request.tid, self.session.user_id, rtip_id,
                                             req_args['status'], req_args['substatus'])
 
@@ -1963,7 +2284,7 @@ class RTipCommentCollection(BaseHandler):
 
     def post(self, itip_id):
         request = self.validate_request(self.request.content.read(), requests.CommentDesc)
-        return create_comment(self.request.tid, self.session.user_id, itip_id, request['content'], request['visibility'])
+        return create_comment(self.request.tid, self.session.user_id, itip_id, request['content'], request['visibility'], self.session.cc)
 
 
 class WhistleblowerFileDownload(BaseHandler):
@@ -1974,7 +2295,25 @@ class WhistleblowerFileDownload(BaseHandler):
     handler_exec_time_threshold = 3600
 
     @transact
+    def get_itip_id(self, session, tid, user_id, file_id):
+        ret = session.query(models.ReceiverTip.internaltip_id) \
+                     .filter(models.WhistleblowerFile.id == file_id,
+                             models.ReceiverTip.id == models.WhistleblowerFile.receivertip_id,
+                             models.ReceiverTip.receiver_id == user_id,
+                             models.InternalTip.id == models.ReceiverTip.internaltip_id,
+                             models.InternalTip.tid == tid).one_or_none()
+        if ret is None:
+            raise errors.ResourceNotFound
+
+        return ret[0]
+
+    @transact
     def download_wbfile(self, session, tid, user_id, file_id):
+        # The key of the report is read under the write lock, so that a
+        # following upgrade of the keys of its files waits for the opening
+        # of the file (see rekeying.use_tip_files)
+        db_write_lock(session)
+
         user, ifile, wbfile, rtip = db_get(session,
                                            (models.User,
                                             models.InternalFile,
@@ -2000,58 +2339,57 @@ class WhistleblowerFileDownload(BaseHandler):
 
             raise errors.ForbiddenOperation
 
+        # The files of the identity of the whistleblower are not served while
+        # the access to the identity is not authorized (see serialize_rtip)
+        if (ifile.reference_id or '')[:36] in serializers.db_get_denied_identity_files(session, ifile.internaltip_id):
+            raise errors.ResourceNotFound
+
         if wbfile.access_date == datetime_null():
             wbfile.access_date = datetime_now()
 
-        db_log(session, tid=tid, type='access_file', user_id=user_id, object_id=wbfile.id, data={'internaltip_id': ifile.internaltip_id})
+        db_log(session, tid=tid, type='access_file', user_id=user_id, object_id=ifile.internaltip_id, data={'file_id': wbfile.id})
 
         return (ifile.name, ifile.id, wbfile.id, rtip.crypto_tip_prv_key,
-                rtip.deprecated_crypto_files_prv_key, user.pgp_key_public,
-                ifile.state, antivirus_enabled, recheck_needed, ifile.size)
+                rtip.deprecated_crypto_files_prv_key,
+                ifile.state, recheck_needed, ifile.size)
 
     @inlineCallbacks
     def get(self, wbfile_id):
-        (name, ifile_id, wbfile_id, tip_prv_key, tip_prv_key2, pgp_key,
-         state, antivirus_enabled, recheck_needed, size) = yield self.download_wbfile(
-            self.request.tid, self.session.user_id, wbfile_id)
+        itip_id = yield self.get_itip_id(self.request.tid, self.session.user_id, wbfile_id)
 
-        if recheck_needed and tip_prv_key:
-            _tip_prv_key = GCE.asymmetric_decrypt(self.session.cc, Base64Encoder.decode(tip_prv_key))
-            enqueue_antivirus_scan(ifile_id, _tip_prv_key)
+        # Declared here and not by the transaction, performed in a thread: on
+        # the disconnection of the client the request is cancelled and the
+        # files are released while the transaction may still be running
+        use_tip_files(itip_id, self)
 
-        filelocation = os.path.join(self.state.settings.attachments_path, wbfile_id)
-        if not os.path.exists(filelocation):
-            filelocation = os.path.join(self.state.settings.attachments_path, ifile_id)
+        try:
+            (name, ifile_id, wbfile_id, tip_prv_key, tip_prv_key2,
+             state, recheck_needed, size) = yield self.download_wbfile(
+                self.request.tid, self.session.user_id, wbfile_id)
 
-        directory_traversal_check(self.state.settings.attachments_path, filelocation)
-        self.check_file_presence(filelocation)
+            filelocation = os.path.join(self.state.settings.attachments_path, wbfile_id)
+            if not os.path.exists(filelocation):
+                filelocation = os.path.join(self.state.settings.attachments_path, ifile_id)
 
-        files = []
+            directory_traversal_check(self.state.settings.attachments_path, filelocation)
+            self.check_file_presence(filelocation)
 
-        if tip_prv_key:
-            tip_prv_key = GCE.asymmetric_decrypt(self.session.cc, Base64Encoder.decode(tip_prv_key))
-            name = GCE.asymmetric_decrypt(tip_prv_key, Base64Encoder.decode(name.encode())).decode()
+            files = []
 
-            try:
-                # First attempt
-                sfo = GCE.streaming_encryption_open('DECRYPT', tip_prv_key, filelocation)
-                files.append({'fo': sfo, 'name': name})
-            except Exception:
-                # Second attempt
+            if tip_prv_key:
+                tip_prv_key, name, size, fo = yield deferToThread(open_tip_file_and_metadata, self.session.cc,
+                                                                  tip_prv_key, name, size, filelocation, tip_prv_key2)
+                files.append({'fo': fo, 'name': name})
 
-                if not tip_prv_key2:
-                    raise
-
-                files_prv_key2 = GCE.asymmetric_decrypt(self.session.cc, Base64Encoder.decode(tip_prv_key2))
-                sfo = GCE.streaming_encryption_open('DECRYPT', files_prv_key2, filelocation)
-                files.append({'fo': sfo, 'name': name})
-        else:
-            files.append({'path': filelocation, 'name': name})
+                if recheck_needed:
+                    enqueue_antivirus_scan(ifile_id, tip_prv_key)
+            else:
+                files.append({'path': filelocation, 'name': name})
+        finally:
+            release_tip_files(self)
 
         mimetype, _ = mimetypes.guess_type(name)
         mimetype = mimetype or 'application/octet-stream'
-        if tip_prv_key and size:
-            size = int(GCE.asymmetric_decrypt(tip_prv_key, Base64Encoder.decode(str(size).encode())).decode())
 
         metadata = serialize_files_metadata_csv([{'name': name, 'type': mimetype,
                                                   'size': size, 'av_result': get_av_result(state)}])
@@ -2066,13 +2404,7 @@ class WhistleblowerFileDownload(BaseHandler):
 
         zip_name = os.path.splitext(name)[0] + '.zip'
         with stf.open('r') as f:
-            if pgp_key:
-                # PGP wrapping encrypts the whole archive; serialize it per user
-                # so a recipient cannot run several of these CPU-heavy downloads
-                # at once.
-                yield self.serialize_download(self.write_file_as_download, zip_name, f, pgp_key)
-            else:
-                yield self.write_file_as_download(zip_name, f, pgp_key)
+            yield self.write_file_as_download(zip_name, f)
 
 
 
@@ -2088,7 +2420,7 @@ class ReceiverFileUpload(BaseHandler):
         # The file is only registered here: the delivery job writes it to the
         # attachments, because that is where its content is scanned, and a copy
         # written before the scan would be reachable while still unverified.
-        result, _ = yield register_rfile_on_db(self.request.tid, self.session.user_id, itip_id, self.uploaded_file)
+        result, _ = yield register_rfile_on_db(self.request.tid, self.session.user_id, itip_id, self.uploaded_file, self.session.cc)
         return result
 
 
@@ -2101,7 +2433,20 @@ class ReceiverFileDownload(BaseHandler):
     handler_exec_time_threshold = 3600
 
     @transact
+    def get_itip_id(self, session, tid, user_id, file_id):
+        rfile = db_access_rfile(session, tid, user_id, file_id)
+        if rfile is None:
+            raise errors.ResourceNotFound
+
+        return rfile.internaltip_id
+
+    @transact
     def download_rfile(self, session, tid, user_id, file_id):
+        # The key of the report is read under the write lock, so that a
+        # following upgrade of the keys of its files waits for the opening
+        # of the file (see rekeying.use_tip_files)
+        db_write_lock(session)
+
         author = aliased(models.User)
 
         try:
@@ -2133,43 +2478,43 @@ class ReceiverFileDownload(BaseHandler):
                 not user.has_permission('can_redact_information'):
             raise errors.ForbiddenOperation
 
-        db_log(session, tid=tid, type='access_file', user_id=user_id, object_id=rfile.id, data={'internaltip_id': rfile.internaltip_id})
+        db_log(session, tid=tid, type='access_file', user_id=user_id, object_id=rfile.internaltip_id, data={'file_id': rfile.id})
 
-        return (rfile.name, rfile.id, rtip.crypto_tip_prv_key, user.pgp_key_public,
+        return (rfile.name, rfile.id, rtip.crypto_tip_prv_key,
                 rfile.state, recheck_needed, rfile.size)
-
 
     @inlineCallbacks
     def get(self, rfile_id):
-        (name, filename, tip_prv_key, pgp_key,
-         state, recheck_needed, size) = yield self.download_rfile(
-            self.request.tid, self.session.user_id, rfile_id)
+        itip_id = yield self.get_itip_id(self.request.tid, self.session.user_id, rfile_id)
 
-        if recheck_needed and tip_prv_key:
-            _tip_prv_key = GCE.asymmetric_decrypt(self.session.cc, Base64Encoder.decode(tip_prv_key))
-            enqueue_antivirus_scan(filename, _tip_prv_key)
+        # Declared here and not by the transaction (see WhistleblowerFileDownload)
+        use_tip_files(itip_id, self)
 
-        filelocation = os.path.join(self.state.settings.attachments_path, filename)
-        if not os.path.exists(filelocation):
+        try:
+            (name, filename, tip_prv_key,
+             state, recheck_needed, size) = yield self.download_rfile(
+                self.request.tid, self.session.user_id, rfile_id)
+
             filelocation = os.path.join(self.state.settings.attachments_path, filename)
+            directory_traversal_check(self.state.settings.attachments_path, filelocation)
+            self.check_file_presence(filelocation)
 
-        directory_traversal_check(self.state.settings.attachments_path, filelocation)
-        self.check_file_presence(filelocation)
+            files = []
 
-        files = []
+            if tip_prv_key:
+                tip_prv_key, name, size, fo = yield deferToThread(open_tip_file_and_metadata, self.session.cc,
+                                                                  tip_prv_key, name, size, filelocation)
+                files.append({'fo': fo, 'name': name})
 
-        if tip_prv_key:
-            tip_prv_key = GCE.asymmetric_decrypt(self.session.cc, Base64Encoder.decode(tip_prv_key))
-            name = GCE.asymmetric_decrypt(tip_prv_key, Base64Encoder.decode(name.encode())).decode()
-            sfo = GCE.streaming_encryption_open('DECRYPT', tip_prv_key, filelocation)
-            files.append({'fo': sfo, 'name': name})
-        else:
-            files.append({'path': filelocation, 'name': name})
+                if recheck_needed:
+                    enqueue_antivirus_scan(filename, tip_prv_key)
+            else:
+                files.append({'path': filelocation, 'name': name})
+        finally:
+            release_tip_files(self)
 
         mimetype, _ = mimetypes.guess_type(name)
         mimetype = mimetype or 'application/octet-stream'
-        if tip_prv_key and size:
-            size = int(GCE.asymmetric_decrypt(tip_prv_key, Base64Encoder.decode(str(size).encode())).decode())
 
         metadata = serialize_files_metadata_csv([{'name': name, 'type': mimetype,
                                                   'size': size, 'av_result': get_av_result(state)}])
@@ -2183,14 +2528,7 @@ class ReceiverFileDownload(BaseHandler):
                 f.write(x)
 
         with stf.open('r') as f:
-            if pgp_key:
-                # PGP wrapping encrypts the whole archive; serialize it per user
-                # so a recipient cannot run several of these CPU-heavy downloads
-                # at once.
-                yield self.serialize_download(self.write_file_as_download, name + '.zip', f, pgp_key)
-            else:
-                yield self.write_file_as_download(name + '.zip', f, pgp_key)
-
+            yield self.write_file_as_download(name + '.zip', f)
 
     def delete(self, file_id):
         """
@@ -2224,8 +2562,7 @@ class ReportAuditLog(BaseHandler):
     def get(self, itip_id):
         logs, crypto_tip_prv_key = yield get_report_audit_log(self.session.tid, self.session.user_id, itip_id)
 
-        if crypto_tip_prv_key:
-            decrypt_log_hashes(self.session.cc, Base64Encoder.decode(crypto_tip_prv_key), logs)
+        decrypt_report_log(self.session.cc, crypto_tip_prv_key, logs)
 
         return logs
 

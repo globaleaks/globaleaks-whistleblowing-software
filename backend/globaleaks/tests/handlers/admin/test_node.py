@@ -4,7 +4,7 @@ from globaleaks import __version__, models
 from globaleaks.handlers.admin import node, tenant
 from globaleaks.models.config import db_get_config_variable, db_set_config_variable
 from globaleaks.orm import transact, tw
-from globaleaks.rest import errors
+from globaleaks.rest import errors, requests
 from globaleaks.rest.errors import InputValidationError
 from globaleaks.state import State
 from globaleaks.tests import helpers
@@ -62,6 +62,18 @@ class TestNodeInstance(helpers.TestHandlerWithPopulatedDB):
         response = yield handler.get()
 
         self.assertIn('name', response)
+
+    @inlineCallbacks
+    def test_a_recipient_with_the_settings_permission_writes_every_general_setting(self):
+        permissions = {'can_manage_settings': True}
+        settings = yield self.request(role='receiver', permissions=permissions).get()
+        body = {k: 'changed' if k in settings else '' for k in requests.SiteSettingsDesc}
+
+        response = yield self.request(body, role='receiver', permissions=permissions).put()
+
+        for k in settings:
+            if k in requests.SiteSettingsDesc:
+                self.assertEqual(response[k], 'changed')
 
     def test_an_analyst_never_reaches_the_settings(self):
         handler = self.request(role='analyst', permissions={'can_manage_settings': True})
@@ -146,7 +158,10 @@ class TestNodeInstance(helpers.TestHandlerWithPopulatedDB):
     @inlineCallbacks
     def test_put_update_node_languages(self):
         # this tests start setting en as the only enabled language and
-        # ends keeping enabled only french.
+        # ends keeping enabled only french: the users of the languages
+        # removed take the default one, the protected users included
+        helpers.set_protected_users(1, [self.dummy_receiver_1['id']])
+
         self.dummy_node['languages_enabled'] = ["en"]
         self.dummy_node['default_language'] = "en"
         handler = self.request(self.dummy_node, role='admin')
@@ -167,6 +182,17 @@ class TestNodeInstance(helpers.TestHandlerWithPopulatedDB):
         resp = yield handler.put()
 
         self.assertNotEqual('version', resp['version'])
+
+    @inlineCallbacks
+    def test_get_derives_what_is_possible_from_the_root_tenant(self):
+        for root_value in (False, True):
+            for var in ('reachable_via_web', 'encryption'):
+                yield tw(db_set_config_variable, 1, var, root_value)
+                yield tw(db_set_config_variable, 2, var, not root_value)
+
+            response = yield tw(node.db_admin_serialize_node, 2, 'en')
+            self.assertEqual(response['https_possible'], root_value)
+            self.assertEqual(response['encryption_possible'], root_value)
 
     @inlineCallbacks
     def test_the_identity_provider_of_the_primary_tenant_is_not_changed_while_enabled(self):

@@ -35,10 +35,8 @@ export class nodeResolverModel {
   maximum_filesize: number;
   name: string;
   password_change_period: number;
-  pgp: boolean;
   primary_color: string;
   rootdomain: string;
-  show_contexts_in_alphabetical_order: boolean;
   signup_tos1_enable: boolean;
   signup_tos2_enable: boolean;
   simplified_login: boolean;

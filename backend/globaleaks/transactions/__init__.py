@@ -1,8 +1,6 @@
 """
 ORM Transactions definitions.
 """
-from nacl.encoding import Base64Encoder
-
 from globaleaks import models
 from globaleaks.models.config import ConfigFactory
 from globaleaks.orm import db_add, db_get
@@ -36,12 +34,12 @@ def db_escrow_key(session, tid, obj, prv_key):
     """
     escrow_pub_key_1 = ConfigFactory(session, 1).get_val('crypto_escrow_pub_key')
     if escrow_pub_key_1:
-        obj.crypto_escrow_bkp1_key = Base64Encoder.encode(GCE.asymmetric_encrypt(escrow_pub_key_1, prv_key))
+        obj.crypto_escrow_bkp1_key = GCE.asymmetric_encrypt_b64(escrow_pub_key_1, prv_key)
 
     if tid != 1:
         escrow_pub_key_n = ConfigFactory(session, tid).get_val('crypto_escrow_pub_key')
         if escrow_pub_key_n:
-            obj.crypto_escrow_bkp2_key = Base64Encoder.encode(GCE.asymmetric_encrypt(escrow_pub_key_n, prv_key))
+            obj.crypto_escrow_bkp2_key = GCE.asymmetric_encrypt_b64(escrow_pub_key_n, prv_key)
 
 
 def db_stat_key(session, itip, prv_key):
@@ -58,7 +56,7 @@ def db_stat_key(session, itip, prv_key):
 
     stat_pub_key = ConfigFactory(session, itip.tid).get_val('crypto_stat_pub_key')
     if stat_pub_key:
-        itip.crypto_stat_tip_prv_key = Base64Encoder.encode(GCE.asymmetric_encrypt(stat_pub_key, prv_key))
+        itip.crypto_stat_tip_prv_key = GCE.asymmetric_encrypt_b64(stat_pub_key, prv_key)
 
 
 def db_complete_report_key_copies(session, itip, encrypted_prv_key, cc):
@@ -86,7 +84,7 @@ def db_complete_report_key_copies(session, itip, encrypted_prv_key, cc):
     if not escrow_missing and not stat_missing:
         return
 
-    prv_key = GCE.asymmetric_decrypt(cc, Base64Encoder.decode(encrypted_prv_key))
+    prv_key = GCE.asymmetric_decrypt_b64(cc, encrypted_prv_key)
 
     if escrow_missing:
         db_escrow_key(session, itip.tid, itip, prv_key)

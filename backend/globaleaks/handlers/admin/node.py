@@ -80,7 +80,7 @@ def db_admin_serialize_node(session, tid, language, config_desc='node'):
     :return: Return the serialized configuration for the specified tenant
     """
     config = ConfigFactory(session, tid)
-    root_config = ConfigFactory(session, tid)
+    root_config = ConfigFactory(session, 1)
 
     ret = config.serialize(config_desc)
 
@@ -206,6 +206,12 @@ def db_update_node(session, tid, user_session, request, language):
     if tid == 1 and config.get_val('idp') and request.get('idp', True):
         for var in ['idp_issuer', 'idp_client_id', 'idp_provisioning']:
             request.pop(var, None)
+
+    # The mode of a secondary tenant is changed only through the management
+    # of the tenants and the settings of the signup are the ones of the root
+    # tenant: the administrator of a secondary tenant must not change any of them
+    if tid != 1:
+        request = {k: v for k, v in request.items() if k not in ('mode', 'enable_signup', 'rootdomain')}
 
     config.update('node', request)
 

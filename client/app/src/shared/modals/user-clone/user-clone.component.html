@@ -1,17 +1,8 @@
 <div class="modal-header">
-  <h5 id="modal-title" class="modal-title">{{ 'Clone' | translate }}: {{ user.name }}</h5>
+  <h5 id="modal-title" class="modal-title">{{ 'Clone' | translate }}</h5>
   <button type="button" class="btn-close" (click)="cancel()" [attr.aria-label]="'Close' | translate"><i class="fa-solid fa-circle-xmark" aria-hidden="true"></i></button>
 </div>
 <div class="modal-body" ngForm #cloneForm="ngForm">
-  <div class="form-group">
-    <label for="clone-user-role">{{ 'Role' | translate }}</label>
-    <select id="clone-user-role" name="role" class="form-select-custom" [ngModel]="user.role" disabled>
-      <option value="admin">{{ 'Admin' | translate }}</option>
-      <option value="analyst">{{ 'Analyst' | translate }}</option>
-      <option value="custodian">{{ 'Custodian' | translate }}</option>
-      <option value="receiver">{{ 'Recipient' | translate }}</option>
-    </select>
-  </div>
   @if (user.role !== 'receiver' || !nodeResolver.dataModel.simplified_login) {
     <div class="form-group">
       <label for="clone-user-username">{{ 'Username' | translate }}</label>

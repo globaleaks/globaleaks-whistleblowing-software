@@ -1,8 +1,8 @@
 from twisted.internet.defer import inlineCallbacks
 
-from globaleaks import models
+from globaleaks import models, rekeying
 from globaleaks.handlers.recipient import rtip
-from globaleaks.handlers.whistleblower import wbtip
+from globaleaks.handlers.whistleblower import attachment, wbtip
 from globaleaks.jobs.delivery import Delivery
 from globaleaks.models.config import db_set_config_variable
 from globaleaks.orm import transact
@@ -135,6 +135,9 @@ class TestWBFileWorkFlow(helpers.TestHandlerWithPopulatedDB):
         # (the populated recipient holds both permissions).
         yield self.check_recipient_downloads(True)
 
+        # The keys of the files of the reports can be upgraded again
+        self.assertFalse(rekeying.files_in_use)
+
         # A recipient without the permission cannot download the masked file.
         yield self.check_recipient_downloads(False)
 
@@ -167,6 +170,24 @@ class TestWBFileWorkFlow(helpers.TestHandlerWithPopulatedDB):
         # Another recipient on the same report cannot, even knowing its UUID.
         handler = self.request(role='receiver', user_id=self.dummy_receiver_2['id'])
         yield self.assertFailure(handler.get(rfile_id), errors.ResourceNotFound)
+
+    @inlineCallbacks
+    def test_upload_requires_a_valid_visibility(self):
+        # The visibility is a parameter of the upload: missing, or of a value
+        # that is not a visibility, it is refused in place of failing.
+        yield self.perform_full_submission_actions()
+
+        self._handler = rtip.ReceiverFileUpload
+        rtip_desc = (yield self.get_rtips())[0]
+
+        for visibility in ['', b'', b'invalid', b'\xff']:
+            attachment = self.get_dummy_attachment(content=file_content)
+            attachment['visibility'] = visibility
+            handler = self.request(role='receiver', user_id=self.dummy_receiver_1['id'], attachment=attachment)
+            yield self.assertFailure(handler.post(rtip_desc['id']), errors.InputValidationError)
+
+        rtip_desc = (yield self.get_rtips())[0]
+        self.assertEqual(rtip_desc['rfiles'], [])
 
 
 class TestReceiverFileDownloadAntivirus(helpers.TestHandlerWithPopulatedDB):
@@ -225,3 +246,75 @@ class TestWhistleblowerReceiverFileDownloadAntivirus(helpers.TestHandlerWithPopu
 
         rfile_id = (yield self.get_rfiles(rtip_desc['id']))[0]['id']
         return rtip_desc['id'], rfile_id
+
+
+@transact
+def get_logs_of_the_objects_of_the_reports(session):
+    itip_ids = {itip_id for (itip_id,) in session.query(models.InternalTip.id)}
+
+    return itip_ids, [(log.type, log.object_id, log.crypto_key, log.data) for log in session.query(models.AuditLog).filter(
+        models.AuditLog.type.in_(['upload_file', 'access_file', 'whistleblower_upload_file',
+                                  'whistleblower_access_file', 'update_redaction',
+                                  'add_comment', 'whistleblower_add_comment']))]
+
+
+class TestLogsOfTheFilesAndOfTheRedactions(helpers.TestHandlerWithPopulatedDB):
+    @inlineCallbacks
+    def test_the_logs_name_the_report(self):
+        # The logs of the files and of the redactions of a report name the
+        # report, as every other log of it, and their object in the data: the
+        # logs of a report are found, and kept by the cleaning, by its id
+        yield self.perform_full_submission_actions()
+
+        rtip_desc = (yield self.get_rtips())[0]
+
+        self._handler = attachment.PostSubmissionAttachment
+        yield self.request(role='whistleblower', user_id=rtip_desc['id']).post()
+
+        self._handler = rtip.ReceiverFileUpload
+        handler = self.request(role='receiver', user_id=rtip_desc['receiver_id'],
+                               attachment=self.get_dummy_attachment(content=file_content))
+        yield handler.post(rtip_desc['id'])
+        yield Delivery().run()
+
+        rtip_desc = (yield self.get_rtips())[0]
+
+        self._handler = rtip.ReceiverFileDownload
+        yield self.request(role='receiver', user_id=rtip_desc['receiver_id']).get(rtip_desc['rfiles'][0]['id'])
+
+        self._handler = rtip.WhistleblowerFileDownload
+        yield self.request(role='receiver', user_id=rtip_desc['receiver_id']).get(rtip_desc['wbfiles'][0]['id'])
+
+        self._handler = wbtip.ReceiverFileDownload
+        yield self.request(role='whistleblower', user_id=rtip_desc['id']).get(rtip_desc['rfiles'][0]['id'])
+
+        self._handler = rtip.RTipRedactionCollection
+        yield self.request({'internaltip_id': rtip_desc['id'],
+                            'reference_id': rtip_desc['questionnaires'][0]['steps'][0]['id'],
+                            'entry': '0',
+                            'permanent_redaction': [],
+                            'temporary_redaction': [{'start': 0, 'end': 0}]},
+                           role='receiver', user_id=rtip_desc['receiver_id']).post()
+
+        comment = {'content': 'comment', 'visibility': 'public'}
+
+        self._handler = rtip.RTipCommentCollection
+        yield self.request(comment, role='receiver', user_id=rtip_desc['receiver_id']).post(rtip_desc['id'])
+
+        self._handler = wbtip.WBTipCommentCollection
+        yield self.request(comment, role='whistleblower', user_id=rtip_desc['id']).post()
+
+        itip_ids, logs = yield get_logs_of_the_objects_of_the_reports()
+
+        self.assertEqual({log_type for log_type, _, _, _ in logs},
+                         {'upload_file', 'access_file', 'whistleblower_upload_file',
+                          'whistleblower_access_file', 'update_redaction',
+                          'add_comment', 'whistleblower_add_comment'})
+
+        keys = {'update_redaction': 'redaction_id', 'add_comment': 'comment_id', 'whistleblower_add_comment': 'comment_id'}
+        # Encrypted with the key of the report they name, when it has one
+        for log_type, object_id, crypto_key, data in logs:
+            self.assertIn(object_id, itip_ids)
+            self.assertIn(crypto_key, ('', 'tip'))
+            if not crypto_key:
+                self.assertIn(keys.get(log_type, 'file_id'), data)

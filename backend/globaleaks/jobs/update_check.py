@@ -86,8 +86,7 @@ class UpdateCheck(HourlyJob):
             packages_file = yield self.fetch_packages_file()
             latest_version = get_latest_version(packages_file.decode())
 
-            if not self.state.tenants[1].cache.notification.enable_notification_emails_admin:
-                yield evaluate_update_notification(self.state, latest_version)
+            yield evaluate_update_notification(self.state, latest_version)
 
             log.debug('The newest version in the repository is: %s', latest_version)
         except Exception as e:

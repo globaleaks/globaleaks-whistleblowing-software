@@ -2,8 +2,6 @@
 import copy
 import json
 
-from nacl.encoding import Base64Encoder
-
 from globaleaks import models
 from globaleaks.handlers.admin.questionnaire import db_get_questionnaire
 from globaleaks.handlers.base import BaseHandler
@@ -21,6 +19,7 @@ from globaleaks.models.exchanges import db_exchange_outgoing_enabled, \
                                         db_match_exchanges
 from globaleaks.orm import db_get, db_log, transact
 from globaleaks.rest import errors, requests
+from globaleaks.rekeying import db_pq_tip_key
 from globaleaks.state import State
 from globaleaks.transactions import db_escrow_key
 from globaleaks.utils.crypto import GCE, generateRandomKey, sha256
@@ -609,7 +608,7 @@ def sanitize_transmission_answers(schema, answers):
     return sanitized
 
 
-def db_new_exchange_report(session, owner_tid, channel, source_user, stage, encryption):
+def db_new_exchange_report(session, owner_tid, channel, source_user, stage, encryption, pq=False):
     """
     Compose the report an exchange files, on the site that owns it
 
@@ -619,6 +618,7 @@ def db_new_exchange_report(session, owner_tid, channel, source_user, stage, encr
     :param source_user: The recipient that files
     :param stage: The stage of the exchange
     :param encryption: Whether the site encrypts its reports
+    :param pq: Whether the key of the report is hybrid (see globaleaks.rekeying.db_pq_tip_key)
     :return: The report and the private key of its encryption, empty when the site does not encrypt
     """
     itip = models.InternalTip()
@@ -648,13 +648,13 @@ def db_new_exchange_report(session, owner_tid, channel, source_user, stage, encr
     if not encryption:
         return itip, b''
 
-    crypto_tip_prv_key, itip.crypto_tip_pub_key = GCE.generate_keypair()
+    crypto_tip_prv_key, itip.crypto_tip_pub_key = GCE.generate_keypair(pq=pq, content_key=True)
     db_escrow_key(session, owner_tid, itip, crypto_tip_prv_key)
 
     return itip, crypto_tip_prv_key
 
 
-def db_issue_receipt(session, itip, authorization, encryption, crypto_tip_prv_key):
+def db_issue_receipt(session, itip, authorization, encryption, crypto_tip_prv_key, pq=False):
     """
     Make a report accessible to the whistleblower through a receipt issued here and kept encrypted
     on the request that granted it
@@ -664,6 +664,7 @@ def db_issue_receipt(session, itip, authorization, encryption, crypto_tip_prv_ke
     :param authorization: The request that granted the report
     :param encryption: Whether the report is encrypted
     :param crypto_tip_prv_key: The private key of the report
+    :param pq: Whether the key of the whistleblower is hybrid
     """
     receipt = GCE.generate_receipt()
     wb_key, itip.receipt_hash = GCE.calculate_key_and_hash(
@@ -671,24 +672,22 @@ def db_issue_receipt(session, itip, authorization, encryption, crypto_tip_prv_ke
     itip.receipt_change_needed = True
 
     if encryption:
-        cc, itip.crypto_pub_key = GCE.generate_keypair()
-        itip.crypto_prv_key = Base64Encoder.encode(GCE.symmetric_encrypt(wb_key, cc))
-        itip.crypto_tip_prv_key = Base64Encoder.encode(
-            GCE.asymmetric_encrypt(itip.crypto_pub_key, crypto_tip_prv_key))
+        cc, itip.crypto_pub_key = GCE.generate_keypair(pq=pq)
+        itip.crypto_prv_key = GCE.symmetric_encrypt_b64(wb_key, cc)
+        itip.crypto_tip_prv_key = GCE.asymmetric_encrypt_b64(itip.crypto_pub_key, crypto_tip_prv_key)
 
     receipt_data = models.InternalTipData()
     receipt_data.internaltip_id = authorization.id
     receipt_data.key = 'receipt'
     receipt_data.creation_date = itip.creation_date
-    receipt_data.value = Base64Encoder.encode(
-        GCE.asymmetric_encrypt(authorization.crypto_tip_pub_key, receipt.encode())).decode() \
+    receipt_data.value = GCE.asymmetric_encrypt_b64(authorization.crypto_tip_pub_key, receipt) \
         if authorization.crypto_tip_pub_key else receipt
     receipt_data.hash_sha256, receipt_data.hash_sha512 = \
         data_hashes(receipt, authorization.crypto_tip_pub_key)
     session.add(receipt_data)
 
 
-def db_store_exchange_answers(session, itip, steps, answers):
+def db_store_exchange_answers(session, itip, steps, answers, crypto_tip_prv_key):
     """
     Archive the questionnaire a report is composed with and store its answers
 
@@ -696,15 +695,15 @@ def db_store_exchange_answers(session, itip, steps, answers):
     :param itip: The report filed
     :param steps: The steps of the questionnaire
     :param answers: The answers given
+    :param crypto_tip_prv_key: The private key of the report
     """
     questionnaire_hash = db_archive_questionnaire_schema(session, steps)
 
     plaintext_answers = answers
     if itip.crypto_tip_pub_key:
-        answers = Base64Encoder.encode(
-            GCE.asymmetric_encrypt(itip.crypto_tip_pub_key,
-                                   json.dumps(answers, cls=JSONEncoder).encode())
-        ).decode()
+        answers = GCE.content_encrypt_b64(itip.crypto_tip_pub_key,
+                                          json.dumps(answers, cls=JSONEncoder),
+                                          crypto_tip_prv_key)
 
     itip_answers = models.InternalTipAnswers()
     itip_answers.internaltip_id = itip.id
@@ -712,11 +711,11 @@ def db_store_exchange_answers(session, itip, steps, answers):
     itip_answers.creation_date = itip.creation_date
     itip_answers.answers = answers
     itip_answers.hash_sha256, itip_answers.hash_sha512 = \
-        data_hashes(plaintext_answers, itip.crypto_tip_pub_key)
+        data_hashes(plaintext_answers, itip.crypto_tip_pub_key, crypto_tip_prv_key or None)
     session.add(itip_answers)
 
 
-def db_store_exchange_files(session, itip, user_session, encryption):
+def db_store_exchange_files(session, itip, user_session, encryption, crypto_tip_prv_key):
     """
     Attach to a report the files uploaded while composing it; the ordinary delivery job delivers
     them
@@ -725,12 +724,14 @@ def db_store_exchange_files(session, itip, user_session, encryption):
     :param itip: The report filed
     :param user_session: The session of the recipient that files
     :param encryption: Whether the report is encrypted
+    :param crypto_tip_prv_key: The private key of the report
     """
     for uploaded_file in user_session.files:
         if encryption:
             for k in ['name', 'type', 'size', 'hash_sha256', 'hash_sha512']:
-                uploaded_file[k] = Base64Encoder.encode(
-                    GCE.asymmetric_encrypt(itip.crypto_tip_pub_key, str(uploaded_file[k])))
+                uploaded_file[k] = GCE.content_encrypt_b64(itip.crypto_tip_pub_key,
+                                                           str(uploaded_file[k]),
+                                                           crypto_tip_prv_key)
 
         new_file = models.InternalFile()
         new_file.id = uploaded_file['filename']
@@ -859,8 +860,12 @@ def db_create_exchange_report(session, tid, user_session, type, request, languag
         # of the exchange take part
         receivers, participants = [], exchange_receivers
 
+    # The key of the report is hybrid only once all the users of the sites holding it have a
+    # hybrid key (see globaleaks.rekeying.db_pq_tip_key)
+    pq = all(db_pq_tip_key(session, x) for x in {tid, owner_tid, target_tid})
+
     itip, crypto_tip_prv_key = db_new_exchange_report(session, owner_tid, channel, source_user,
-                                                      stage, encryption)
+                                                      stage, encryption, pq)
 
     # Accessible to the whistleblower through a receipt issued here and kept encrypted on the
     # request
@@ -869,14 +874,14 @@ def db_create_exchange_report(session, tid, user_session, type, request, languag
         authorization = db_get_authorized_request(session, exchange.id, tid, target_tid)
 
     if authorization is not None:
-        db_issue_receipt(session, itip, authorization, encryption, crypto_tip_prv_key)
+        db_issue_receipt(session, itip, authorization, encryption, crypto_tip_prv_key, pq)
 
     session.add(itip)
     session.flush()
 
-    db_store_exchange_answers(session, itip, steps, answers)
+    db_store_exchange_answers(session, itip, steps, answers, crypto_tip_prv_key)
 
-    db_store_exchange_files(session, itip, user_session, encryption)
+    db_store_exchange_files(session, itip, user_session, encryption, crypto_tip_prv_key)
 
     db_record_exchange_origin(session, itip, stage, tid, target_tid, exchange, source_user,
                               authorization, source_itip)
@@ -1001,6 +1006,8 @@ def create_exchange_report(session, tid, user_session, type, request, language,
     elif not db_can_transmit(session, tid):
         raise errors.ForbiddenOperation
 
+    # What is filed lives on the site that owns it, and is held by the recipients of the sites
+    # taking part
     return db_create_exchange_report(session, tid, user_session, type, request,
                                      language, source_itip)
 

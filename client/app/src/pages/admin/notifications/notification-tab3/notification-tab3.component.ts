@@ -46,8 +46,6 @@ export class NotificationTab3Component {
     'tip_update',
     'tip_expiration_summary',
     'unread_tips',
-    'pgp_alert',
-    'admin_pgp_alert',
     'export_template',
     'export_comment',
     'admin_anomaly',

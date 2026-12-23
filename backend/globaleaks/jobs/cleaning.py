@@ -2,9 +2,10 @@
 import os
 from datetime import datetime, timedelta
 
-from sqlalchemy import not_
+from sqlalchemy import not_, or_
 
 from twisted.internet.defer import inlineCallbacks
+from twisted.internet.threads import deferToThread
 
 from globaleaks import models
 from globaleaks.db import compact_db, db_get_tracked_attachments, db_get_tracked_files, db_refresh_tenant_cache
@@ -12,7 +13,7 @@ from globaleaks.handlers.admin.invite import db_delete_expired_invites
 from globaleaks.jobs.job import DailyJob
 from globaleaks.models.config import DEFAULT_PROFILE_ID
 from globaleaks.models.enums import EnumSubscriberStatus
-from globaleaks.orm import db_del, db_log, transact, tw
+from globaleaks.orm import allow_audit_log_deletion, db_del, db_log, transact, tw
 from globaleaks.utils.fs import srm
 from globaleaks.utils.utility import datetime_never, datetime_now, is_expired
 
@@ -25,7 +26,9 @@ DEMO_PLATFORM_LIFETIME = 90
 
 
 class Cleaning(DailyJob):
-    monitor_interval = 5 * 60
+    # The cleaning overwrites the files expired and compacts the whole
+    # database: on the database of many tenants it lasts minutes
+    monitor_interval = 3600
 
     def db_clean_expired_itips(self, session):
         """
@@ -52,8 +55,8 @@ class Cleaning(DailyJob):
         db_del(session, models.Mail, models.Mail.creation_date < datetime_now() - timedelta(14))
 
         # delete archived questionnaire schemas not used by any existing submission
-        hashes = [h for (h,) in session.query(models.InternalTipAnswers.questionnaire_hash).all()]
-        db_del(session, models.ArchivedSchema, not_(models.ArchivedSchema.hash.in_(hashes)))
+        db_del(session, models.ArchivedSchema,
+               not_(models.ArchivedSchema.hash.in_(session.query(models.InternalTipAnswers.questionnaire_hash))))
 
         # delete the tenants created via signup that has not been completed in 24h; an invitation
         # lasts longer, and expires on its own
@@ -68,11 +71,13 @@ class Cleaning(DailyJob):
         db_delete_expired_invites(session)
 
         # delete expired audit logs older than 5 years and not pertaining any report
-        itip_ids = [itip_id for (itip_id,) in session.query(models.InternalTip.id).all()]
-        db_del(session, models.AuditLog, (
-            models.AuditLog.date <= datetime_now() - timedelta(days=5 * 365),
-            not_(models.AuditLog.object_id.in_(itip_ids))
-        ))
+        with allow_audit_log_deletion(session):
+            db_del(session, models.AuditLog, (
+                models.AuditLog.date <= datetime_now() - timedelta(days=5 * 365),
+                # the logs pertaining no object (e.g. the logins) are compared
+                # with no report: NULL NOT IN (...) is never true
+                or_(models.AuditLog.object_id.is_(None), not_(models.AuditLog.object_id.in_(session.query(models.InternalTip.id))))
+            ))
 
         # delete expired change email tokens
         session.query(models.User) \
@@ -81,31 +86,40 @@ class Cleaning(DailyJob):
                         models.User.change_email_token: None,
                         models.User.change_email_address: ''})
 
+    def perform_secure_deletion_of_file(self, path, days):
+        # Each file is deleted on its own: run in a thread the deletion finds
+        # files removed after being listed (e.g. an upload that is delivered),
+        # and failing on one of them would leave the following ones, and
+        # the database, as they are
+        try:
+            timestamp = datetime.fromtimestamp(os.path.getmtime(path))
+        except FileNotFoundError:
+            return
+
+        if is_expired(timestamp, days=days):
+            srm(path)
+
     def perform_secure_deletion_of_files(self, path, valid_files):
         # Delete the customization files not associated to the database
         for f in os.listdir(path):
             if f in valid_files:
                 continue
 
-            filepath = os.path.join(path, f)
-            timestamp = datetime.fromtimestamp(os.path.getmtime(filepath))
-            if is_expired(timestamp, days=1):
-                srm(filepath)
+            self.perform_secure_deletion_of_file(os.path.join(path, f), 1)
 
     def perform_secure_deletion_of_temporary_files(self):
+        # The sockets of Tor live in the temporary directory as long as it runs
+        keep = {self.state.settings.tor_control, self.state.settings.socks_socket}
+
         # Delete the outdated temp files if older than 1 day
         for f in os.listdir(self.state.settings.tmp_path):
             path = os.path.join(self.state.settings.tmp_path, f)
-            timestamp = datetime.fromtimestamp(os.path.getmtime(path))
-            if is_expired(timestamp, days=1):
-                srm(path)
+            if path not in keep:
+                self.perform_secure_deletion_of_file(path, 1)
 
         # Delete the outdated ramdisk tokens older than 1 week
         for f in os.listdir(self.state.settings.ramdisk_path):
-            path = os.path.join(self.state.settings.ramdisk_path, f)
-            timestamp = datetime.fromtimestamp(os.path.getmtime(path))
-            if is_expired(timestamp, days=7):
-                srm(path)
+            self.perform_secure_deletion_of_file(os.path.join(self.state.settings.ramdisk_path, f), 7)
 
     @transact
     def delete_expired_demo_platforms(self, session):
@@ -138,12 +152,15 @@ class Cleaning(DailyJob):
 
         yield self.clean()
 
+        # The deletion of the files overwrites each of them and the compaction
+        # rewrites the whole database: run on the reactor they would keep
+        # every request waiting for their whole duration.
         valid_files = yield tw(db_get_tracked_files)
-        self.perform_secure_deletion_of_files(self.state.settings.files_path, valid_files)
+        yield deferToThread(self.perform_secure_deletion_of_files, self.state.settings.files_path, set(valid_files))
 
         valid_files = yield tw(db_get_tracked_attachments)
-        self.perform_secure_deletion_of_files(self.state.settings.attachments_path, valid_files)
+        yield deferToThread(self.perform_secure_deletion_of_files, self.state.settings.attachments_path, set(valid_files))
 
-        self.perform_secure_deletion_of_temporary_files()
+        yield deferToThread(self.perform_secure_deletion_of_temporary_files)
 
-        compact_db()
+        yield deferToThread(compact_db)

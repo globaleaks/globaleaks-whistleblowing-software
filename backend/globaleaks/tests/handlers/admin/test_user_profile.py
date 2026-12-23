@@ -9,15 +9,21 @@ from globaleaks.tests import helpers
 
 
 @transact
-def protect_a_user(session, tid):
+def get_a_user(session, tid):
+    return session.query(models.User).filter(models.User.tid == tid).first().id
+
+
+@inlineCallbacks
+def protect_a_user(tid):
     """
     Have the site protect one of its accounts, and return it
     """
-    user = session.query(models.User).filter(models.User.tid == tid).first()
+    user_id = yield get_a_user(tid)
 
-    models_config.db_set_config_variable(session, tid, 'protected_users', [user.id])
+    # Set as gl-admin does: the connections of the application cannot change it
+    helpers.set_protected_users(tid, [user_id])
 
-    return user.id
+    return user_id
 
 
 @transact

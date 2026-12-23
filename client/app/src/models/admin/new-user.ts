@@ -15,8 +15,6 @@ export class NewUserPermissions {
   can_manage_support = false;
   can_transfer_access_to_reports = false;
   can_send_communications = false;
-  can_change_status = true;
-  can_change_label = true;
   can_mask_information = true;
   can_redact_information = false;
   can_configure_statistical_report_templates = false;
@@ -41,10 +39,6 @@ export class NewUser {
   description = "";
   public_name = "";
   mail_address = "";
-  pgp_key_fingerprint = "";
-  pgp_key_remove = false;
-  pgp_key_public = "";
-  pgp_key_expiration = "";
   language = "en";
   notification = true;
   forcefully_selected = false;

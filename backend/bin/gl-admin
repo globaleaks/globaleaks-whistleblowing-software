@@ -14,11 +14,8 @@ from datetime import datetime
 
 from getpass import getpass
 
-from nacl.encoding import Base64Encoder
-
 from globaleaks.db import get_db_file
 from globaleaks.orm import make_db_uri, get_engine
-from globaleaks.rest.requests import AdminNotificationDesc, AdminNodeDesc
 from globaleaks.settings import Settings
 from globaleaks.utils.crypto import GCE, generateRandomPassword
 from globaleaks.utils.utility import datetime_now
@@ -141,7 +138,8 @@ def reset_password(args):
     admin_username = input("Username: ")
     admin_password = getpass()
 
-    conn = sqlite3.connect(db_path)
+    # The transaction below waits for the ones of the running backend
+    conn = sqlite3.connect(db_path, timeout=30)
     c = conn.cursor()
 
     password = generateRandomPassword(16)
@@ -172,13 +170,17 @@ def reset_password(args):
     admin_ek = None
     if admin_crypto_prv_key:
         try:
-            admin_cc = GCE.symmetric_decrypt(admin_enc_key, Base64Encoder.decode(admin_crypto_prv_key))
+            admin_cc = GCE.symmetric_decrypt_b64(admin_enc_key, admin_crypto_prv_key)
         except:
             print("Failed! Invalid password")
             sys.exit(1)
 
         if admin_crypto_escrow_prv_key:
-            admin_ek = GCE.asymmetric_decrypt(admin_cc, Base64Encoder.decode(admin_crypto_escrow_prv_key))
+            admin_ek = GCE.asymmetric_decrypt_b64(admin_cc, admin_crypto_escrow_prv_key)
+
+    # The keys of the user are read and replaced in the same write
+    # transaction: a login upgrading them meanwhile would be overwritten
+    c.execute("BEGIN IMMEDIATE")
 
     QUERY = "SELECT id, crypto_pub_key, crypto_escrow_bkp1_key FROM user WHERE tid=? AND username=?;"
     c.execute(QUERY, (args.tid, args.username))
@@ -194,8 +196,17 @@ def reset_password(args):
     if user_crypto_escrow_bkp1_key and admin_ek is not None:
         # The account key is recoverable from the root tenant escrow backup:
         # re-wrap it under the new password.
-        user_cc = GCE.asymmetric_decrypt(admin_ek, Base64Encoder.decode(user_crypto_escrow_bkp1_key))
-        user_crypto_prv_key = Base64Encoder.encode(GCE.symmetric_encrypt(user_enc_key, user_cc))
+        try:
+            user_cc = GCE.asymmetric_decrypt_b64(admin_ek, user_crypto_escrow_bkp1_key)
+        except Exception:
+            # e.g. the escrow key upgraded by a login meanwhile
+            print("Failed! The escrow backup of the user is not readable with the escrow key; retry")
+            sys.exit(1)
+
+        if not GCE.check_public_key(user_cc, user_crypto_pub_key):
+            print("Failed! The escrow backup does not contain the key of the user")
+            sys.exit(1)
+        user_crypto_prv_key = GCE.symmetric_encrypt_b64(user_enc_key, user_cc)
     elif not user_crypto_pub_key:
         # The user has no encryption enabled: a plain password reset is safe.
         user_crypto_prv_key = ''
@@ -350,8 +361,9 @@ def set_user_protection(args, protect):
     else:
         protected = [u for u in protected if u != user_id]
 
-    c.execute("UPDATE config SET value=? WHERE tid=? AND var_name='protected_users';",
-              (json.dumps(protected), args.tid))
+    # The row may be missing (e.g. in a database not yet updated at the startup)
+    c.execute("INSERT OR REPLACE INTO config (tid, var_name, value, update_date) VALUES (?, 'protected_users', ?, '1970-01-01 00:00:00');",
+              (args.tid, json.dumps(protected)))
     conn.commit()
     conn.close()
 
@@ -367,6 +379,64 @@ def protect_user(args):
 
 def unprotect_user(args):
     set_user_protection(args, False)
+
+
+def hybrid_status(args):
+    """
+    Report whether the hybrid encryption is available and, for every tenant,
+    the users whose key is still legacy: their key is upgraded at their login
+    (see globaleaks.rekeying)
+    """
+    from globaleaks.utils import crypto
+
+    db_path = check_db(args.workdir)
+
+    if crypto.MLKEM_AVAILABLE:
+        print("Hybrid encryption ML-KEM-1024 + P-384 available")
+    else:
+        print("Hybrid encryption ML-KEM-1024 + P-384 not available on this system (support available only starting from Debian 13 and Ubuntu 26.04)")
+
+    conn = sqlite3.connect(db_path)
+    c = conn.cursor()
+
+    if args.tid is None:
+        c.execute("SELECT id FROM tenant ORDER BY id;")
+        tids = [x[0] for x in c.fetchall()]
+    else:
+        tids = [args.tid]
+
+    hybrid = "MIIGkjAKBggrBgEFBQcGPwOCBoIA%"
+
+    def legacy_escrow(tid):
+        # The value is JSON: a key not set is '""'
+        c.execute("SELECT 1 FROM config WHERE tid=? AND var_name='crypto_escrow_pub_key' AND length(value) > 2 AND value NOT LIKE ?;",
+                  (tid, '"' + hybrid))
+        return c.fetchone() is not None
+
+    pending = 0
+    for tid in tids:
+        # The keys of the users are upgraded only once the escrow keys holding
+        # their backups are (see rekeying.db_pq_user_key)
+        for escrow_tid in sorted({1, tid}):
+            if legacy_escrow(escrow_tid):
+                pending += 1
+                print("Tenant {}, escrow key still legacy: upgraded at the login of a user holding it, "
+                      "before the keys of the users of tenant {}".format(escrow_tid, tid))
+
+        # The disabled users are listed too: a key of theirs still legacy
+        # keeps the keys of the reports of the tenant legacy (see
+        # rekeying.db_pq_tip_key), until they are enabled and log in, or deleted
+        c.execute("SELECT username, enabled FROM user WHERE tid=? AND crypto_pub_key != '' AND crypto_pub_key NOT LIKE ? "
+                  "ORDER BY username;", (tid, hybrid))
+        usernames = [x[0] if x[1] else x[0] + ' (disabled)' for x in c.fetchall()]
+        if usernames:
+            pending += 1
+            print("Tenant {}, users still to log in: {}".format(tid, ', '.join(usernames)))
+
+    if not pending:
+        print("All the users have a hybrid key")
+
+    conn.close()
 
 
 def add_workingdir_path_arg(parser):
@@ -396,40 +466,45 @@ res_p.set_defaults(func=restore)
 
 pw_p = subp.add_parser("reset-password", help="reset the password of a user")
 add_workingdir_path_arg(pw_p)
-pw_p.add_argument("--tid", help="the tenant id", default='1', type=int)
+pw_p.add_argument("-t", "--tid", help="the tenant id", default='1', type=int)
 pw_p.add_argument("username")
 pw_p.set_defaults(func=reset_password)
 
 pw_p = subp.add_parser("disable-2fa", help="disable the two factor authentication of a user")
 add_workingdir_path_arg(pw_p)
-pw_p.add_argument("--tid", help="the tenant id", default='1', type=int)
+pw_p.add_argument("-t", "--tid", help="the tenant id", default='1', type=int)
 pw_p.add_argument("username")
 pw_p.set_defaults(func=disable_2fa)
 
 rv_p = subp.add_parser("getvar", help="get database config variable")
 add_workingdir_path_arg(rv_p)
-rv_p.add_argument("--tid", help="the tenant id", default='1', type=int)
+rv_p.add_argument("-t", "--tid", help="the tenant id", default='1', type=int)
 rv_p.add_argument("varname", help="the name of the config var", default='version', type=str)
 rv_p.set_defaults(func=get_var)
 
 sv_p = subp.add_parser("setvar", help="set database config variable")
 add_workingdir_path_arg(sv_p)
-sv_p.add_argument("--tid", help="the tenant id", default='1', type=int)
+sv_p.add_argument("-t", "--tid", help="the tenant id", default='1', type=int)
 sv_p.add_argument("varname", help="the name of the config var", type=str)
 sv_p.add_argument("value", help="value which must be of the correct type Bool(0|1), Int(0-9^9), String(everything else)")
 sv_p.set_defaults(func=set_var)
 
 pr_p = subp.add_parser("protect-user", help="protect a user from deletion and password reset")
 add_workingdir_path_arg(pr_p)
-pr_p.add_argument("--tid", help="the tenant id", default='1', type=int)
+pr_p.add_argument("-t", "--tid", help="the tenant id", default='1', type=int)
 pr_p.add_argument("username")
 pr_p.set_defaults(func=protect_user)
 
 upr_p = subp.add_parser("unprotect-user", help="remove the protection from a user")
 add_workingdir_path_arg(upr_p)
-upr_p.add_argument("--tid", help="the tenant id", default='1', type=int)
+upr_p.add_argument("-t", "--tid", help="the tenant id", default='1', type=int)
 upr_p.add_argument("username")
 upr_p.set_defaults(func=unprotect_user)
+
+hs_p = subp.add_parser("hybrid-status", help="list for every tenant the users whose key is still to be upgraded to the hybrid encryption")
+add_workingdir_path_arg(hs_p)
+hs_p.add_argument("-t", "--tid", help="the tenant id (default: all the tenants)", default=None, type=int)
+hs_p.set_defaults(func=hybrid_status)
 
 if __name__ == '__main__':
     try:

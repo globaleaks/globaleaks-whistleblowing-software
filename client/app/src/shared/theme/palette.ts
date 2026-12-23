@@ -20,7 +20,7 @@ export const OFFICIAL_PRIMARY_COLOR = "#0978CF";
 
 const STEPS = [1, 2, 3, 4, 5];
 
-export const OFFICIAL_PRIMARY = ["#ECF5FE", "#7BBBFE", "#0978CF", "#025A9F", "#002445"];
+export const OFFICIAL_PRIMARY = ["#ECF5FE", "#7BBBFE", "#0978CF", "#025A9F", "#002242"];
 export const OFFICIAL_NEUTRAL = ["#F2F4F7", "#A5ACB6", "#6E7783", "#525964", "#1F1F1F"];
 
 // The colors every palette shares, whatever the primary color

@@ -42,8 +42,10 @@ class TestModels(helpers.TestGL):
     def test_initialize_config(self):
         @transact
         def transaction(session):
-            session.query(models.Config).filter(models.Config.tid == 1).delete()
-            config.initialize_config(session, 1, {})
+            tenant = models.Tenant()
+            session.add(tenant)
+            session.flush()
+            config.initialize_config(session, tenant.id, {'profile': 'default'})
 
         return transaction()
 
@@ -83,6 +85,11 @@ def write_l10n(session, tid, lang, var_name, value):
 @transact
 def update_profile(session, filter_name, data):
     config.ConfigFactory(session, config.DEFAULT_PROFILE_ID).update(filter_name, data)
+
+
+@transact
+def update_site(session, tid, filter_name, data):
+    config.ConfigFactory(session, tid).update(filter_name, data)
 
 
 @transact
@@ -145,6 +152,16 @@ class TestConfigInheritance(helpers.TestGLWithPopulatedDB):
         yield write(2, 'encryption', inherited)
 
         self.assertEqual((yield own_rows(2, 'encryption')), 1)
+
+    @inlineCallbacks
+    def test_a_protected_key_is_written_back_to_the_default(self):
+        inherited = yield read(config.DEFAULT_PROFILE_ID, 'name')
+
+        yield update_site(1, 'node', {'name': 'Another name'})
+        self.assertEqual((yield read(1, 'name')), 'Another name')
+
+        yield update_site(1, 'node', {'name': inherited})
+        self.assertEqual((yield read(1, 'name')), inherited)
 
     @inlineCallbacks
     def test_a_text_follows_the_same_rule(self):

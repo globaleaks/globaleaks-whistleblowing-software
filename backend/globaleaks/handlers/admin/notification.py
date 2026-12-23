@@ -1,6 +1,6 @@
 from globaleaks.handlers.base import BaseHandler
 from globaleaks.models.config import ConfigFactory, ConfigL10NFactory, get_default
-from globaleaks.models.config_desc import ConfigDescriptor, ConfigFilters, ConfigL10NFilters
+from globaleaks.models.config_desc import ConfigDescriptor, ConfigL10NFilters
 from globaleaks.orm import db_log, transact, tw
 from globaleaks.rest import errors, requests
 

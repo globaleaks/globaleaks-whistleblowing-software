@@ -10,6 +10,7 @@ from globaleaks import models
 from globaleaks.models.config import ConfigFactory
 from globaleaks.orm import transact
 from globaleaks.state import State
+from globaleaks.utils.crypto import GCE
 from globaleaks.utils.utility import datetime_never, datetime_null
 from globaleaks.handlers.public import serialize_questionnaire
 
@@ -32,6 +33,29 @@ def get_identity_files(data):
                     return ids
 
     return ids
+
+
+def db_get_denied_identity_files(session, itip_id):
+    """
+    Return the fields of the files of the identity of the whistleblower of a
+    report (see get_identity_files), not served while the access to the
+    identity is not authorized
+
+    :param session: An ORM session
+    :param itip_id: The ID of the report
+    :return: The IDs of the fields, ['1'] if the access is authorized
+    """
+    if session.query(models.IdentityAccessRequest) \
+              .filter(models.IdentityAccessRequest.internaltip_id == itip_id,
+                      models.IdentityAccessRequest.reply == 'authorized').count():
+        return ['1']
+
+    schemas = session.query(models.ArchivedSchema.schema) \
+                     .filter(models.ArchivedSchema.hash == models.InternalTipAnswers.questionnaire_hash,
+                             models.InternalTipAnswers.internaltip_id == itip_id) \
+                     .order_by(models.InternalTipAnswers.creation_date.asc())
+
+    return get_identity_files([{'steps': schema} for (schema,) in schemas])
 
 
 def serialize_archived_field_recursively(field, language):
@@ -589,9 +613,12 @@ def serialize_rtip(session, itip, rtip, language):
 
     ret['exchange'] = _serialize_exchange(session, itip, exchange, user_id, tenant_names)
 
+    # An authorization is definitive: an authorized request prevails over
+    # the ones replied to or issued afterwards
     iar = session.query(models.IdentityAccessRequest) \
                  .filter(models.IdentityAccessRequest.internaltip_id == itip.id) \
-                 .order_by(models.IdentityAccessRequest.request_date.desc()).first()
+                 .order_by((models.IdentityAccessRequest.reply == 'authorized').desc(),
+                           models.IdentityAccessRequest.request_date.desc()).first()
 
     if iar:
         ret['iar'] = serialize_identityaccessrequest(session, iar)
@@ -719,7 +746,11 @@ def serialize_tenant(session, tenant, config=None):
     ret = {
       'id': tenant.id,
       'creation_date': tenant.creation_date,
-      'active': tenant.active
+      'active': tenant.active,
+      # a profile holds neither: it is given their neutral values, so that what is read of it
+      # can be saved back as it is, as for a site
+      'subdomain': '',
+      'profile': 'default'
     }
 
     if config:
@@ -730,15 +761,25 @@ def serialize_tenant(session, tenant, config=None):
     return ret
 
 
-def serialize_auditlog_as_comment(log):
+def serialize_auditlog_as_comment(log, tip_key=None):
     """
-    Serialize an audit log entry for external use.
+    Serialize an audit log entry for external use; data encrypted with the key of the report is
+    opened with it, and hidden without it.
     """
+    # Imported here: the audit log reaches back to the serializers through the handlers
+    from globaleaks.handlers.auditlog import decrypt_log_data  # noqa: PLC0415
+
+    data = log.data
+    if log.crypto_key == 'tip':
+        data = decrypt_log_data(tip_key, data) if tip_key else None
+    elif log.crypto_key:
+        data = None
+
     return {
         'id': log.id,
         'creation_date': log.date,
         'content': '',
-        'data': log.data,
+        'data': data,
         'author_id': log.user_id,
         'visibility': 'public',
         'type': 'auditlog_' + log.type
@@ -761,16 +802,25 @@ def format_date(date):
 
 
 @transact
-def process_logs(session, tip, tip_id):
+def process_logs(session, tip, tip_id, user_key=None, tip_prv_key=None):
     """
     Process a list of logs to append their details to a tip dictionary.
+
+    :param user_key: The private key of the reader
+    :param tip_prv_key: The key of the report, wrapped for the reader
     """
     logs = session.query(models.AuditLog).filter(
         models.AuditLog.object_id == tip_id,
         models.AuditLog.type.in_(['update_report_status', 'update_report_expiration'])
     )
 
+    tip_key = GCE.asymmetric_decrypt_b64(user_key, tip_prv_key) if user_key and tip_prv_key else None
+
     for log in logs:
-        tip['comments'].append(serialize_auditlog_as_comment(log))
+        comment = serialize_auditlog_as_comment(log, tip_key)
+
+        # An entry the reader cannot open says nothing worth showing
+        if comment['data'] is not None:
+            tip['comments'].append(comment)
 
     return tip

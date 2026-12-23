@@ -1,3 +1,4 @@
+# Handlers implementing platform signup
 import json
 
 from globaleaks import models
@@ -5,7 +6,7 @@ from globaleaks.db import db_refresh_tenant_cache
 from globaleaks.handlers.admin.invite import INVITE_EXPIRATION
 from globaleaks.handlers.admin.node import db_admin_serialize_node
 from globaleaks.handlers.admin.notification import db_get_notification
-from globaleaks.handlers.admin.tenant import db_create as db_create_tenant, db_wizard
+from globaleaks.handlers.admin.tenant import db_create as db_create_tenant, db_reserve_tenant_id, db_wizard
 from globaleaks.handlers.admin.user import db_get_users
 from globaleaks.handlers.admin.user_profile import db_resolve_default_user_profile
 from globaleaks.handlers.base import BaseHandler
@@ -92,6 +93,7 @@ def signup(session, request, language, bearer_token=None):
         invite, invited_tenant = ret
 
         if invite.registration_date < datetime_now() - INVITE_EXPIRATION:
+            # Deleted on behalf of the administrator of the invited tenant, as any registration
             db_forget_exchanges(session, [invited_tenant.id])
             db_del(session, models.Tenant, models.Tenant.id == invited_tenant.id)
             raise errors.ForbiddenOperation
@@ -143,8 +145,9 @@ def signup(session, request, language, bearer_token=None):
             models.Tenant.id == models.Subscriber.tid
         ).all()]
 
-    db_forget_exchanges(session, tids)
-    db_del(session, models.Tenant, models.Tenant.id.in_(tids))
+    for tid in tids:
+        db_forget_exchanges(session, [tid])
+        db_del(session, models.Tenant, models.Tenant.id == tid)
 
     # The tenant is created now; it is activated at once only with the automatic authorization,
     # otherwise when an administrator authorizes it
@@ -153,6 +156,7 @@ def signup(session, request, language, bearer_token=None):
     if invite is not None:
         tenant = invited_tenant
 
+
         signup = invite
         for key in request:
             if key != 'subdomain' and hasattr(signup, key):
@@ -160,10 +164,14 @@ def signup(session, request, language, bearer_token=None):
         db_set_config_variable(session, tenant.id, 'subdomain', request['subdomain'])
         signup.state = EnumSubscriberStatus.invited.value
     else:
+        tid = db_reserve_tenant_id(session)
+
+
         tenant = db_create_tenant(session, {'active': False,
                                             'name': request['organization_name'] or request['subdomain'] or request['email'],
                                             'subdomain': request['subdomain'],
-                                            'profile': db_get_signup_profile(session, 1)})
+                                            'profile': db_get_signup_profile(session, 1)},
+                                  tid=tid)
 
         signup = models.Subscriber(request)
 
@@ -331,6 +339,7 @@ def db_signup_activation(session, token, language, idp_claims=None):
     :param session: An ORM session
     :param token: A activation token
     :param language: A language of the request
+    :return: The id of the tenant activated
     """
     if not token:
         # An empty token would match subscribers whose activation token has
@@ -361,13 +370,11 @@ def db_signup_activation_by_hash(session, token_hash, language, idp_claims=None)
 
     signup, tenant = ret[0], ret[1]
 
-    tenant.active = True
-
-    signup.activation_token = None
 
     # Provisioned on activation with a generated password and the email as username
     default_password = generateRandomPassword(16)
     default_role, default_username = db_signup_provision(session, signup, language, signup.email, default_password, idp_claims)
+
 
     signup_dict = serializers.serialize_signup(signup)
 

@@ -10,11 +10,11 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 
 from globaleaks import __version__, models, \
     DATABASE_VERSION, FIRST_DATABASE_VERSION_SUPPORTED, LANGUAGES_SUPPORTED_CODES
-from globaleaks.db.appdata import load_appdata, db_load_defaults
+from globaleaks.db.appdata import load_appdata, db_load_defaults, db_update_field_types
 from globaleaks.orm import db_log
 from globaleaks.db.migrations.recover_receipts import db_mark_invalidated_receipts
 
-from globaleaks.orm import get_engine, get_session, make_db_uri
+from globaleaks.orm import dispose_engines, get_engine, get_session, make_db_uri
 from globaleaks.models import config, Base, Model
 from globaleaks.settings import Settings
 from globaleaks.utils.fs import srm
@@ -96,6 +96,19 @@ def get_right_model(snapshots, current, model_name, version):
     return current.get(model_name)
 
 
+def db_remove_misplaced_escrow_backups(session):
+    """
+    Remove the copies of the keys of the users of the root tenant held by the
+    escrow key of a secondary tenant: the previous versions encrypted for
+    that escrow key the key of the operator of the root tenant enabling it,
+    that its holders could then recover. The keys of the users of the root
+    tenant are held by the escrow key of the root tenant only.
+    """
+    session.query(models.User) \
+           .filter(models.User.tid == 1, models.User.crypto_escrow_bkp2_key != '') \
+           .update({'crypto_escrow_bkp2_key': ''}, synchronize_session=False)
+
+
 def perform_data_update(db_file):
     """
     Update the database including up-to-date application data
@@ -121,9 +134,13 @@ def perform_data_update(db_file):
         if original_version != __version__:
             db_mark_invalidated_receipts(session, original_version)
 
+            db_remove_misplaced_escrow_backups(session)
+
             config.load_defaults(session, appdata)
 
             db_load_defaults(session)
+
+            db_update_field_types(session)
 
             session.query(models.Config).filter_by(var_name='version') \
                    .update({'value': __version__, 'update_date': now})
@@ -290,6 +307,10 @@ def perform_migration(version):
         # in case of success first copy the new migrated db, then as last action delete the original db file
         shutil.move(new_db_file, db_file)
     finally:
+        # The open connections would keep using the replaced database file
+        # and the removed temporary ones
+        dispose_engines()
+
         # Always cleanup the temporary directory used for the migration
         for f in os.listdir(tmpdir):
             srm(os.path.join(tmpdir, f))

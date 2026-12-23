@@ -15,7 +15,9 @@ from globaleaks.services import tor
 
 from globaleaks.db import create_db, initialize_db, update_db, \
     sync_refresh_tenant_cache, sync_initialize_snimap
+from globaleaks.rekeying import sync_check_cryptography
 from globaleaks.rest.api import APIResourceWrapper
+from globaleaks.sessions import Sessions
 from globaleaks.settings import Settings
 from globaleaks.state import State
 from globaleaks.utils.brotli import BrotliEncoderFactory
@@ -26,7 +28,11 @@ from globaleaks.utils.sock import listen_tcp_on_sock, listen_tls_on_sock
 def fail_startup(excep):
     log.err("ERROR: Cannot start GlobaLeaks. Please manually examine the exception.")
     log.err("EXCEPTION: %s", excep)
-    log.debug('TRACE: %s', traceback.format_exc())
+    log.debug('TRACE: %s', ''.join(traceback.format_exception(type(excep), excep, excep.__traceback__)))
+
+    # Reported as a failure and not started again by systemd (RestartPreventExitStatus)
+    State.exit_code = 78
+
     if reactor.running:
         reactor.stop()
 
@@ -80,6 +86,10 @@ class Service(service.Service):
             ret = update_db()
 
             if ret == -1 or self.state.settings.migrate_only:
+                if ret == -1:
+                    # A failed migration
+                    State.exit_code = 78
+
                 if reactor.running:
                     reactor.stop()
                 return
@@ -91,6 +101,12 @@ class Service(service.Service):
             # The limits on the callers protect a site in production; in development mode the callers
             # are the tests, which come faster than any threshold allows
             self.state.RateLimit.enabled = not self.state.settings.devel_mode
+
+            # Not started without ML-KEM on a database holding hybrid keys
+            sync_check_cryptography()
+
+            # The keys of the reports kept by the sessions of a previous process
+            Sessions.remove_all_tip_keys()
 
             for sock in self.state.http_socks:
                 listen_tcp_on_sock(reactor, sock.fileno(), self.api_factory)

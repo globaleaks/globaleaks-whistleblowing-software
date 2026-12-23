@@ -81,6 +81,11 @@ def get_subscriber(session):
     }
 
 
+@transact
+def get_signup_tids(session):
+    return [x[0] for x in session.query(models.Subscriber.tid)]
+
+
 class TestSignup(helpers.TestHandler):
     _handler = signup.Signup
 
@@ -94,6 +99,26 @@ class TestSignup(helpers.TestHandler):
 
         handler = self.request(self.dummy_signup)
         yield handler.post()
+
+    @inlineCallbacks
+    def test_post_replaces_pending_signup(self):
+        """
+        A second registration of a subdomain not yet activated deletes the
+        tenant of the first one, on behalf of its administrator, and the new
+        tenant does not take the id of the deleted one
+        """
+        yield tw(db_set_config_variable, 1, 'enable_signup', True)
+
+        yield self.request(self.dummy_signup).post()
+        first = yield get_signup_tids()
+
+        yield self.request(self.dummy_signup).post()
+        second = yield get_signup_tids()
+
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(second), 1)
+        self.assertEqual(second[0], first[0] + 1)
+        self.assertFalse((yield tw(lambda session: session.query(models.Tenant).filter(models.Tenant.id == first[0]).count())))
 
     @inlineCallbacks
     def test_post_rejects_existing_tenant_subdomain(self):
