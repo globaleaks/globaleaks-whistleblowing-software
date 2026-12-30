@@ -667,13 +667,13 @@ class AdminOperationHandler(OperationHandler):
         self.check_root_or_management_session()
 
         if self.state.tor:
-            yield self.state.tor.unload_onion_service(self.request.tid)
+            self.state.tor.unload_onion_service(self.request.tid)
 
         hostname, key = generate_onion_service_v3()
         yield set_onion_service_info(self.request.tid, hostname, key)
 
         if self.state.tor:
-            yield self.state.tor.load_onion_service(self.request.tid, hostname, key)
+            self.state.tor.load_onion_service(self.request.tid, hostname, key)
 
         yield tw(db_log, tid=self.request.tid, type='reset_onion_key', user_id=self.session.user_id)
 

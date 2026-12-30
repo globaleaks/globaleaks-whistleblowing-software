@@ -322,6 +322,7 @@ AdminNodeDesc = {
     'enable_admin_exception_notification': bool,
     'enable_developers_exception_notification': bool,
     'log_level': str,
+    'tor_multiple_instances': bool,
     'log_accesses_of_internal_users': bool,
     'two_factor': bool,
     'adminonly': bool,

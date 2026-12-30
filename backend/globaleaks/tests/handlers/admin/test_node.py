@@ -122,6 +122,18 @@ class TestNodeInstance(helpers.TestHandlerWithPopulatedDB):
         self.assertTrue(value)
 
     @inlineCallbacks
+    def test_only_the_first_site_enables_multiple_tor_instances(self):
+        self.dummy_node['tor_multiple_instances'] = True
+
+        handler = self.request(self.dummy_node, role='admin', tid=2)
+        response = yield handler.put()
+        self.assertFalse(response['tor_multiple_instances'])
+
+        handler = self.request(self.dummy_node, role='admin')
+        response = yield handler.put()
+        self.assertTrue(response['tor_multiple_instances'])
+
+    @inlineCallbacks
     def test_the_primary_color_is_saved_in_uppercase(self):
         self.dummy_node['primary_color'] = '#2e7d32'
 

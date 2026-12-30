@@ -28,7 +28,7 @@ inherited_keys = ["languages_enabled", "languages_supported"]
 # The variables the root tenant decides for the whole platform: they are read on the root tenant
 # alone, and a value held by any other tenant is never read. A profile has nothing to decide of
 # them, and no other tenant keeps them.
-platform_keys = ["enable_developers_exception_notification"]
+platform_keys = ["enable_developers_exception_notification", "tor_multiple_instances"]
 
 
 # The variables a profile is allowed to leave to the sites naming it: every variable a form

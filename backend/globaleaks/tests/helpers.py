@@ -567,6 +567,7 @@ class MockDict:
             'enable_developers_exception_notification': True,
             'counter_submissions': 0,
             'log_level': 'DEBUG',
+            'tor_multiple_instances': False,
             'log_accesses_of_internal_users': False,
             'two_factor': False,
             'encryption': False,

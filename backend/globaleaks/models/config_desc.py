@@ -191,6 +191,7 @@ ConfigDescriptor = {
     'threshold_support_per_hour_per_tenant_per_ip': Int(default=5),
     'timestamp_daily_notifications': Int(default=0),
     'tip_expiration_threshold': Int(default=3),  # Days
+    'tor_multiple_instances': Bool(default=False),
     'tor_onion_key': Unicode(),
     'two_factor': Bool(default=False),
     'customizable_keys': List(),  # List of the variables a site naming this profile may customize
@@ -324,6 +325,7 @@ ConfigFilters = {
         'threshold_operations_per_minute_per_report',
         'threshold_operations_per_second_per_report',
         'timestamp_daily_notifications',
+        'tor_multiple_instances',
         'two_factor',
         'unread_reminder_time',
         'version',
@@ -415,6 +417,7 @@ ConfigFilters = {
         'threshold_operations_per_minute_per_report',
         'threshold_operations_per_second_per_report',
         'tor',
+        'tor_multiple_instances',
         'two_factor',
         'version',
         'version_db',

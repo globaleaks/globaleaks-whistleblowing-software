@@ -1,11 +1,14 @@
 # Implements configuration of Tor onion services
-import os
+from collections import deque, namedtuple
+from itertools import count
+
 import txtorcon
 
-from txtorcon import build_local_tor_connection
 from twisted.internet import reactor
-from twisted.internet.defer import Deferred, inlineCallbacks
-from txtorcon import TorConfig
+from twisted.internet.defer import Deferred, DeferredList, inlineCallbacks
+from twisted.internet.endpoints import UNIXClientEndpoint
+from twisted.internet.error import ConnectError
+from twisted.python.threadable import isInIOThread
 
 from globaleaks.services.service import Service
 from globaleaks.state import State
@@ -16,142 +19,301 @@ from globaleaks.utils.utility import deferred_sleep
 __all__ = ['Tor']
 
 
-class Tor(Service):
-    print_startup_error = True
-    tor_conn = None
+ONION_SERVICES_PER_INSTANCE = 20
+MAX_CONCURRENT_PUBLICATIONS = 5
+PUBLICATION_TIMEOUT = 30
+RELAUNCH_DELAY = 10
+CONNECTION_ATTEMPTS = 60
 
-    def __init__(self):
-        self.tor = txtorcon.launch(
-            reactor,
-            socks_port='unix:' + State.settings.socks_socket,
-            control_port='unix:' + State.settings.tor_control,
-        )
+
+OnionService = namedtuple('OnionService', ['tid', 'hostname', 'key'])
+
+
+def run_in_reactor(f, *args):
+    if isInIOThread():
+        f(*args)
+    else:
+        reactor.callFromThread(f, *args)
+
+
+@inlineCallbacks
+def connect_to_control_socket(path):
+    for attempt in range(1, CONNECTION_ATTEMPTS + 1):
+        try:
+            protocol = yield UNIXClientEndpoint(reactor, path).connect(txtorcon.TorProtocolFactory())
+            return protocol
+        except ConnectError:
+            if attempt == CONNECTION_ATTEMPTS:
+                raise
+
+            yield deferred_sleep(0.5)
+
+
+class TorInstance(Service):
+    def __init__(self, index, pool):
+        self.index = index
+        self.pool = pool
+        self.tor = None
+        self.protocol = None
+        self.print_startup_error = True
+        self.services = {}
+        self.leaving = {}
+        self.queue = deque()
+        self.publishing = set()
 
         Service.__init__(self)
 
-    def reset(self):
-        self.tor_conn = None
+    def launch(self):
+        suffix = f'_{self.index}' if self.index else ''
+        control_socket = State.settings.tor_control + suffix
+
+        return txtorcon.launch(
+            reactor,
+            socks_port='unix:' + State.settings.socks_socket + suffix,
+            control_port='unix:' + control_socket,
+            connection_creator=lambda: self.connect(control_socket)
+        )
+
+    @inlineCallbacks
+    def connect(self, control_socket):
+        self.protocol = yield connect_to_control_socket(control_socket)
+
+        if not self.running:
+            self.terminate()
+
+        return self.protocol
+
+    def terminate(self):
+        protocol = self.protocol
+        d = Deferred()
+        protocol.post_bootstrap.addBoth(lambda ret: (d.callback(None), ret)[1])
+        d.addCallback(lambda _: protocol.queue_command('SIGNAL HALT'))
+        d.addErrback(lambda failure: log.debug('Tor instance %d closed the connection: %s', self.index, failure.getErrorMessage()))
+        return d
+
+    @inlineCallbacks
+    def operation(self):
+        try:
+            tor = yield self.launch()
+        except Exception as e:
+            self.protocol = None
+
+            if self.running:
+                if self.print_startup_error:
+                    self.print_startup_error = False
+                    log.err('Failed to initialize Tor instance %d; error: %s', self.index, e)
+
+                yield deferred_sleep(RELAUNCH_DELAY)
+
+            return
+
+        if not self.running:
+            return
+
+        log.err('Successfully connected to Tor instance %d', self.index)
+
+        self.print_startup_error = True
+        self.tor = tor
+        self.queue = deque(self.services.values())
+        disconnected = tor.protocol.on_disconnect = Deferred()
+        self.publish_next()
+
+        try:
+            yield disconnected
+        except Exception as e:
+            log.debug('Tor instance %d disconnected: %s', self.index, e)
+
+        self.tor = self.protocol = None
+        self.queue.clear()
+        self.publishing.clear()
+        self.leaving.clear()
+        self.pool.stop_unused_instances()
+
+        if self.running:
+            log.err('Tor instance %d terminated; launching it again', self.index)
+            yield deferred_sleep(RELAUNCH_DELAY)
 
     def stop(self):
         super().stop()
+        return self.terminate() if self.protocol else None
 
-        if self.tor_conn is None:
-            return None
+    def add(self, service):
+        leaving = self.leaving.pop(service.tid, None)
+        self.services[service.tid] = service
 
-        tor_conn = self.tor_conn
-        self.tor_conn = None
-        return tor_conn.protocol.quit()
+        if leaving == service:
+            return
 
-    def load_onion_service(self, tid, hostname, key):
-        # A site disabled or deleted meanwhile is not published
-        if self.tor_conn is None or tid not in State.tenants or not State.tenants[tid].cache.onionservice_enable:
-            return None
+        if leaving:
+            self.withdraw(leaving)
 
-        onion_service = None
+        if self.tor:
+            self.queue.append(service)
+            self.publish_next()
 
-        hs_loc = '80 localhost:8083'
+    def remove(self, tid):
+        self.release(tid)
+
+        service = self.services.pop(tid, None)
+        if service in self.queue:
+            self.queue.remove(service)
+        elif service:
+            self.withdraw(service)
+
+    def leave(self, tid):
+        service = self.services.pop(tid)
+        if service in self.queue:
+            self.queue.remove(service)
+        elif self.tor:
+            self.leaving[tid] = service
+
+    def release(self, tid):
+        service = self.leaving.pop(tid, None)
+        if service:
+            self.withdraw(service)
+
+    def withdraw(self, service):
+        if self.tor:
+            d = self.tor.protocol.queue_command('DEL_ONION ' + service.hostname.split('.')[0])
+            d.addErrback(lambda failure: log.debug('Unable to withdraw the onion service %s: %s', service.hostname, failure.getErrorMessage()))
+
+    def publish_next(self):
+        while self.tor and self.queue and len(self.publishing) < MAX_CONCURRENT_PUBLICATIONS:
+            self.publish(self.queue.popleft())
+
+    def publish(self, service):
+        tid, hostname, key = service
+        tor = self.tor
+
+        self.pool.release(self, tid)
+        self.publishing.add(service)
 
         log.err('Setting up the onion service %s', hostname, tid=tid)
 
-        config = TorConfig(self.tor_conn.protocol)
+        def release():
+            if self.tor is tor and service in self.publishing:
+                self.publishing.remove(service)
+                self.publish_next()
 
-        def init_callback(ret):
-            nonlocal onion_service
+        timeout = reactor.callLater(PUBLICATION_TIMEOUT, release)
 
-            if ret:
-                onion_service = ret
+        def on_success(_):
+            if self.tor is not tor:
+                return
 
-            if tid in State.tenants:
-                State.tenants[tid].ephs = onion_service
+            if service in (self.services.get(tid), self.leaving.get(tid)):
+                log.err('Initialization of onion-service %s completed.', hostname, tid=tid)
+            else:
+                self.withdraw(service)
 
-            if tid not in State.tenants or not State.tenants[tid].cache.onionservice_enable:
-                if tid in State.tenants:
-                    return self.unload_onion_service(tid)
-                try:
-                    return onion_service.remove()
-                except AttributeError:
-                    return onion_service.remove_from_tor(self.tor_conn.protocol)
+        def on_failure(failure):
+            if self.tor is tor:
+                log.err('Unable to publish the onion service %s: %s', hostname, failure.getErrorMessage(), tid=tid)
 
-            log.err('Initialization of onion-service %s completed.', onion_service.hostname, tid=tid)
+        def on_end(_):
+            if timeout.active():
+                timeout.cancel()
 
-        try:
-            from txtorcon.onion import EphemeralOnionService  # noqa: PLC0415
-            onion_service = EphemeralOnionService.create(reactor, config, [hs_loc], private_key=key)
-            return onion_service.addCallbacks(init_callback)  # pylint: disable=no-member
-        except ImportError:
-            from txtorcon.torconfig import EphemeralHiddenService  # noqa: PLC0415
-            onion_service = EphemeralHiddenService(hs_loc, key)
-            return onion_service.add_to_tor(self.tor_conn.protocol).addCallbacks(init_callback)  # pylint: disable=no-member
+            release()
+
+        d = tor.create_onion_service(['80 localhost:8083'], private_key=key)
+        d.addCallbacks(on_success, on_failure)
+        d.addBoth(on_end)
+
+
+class Tor:
+    state = State
+
+    def __init__(self):
+        self.indexes = count()
+        self.instances = []
+        self.create_instance()
+        self.load_all_onion_services()
+
+    def create_instance(self):
+        instance = TorInstance(next(self.indexes), self)
+        self.instances.append(instance)
+        return instance
+
+    def stop(self):
+        instances, self.instances = self.instances, []
+        deferreds = [instance.stop() for instance in instances]
+        return DeferredList([d for d in deferreds if d], consumeErrors=True)
+
+    def release(self, publisher, tid):
+        for instance in self.instances:
+            if instance is not publisher:
+                instance.release(tid)
+
+        self.stop_unused_instances()
+
+    def stop_unused_instances(self):
+        for instance in self.instances[1:]:
+            if not instance.services and not instance.leaving:
+                self.instances.remove(instance)
+                instance.stop()
+
+    def multiple_instances_enabled(self):
+        return 1 in self.state.tenants and bool(self.state.tenants[1].cache.get('tor_multiple_instances', False))
+
+    def assign(self, service, multiple):
+        if not multiple:
+            return self.instances[0]
+
+        free = [i for i in self.instances if len(i.services) < ONION_SERVICES_PER_INSTANCE]
+        if not free:
+            return self.create_instance()
+
+        return next((i for i in free if service.tid in i.leaving), free[0])
+
+    def load_onion_service(self, tid, hostname, key):
+        if tid in self.state.tenants and self.state.tenants[tid].cache.get('onionservice_enable', False):
+            run_in_reactor(self._load_onion_service, OnionService(tid, hostname, key), self.multiple_instances_enabled())
+
+    def _load_onion_service(self, service, multiple):
+        if not self.instances:
+            return
+
+        instance = next((i for i in self.instances if service.tid in i.services), None)
+        if instance is None:
+            self.assign(service, multiple).add(service)
+        elif instance.services[service.tid].key != service.key:
+            for i in self.instances:
+                i.remove(service.tid)
+
+            instance.add(service)
+
+    def unload_onion_service(self, tid):
+        run_in_reactor(self._unload_onion_service, tid)
+
+    def _unload_onion_service(self, tid):
+        for instance in self.instances:
+            instance.remove(tid)
+
+        self.stop_unused_instances()
 
     def load_all_onion_services(self):
-        if self.tor_conn is None:
-            return
+        services = {}
+        for tid, tenant in sorted(self.state.tenants.items(), key=lambda item: item[0]):
+            cache = tenant.cache
+            if cache.get('onionservice_enable', False) and cache.get('tor_onion_key', ''):
+                services[tid] = OnionService(tid, cache.onionservice, cache.tor_onion_key)
 
-        for tid in self.state.tenants:
-            # The onion service of a disabled site is withdrawn; its key is kept, so that the
-            # same address comes back once the site is enabled again
-            if not self.state.tenants[tid].cache.onionservice_enable:
-                self.unload_onion_service(tid)
-                continue
+        run_in_reactor(self._load_all_onion_services, services, self.multiple_instances_enabled())
 
-            if self.state.tenants[tid].cache.tor_onion_key and not hasattr(self.state.tenants[tid], 'ephs'):
-                # Track that the onion service is starting
-                self.state.tenants[tid].ephs = False
-                self.load_onion_service(tid, self.state.tenants[tid].cache.onionservice, self.state.tenants[tid].cache.tor_onion_key)
+    def _load_all_onion_services(self, services, multiple):
+        for instance in self.instances:
+            for tid in (instance.services.keys() | instance.leaving.keys()) - services.keys():
+                instance.remove(tid)
 
-    @inlineCallbacks
-    def unload_onion_service(self, tid):
-        if self.tor_conn is None:
-            return
+        for index, instance in enumerate(list(self.instances)):
+            limit = ONION_SERVICES_PER_INSTANCE if multiple else 0
+            if multiple or index:
+                for tid in sorted(instance.services)[limit:]:
+                    instance.leave(tid)
+                    self.assign(services[tid], multiple).add(services[tid])
 
-        tenant = self.state.tenants.get(tid)
-        if tenant is not None and hasattr(tenant, 'ephs') and tenant.ephs and not getattr(tenant, 'onion_service_removing', False):
-            tenant.onion_service_removing = True
-            try:
-                try:
-                    yield tenant.ephs.remove()
-                except AttributeError:
-                    yield tenant.ephs.remove_from_tor(self.tor_conn.protocol)
+        for service in services.values():
+            self._load_onion_service(service, multiple)
 
-                del tenant.ephs
-            finally:
-                del tenant.onion_service_removing
-
-    def operation(self):
-        restart_deferred = Deferred()
-
-        def startup_callback(tor_conn):
-            self.print_startup_error = True
-            self.tor_conn = tor_conn
-            self.tor_conn.protocol.on_disconnect = restart_deferred
-
-            log.err('Successfully connected to Tor control port')
-
-            for tenant in self.state.tenants.values():
-                if hasattr(tenant, 'ephs'):
-                    del tenant.ephs
-
-            self.load_all_onion_services()
-
-        def startup_errback(err):
-            if self.print_startup_error:
-                # Print error only on first run or failure or on a failure subsequent to a success condition
-                self.print_startup_error = False
-                log.err('Failed to initialize Tor connection; error: %s', err)
-
-            restart_deferred.callback(None)
-
-        if not os.path.exists(self.state.settings.tor_control):
-            startup_errback(RuntimeError(f'Tor control port not open on {self.state.settings.tor_control}; waiting for Tor to become available'))
-            return deferred_sleep(1)
-
-        if not os.access(self.state.settings.tor_control, os.R_OK):
-            startup_errback(PermissionError(f'Unable to access {self.state.settings.tor_control}; manual permission recheck needed'))
-            return deferred_sleep(1)
-
-        def connect(_):
-            build_local_tor_connection(reactor, socket=self.state.settings.tor_control).addCallbacks(startup_callback, startup_errback)
-
-        self.tor.addCallback(connect)
-
-        return restart_deferred
+        self.stop_unused_instances()

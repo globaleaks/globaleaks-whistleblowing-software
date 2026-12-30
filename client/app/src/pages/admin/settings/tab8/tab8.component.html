@@ -119,6 +119,12 @@
         <div>{{ 'The value is applied on the creation of a new site; the sites for which it is disabled are published as a subdomain of the onion service of the first site.' | translate }}</div>
       </div>
     }
+    @if (nodeResolver.dataModel.root_tenant) {
+      <div class="form-group">
+        <input id="tor-multiple-instances" class="form-check-input" name="tor_multiple_instances" [(ngModel)]="nodeResolver.dataModel.tor_multiple_instances" srcHeldByProfile="tor_multiple_instances" type="checkbox" />
+        <label for="tor-multiple-instances">{{ 'Enable multiple Tor instances' | translate }}</label>
+      </div>
+    }
     <div class="form-group">
       <label for="homepage-input">{{ 'Home' | translate }}</label>
       <select id="homepage-input" name="node.dataModel.homepage" class="form-select" [(ngModel)]="nodeResolver.dataModel.homepage" srcHeldByProfile="homepage" required>

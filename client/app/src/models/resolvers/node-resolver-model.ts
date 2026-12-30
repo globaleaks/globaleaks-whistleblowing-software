@@ -32,6 +32,7 @@ export class nodeResolverModel {
   latest_version: string;
   log_accesses_of_internal_users: boolean;
   log_level: string;
+  tor_multiple_instances: boolean;
   maximum_filesize: number;
   name: string;
   password_change_period: number;

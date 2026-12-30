@@ -183,7 +183,7 @@ class TestCleaning(helpers.TestGLWithPopulatedDB):
         that could not be bound on the paths of the directory of the tests,
         longer than the ones allowed to a socket
         """
-        paths = [Settings.tor_control, Settings.socks_socket]
+        paths = [Settings.tor_control, Settings.socks_socket, Settings.tor_control + '_1', Settings.socks_socket + '_1']
         other = os.path.join(Settings.tmp_path, 'other')
 
         for path in paths + [other]:

@@ -182,10 +182,11 @@ def db_update_node(session, tid, user_session, request, language):
         if pid is None or pid <= DEFAULT_PROFILE_ID:
             request['signup_profile'] = 'default'
 
-    # Antivirus and backup are configured on the primary tenant only: dropped elsewhere
+    # Antivirus, backup and the instances of Tor are configured on the primary tenant only: dropped elsewhere
     if tid != 1:
         for var in ['antivirus_enabled', 'antivirus_clamd_ip', 'antivirus_clamd_port',
-                    'backup_enabled', 'backup_time', 'backup_period', 'backup_retention']:
+                    'backup_enabled', 'backup_time', 'backup_period', 'backup_retention',
+                    'tor_multiple_instances']:
             request.pop(var, None)
 
     # A site publishes or withdraws its onion service from the network settings: here only a
